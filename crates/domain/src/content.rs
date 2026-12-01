@@ -129,13 +129,14 @@ pub async fn detail(hub: &Hub, actor: &Actor, id: Uuid) -> DResult<ContentDetail
     let mut conn = hub.db.acquire().await?;
     let item = get_item(&mut conn, id).await?;
     drop(conn);
+    let operator = actor.principal.role == contracts::Role::Operator;
     Ok(ContentDetail {
         item,
         generations: crate::production::list_for_content(hub, id).await?,
         assets: crate::production::assets_for_content(hub, id).await?,
-        releases: crate::release::list_for_content(hub, id).await?,
-        intents: crate::release::intents_for_content(hub, id).await?,
-        history: crate::history(&hub.db, "content", &id.to_string()).await?,
+        releases: if operator { crate::release::list_for_content(hub, id).await? } else { Vec::new() },
+        intents: if operator { crate::release::intents_for_content(hub, id).await? } else { Vec::new() },
+        history: crate::history_for_actor(hub, actor, "content", &id.to_string()).await?,
     })
 }
 

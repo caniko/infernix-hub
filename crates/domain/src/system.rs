@@ -176,7 +176,7 @@ pub async fn upsert_account(hub: &Hub, a: &Account) -> DResult<()> {
 }
 
 pub async fn accounts(hub: &Hub, actor: &Actor) -> DResult<Vec<Account>> {
-    actor.require(crate::ANY_READER)?;
+    actor.require(OPERATOR)?;
     let rows: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(t) from (select id, company_id, platform, handle, transport, persona_id, capabilities from accounts order by id) t",
     )

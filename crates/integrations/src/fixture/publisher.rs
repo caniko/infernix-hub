@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use domain::ports::*;
 use serde_json::json;
 
@@ -26,10 +27,9 @@ pub enum PublishMode {
 
 /// What the transport holds for one idempotency key. A pending claim is a row
 /// without a result, never a provider post.
-#[derive(Clone)]
 enum Stored {
     Pending,
-    Post(ProviderPost),
+    Post { receipt: ProviderPost, account_id: String, content_preview: String, submitted_at: DateTime<Utc> },
 }
 
 #[derive(Default)]
@@ -39,9 +39,24 @@ pub struct FixturePublisher {
     modes: Mutex<HashMap<String, PublishMode>>,
     submissions: Mutex<Vec<PublishRequest>>,
     reply_submissions: Mutex<Vec<ReplyRequest>>,
+    postiz_integrations: Mutex<Option<Vec<RemotePostizIntegration>>>,
+    postiz_posts: Mutex<Vec<RemotePostizPost>>,
+    postiz_slots: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 impl FixturePublisher {
+    pub fn set_postiz_integrations(&self, integrations: Vec<RemotePostizIntegration>) {
+        *lock(&self.postiz_integrations) = Some(integrations);
+    }
+
+    pub fn set_postiz_posts(&self, posts: Vec<RemotePostizPost>) {
+        *lock(&self.postiz_posts) = posts;
+    }
+
+    pub fn set_postiz_slot(&self, integration_id: &str, at: DateTime<Utc>) {
+        lock(&self.postiz_slots).insert(integration_id.into(), at);
+    }
+
     pub fn set_mode(&self, account: &str, mode: PublishMode) {
         lock(&self.modes).insert(account.into(), mode);
     }
@@ -56,6 +71,61 @@ impl FixturePublisher {
 
     pub fn reply_submissions(&self) -> Vec<ReplyRequest> {
         lock(&self.reply_submissions).clone()
+    }
+}
+
+#[async_trait]
+impl PostizDataSource for FixturePublisher {
+    async fn list_integrations(&self) -> PortResult<Vec<RemotePostizIntegration>> {
+        Ok(lock(&self.postiz_integrations).clone().unwrap_or_else(|| {
+            [("fixture-bluesky", "Bluesky", "bluesky"), ("fixture-linkedin", "LinkedIn", "linkedin")]
+                .into_iter()
+                .map(|(id, name, identifier)| RemotePostizIntegration {
+                    id: id.into(),
+                    name: name.into(),
+                    identifier: identifier.into(),
+                    profile: None,
+                    disabled: false,
+                    picture: None,
+                    raw: json!({"fixture": true}),
+                })
+                .collect()
+        }))
+    }
+
+    async fn list_posts(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> PortResult<Vec<RemotePostizPost>> {
+        let explicit = lock(&self.postiz_posts);
+        let mut posts: Vec<_> = explicit.iter().filter(|p| (start..=end).contains(&p.publish_date)).cloned().collect();
+        for stored in lock(&self.posts).values() {
+            if let Stored::Post { receipt, account_id, content_preview, submitted_at } = stored
+                && (start..=end).contains(submitted_at)
+                && !explicit.iter().any(|p| p.post_id == receipt.provider_id)
+            {
+                let state = match receipt.state {
+                    ProviderState::Published => "PUBLISHED",
+                    ProviderState::Accepted => "QUEUE",
+                    ProviderState::Failed | ProviderState::OutcomeUnknown => "ERROR",
+                };
+                posts.push(RemotePostizPost {
+                    post_id: receipt.provider_id.clone(),
+                    integration_id: account_id.clone(),
+                    state: state.into(),
+                    publish_date: *submitted_at,
+                    release_url: receipt.url.clone(),
+                    content_preview: content_preview.clone(),
+                    raw: receipt.raw.clone(),
+                });
+            }
+        }
+        Ok(posts)
+    }
+
+    async fn find_slot(&self, integration_id: &str) -> PortResult<DateTime<Utc>> {
+        let next_hour = (Utc::now().timestamp().div_euclid(3600) + 1) * 3600;
+        Ok(lock(&self.postiz_slots)
+            .get(integration_id)
+            .copied()
+            .unwrap_or_else(|| DateTime::from_timestamp(next_hour, 0).expect("next whole hour is a valid UTC time")))
     }
 }
 
@@ -82,39 +152,39 @@ impl Publisher for FixturePublisher {
         // and the insert share one guard, so two concurrent submits of the same
         // key cannot both win the claim.
         let mut posts = lock(&self.posts);
-        if let Some(stored) = posts.get(&req.idempotency_key).cloned() {
+        if let Some(stored) = posts.get(&req.idempotency_key) {
             return match stored {
-                Stored::Post(p) => Ok(p),
+                Stored::Post { receipt, .. } => Ok(receipt.clone()),
                 Stored::Pending => {
                     Err(PortError::Ambiguous(format!("fixture claim {} is pending (no platform result)", req.idempotency_key)))
                 }
             };
         }
+        if mode == PublishMode::PendingClaim {
+            posts.insert(req.idempotency_key.clone(), Stored::Pending);
+            return Err(PortError::Ambiguous("fixture claim has no platform result yet".into()));
+        }
+        let receipt = post(
+            id,
+            match mode {
+                PublishMode::Reject => ProviderState::Failed,
+                PublishMode::AcceptThenPublish => ProviderState::Accepted,
+                _ => ProviderState::Published,
+            },
+        );
+        posts.insert(
+            req.idempotency_key.clone(),
+            Stored::Post {
+                receipt: receipt.clone(),
+                account_id: req.account_id.clone(),
+                content_preview: req.text.chars().take(240).collect(),
+                submitted_at: Utc::now(),
+            },
+        );
         match mode {
-            PublishMode::Reject => {
-                // A definite rejection is recorded as `failed`, so a replay
-                // returns the stored failure instead of posting again.
-                posts.insert(req.idempotency_key.clone(), Stored::Post(post(id, ProviderState::Failed)));
-                Err(PortError::Rejected { status: 422, message: "fixture platform rejected the post".into() })
-            }
-            PublishMode::PendingClaim => {
-                posts.insert(req.idempotency_key.clone(), Stored::Pending);
-                Err(PortError::Ambiguous("fixture claim has no platform result yet".into()))
-            }
-            PublishMode::TimeoutAfterSend => {
-                posts.insert(req.idempotency_key.clone(), Stored::Post(post(id, ProviderState::Published)));
-                Err(PortError::Ambiguous("fixture timeout after send".into()))
-            }
-            PublishMode::AcceptThenPublish => {
-                let p = post(id, ProviderState::Accepted);
-                posts.insert(req.idempotency_key.clone(), Stored::Post(p.clone()));
-                Ok(p)
-            }
-            _ => {
-                let p = post(id, ProviderState::Published);
-                posts.insert(req.idempotency_key.clone(), Stored::Post(p.clone()));
-                Ok(p)
-            }
+            PublishMode::Reject => Err(PortError::Rejected { status: 422, message: "fixture platform rejected the post".into() }),
+            PublishMode::TimeoutAfterSend => Err(PortError::Ambiguous("fixture timeout after send".into())),
+            _ => Ok(receipt),
         }
     }
 
@@ -125,7 +195,7 @@ impl Publisher for FixturePublisher {
             // A claim with no result is uncertain, never a post and never a
             // definite failure.
             Stored::Pending => Err(PortError::Ambiguous(format!("fixture claim {key} is pending (no platform result)"))),
-            Stored::Post(p) => {
+            Stored::Post { receipt: p, .. } => {
                 if p.state == ProviderState::Accepted {
                     p.state = ProviderState::Published;
                 }

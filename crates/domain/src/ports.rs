@@ -371,6 +371,8 @@ pub enum ProviderState {
     Accepted,
     Published,
     Failed,
+    /// The provider cannot confirm whether the platform published it.
+    OutcomeUnknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,8 +397,59 @@ pub trait Publisher: Send + Sync {
     async fn submit(&self, req: &PublishRequest) -> PortResult<ProviderPost>;
     /// Reconciliation read by idempotency key; `None` means the provider has no record.
     async fn lookup(&self, account_id: &str, idempotency_key: &str) -> PortResult<Option<ProviderPost>>;
+
+    async fn lookup_post(&self, req: &LookupRequest) -> PortResult<Option<ProviderPost>> {
+        self.lookup(&req.account_id, &req.idempotency_key).await
+    }
+
+    /// Return one result per request, in input order.
+    async fn lookup_posts(&self, reqs: &[LookupRequest]) -> Vec<PortResult<Option<ProviderPost>>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.lookup_post(req).await);
+        }
+        out
+    }
+
     async fn reply(&self, req: &ReplyRequest) -> PortResult<ProviderPost>;
     async fn lookup_reply(&self, account_id: &str, idempotency_key: &str) -> PortResult<Option<ProviderPost>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct LookupRequest {
+    pub account_id: String,
+    pub idempotency_key: String,
+    pub provider_post_id: Option<String>,
+    pub submitted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemotePostizIntegration {
+    pub id: String,
+    pub name: String,
+    pub identifier: String,
+    pub profile: Option<String>,
+    pub disabled: bool,
+    pub picture: Option<String>,
+    pub raw: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemotePostizPost {
+    pub post_id: String,
+    pub integration_id: String,
+    pub state: String,
+    pub publish_date: DateTime<Utc>,
+    pub release_url: Option<String>,
+    pub content_preview: String,
+    pub raw: Value,
+}
+
+#[async_trait]
+pub trait PostizDataSource: Send + Sync {
+    async fn list_integrations(&self) -> PortResult<Vec<RemotePostizIntegration>>;
+    async fn list_posts(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> PortResult<Vec<RemotePostizPost>>;
+    async fn find_slot(&self, integration_id: &str) -> PortResult<DateTime<Utc>>;
 }
 
 // ── Durable media ───────────────────────────────────────────────────────────

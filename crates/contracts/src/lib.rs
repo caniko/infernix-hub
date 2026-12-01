@@ -17,6 +17,9 @@ pub mod client;
 pub mod mail_calendar;
 pub use mail_calendar::*;
 
+pub mod postiz;
+pub use postiz::*;
+
 /// Generic AI model provider, multi-account, quota, activity, routing and export contracts.
 pub mod providers;
 
@@ -1511,6 +1514,12 @@ pub struct ReleaseRevision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduleIn {
     pub due_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PublicationIntentsQuery {
+    pub start_date: Option<DateTime<Utc>>,
+    pub end_date: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -368,19 +368,22 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
             Arc::new(f)
         }
     };
-    let publisher: Arc<dyn ports::Publisher> = match s.publisher {
-        AdapterMode::Live => Arc::new(integrations::live::PostizClient::new(
-            http.clone(),
-            integrations::live::PostizConfig::new(
-                env("POSTIZ_URL").context("POSTIZ_URL is required for a live publisher")?,
-                secret("POSTIZ_TOKEN")?,
-            ),
-        )),
-        AdapterMode::Disabled => Arc::new(Disabled("publisher")),
+    let (publisher, postiz_data): (Arc<dyn ports::Publisher>, Option<Arc<dyn ports::PostizDataSource>>) = match s.publisher {
+        AdapterMode::Live => {
+            let client = Arc::new(integrations::live::PostizClient::new(
+                http.clone(),
+                integrations::live::PostizConfig::new(
+                    env("POSTIZ_URL").context("POSTIZ_URL is required for a live publisher")?,
+                    secret("POSTIZ_TOKEN")?,
+                ),
+            ));
+            (client.clone(), Some(client))
+        }
+        AdapterMode::Disabled => (Arc::new(Disabled("publisher")), None),
         AdapterMode::Fixture => {
             let f = Arc::new(FixturePublisher::default());
             fx.publisher = Some(f.clone());
-            f
+            (f.clone(), Some(f))
         }
     };
     let assistant: Arc<dyn ports::Assistant> = match s.assistant {
@@ -416,6 +419,7 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
 
     let config = HubConfig {
         intel,
+        postiz_periodic_sync: s.publisher == AdapterMode::Live,
         public_url: s.public_url.trim_end_matches('/').to_string(),
         company_id,
         integrations: vec![
@@ -432,7 +436,18 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
                 "CE 1.839.0; OpenAPI-checked; procedures come from registry/windmill",
             ),
             status("comfyui", s.comfy, Verification::ContractVerified, "0.37.0; checked against server source"),
-            status("publisher", s.publisher, Verification::Built, "Postiz adapter built from public docs; Postiz not deployed"),
+            status(
+                "publisher",
+                s.publisher,
+                Verification::Built,
+                match s.publisher {
+                    AdapterMode::Live => {
+                        "Postiz submission, channel and post sync, slot discovery and reconciliation by post ID; not live-verified"
+                    }
+                    AdapterMode::Fixture => "Fixture publishing and Postiz channel, post, slot and media data",
+                    AdapterMode::Disabled => "Publishing and Postiz data access disabled",
+                },
+            ),
             status("assistant", s.assistant, Verification::ContractVerified, "llama-swap OpenAI-compatible endpoint"),
             status(
                 "humanizer",
@@ -512,6 +527,7 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
         windmill,
         comfy,
         publisher,
+        postiz_data,
         assistant,
         humanizer,
         gpu_peer,

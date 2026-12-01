@@ -112,11 +112,22 @@ fn routes(ctx: &ClientContext) -> Vec<(Effect, ToolRoute<()>)> {
             Effect::Read,
             read_tool(
                 "hub_intents",
-                "The publication queue: intents with their releases, due time, state and delivery attempts.",
+                "The publication queue: intents with their releases, due time, state and delivery attempts. Requires an Operator token.",
                 hub.clone(),
                 |hub| async move { hub.intents().await.map(|value| json_text!(value)) },
             ),
         ),
+        (
+            Effect::Read,
+            read_tool(
+                "hub_postiz_integrations",
+                "List Postiz publishing channels. Requires an Operator token.",
+                hub.clone(),
+                |hub| async move { hub.postiz_integrations().await.map(|value| json_text!(value)) },
+            ),
+        ),
+        (Effect::Read, postiz_posts_tool(hub.clone())),
+        (Effect::Read, postiz_find_slot_tool(hub.clone())),
         (
             Effect::Read,
             read_tool(
@@ -306,6 +317,37 @@ where
                 Err(error) => failed(error),
             }
         }
+    })
+}
+
+fn postiz_posts_tool(hub: HubClient) -> ToolRoute<()> {
+    let tool = Tool::new(
+        "hub_postiz_posts",
+        "List synced Postiz posts, optionally filtered by date or integration. Requires an Operator token.",
+        schema(
+            json!({
+                "start_date": {"type": "string", "format": "date-time"},
+                "end_date": {"type": "string", "format": "date-time"},
+                "integration_id": {"type": "string"}
+            }),
+            &[],
+        ),
+    );
+    mail_tool(hub, tool, |hub, args| async move {
+        let query = serde_json::from_value(args).map_err(|e| format!("invalid Postiz filters: {e}"))?;
+        hub.postiz_posts(&query).await.map(|value| json_text!(value)).map_err(|e| e.to_string())
+    })
+}
+
+fn postiz_find_slot_tool(hub: HubClient) -> ToolRoute<()> {
+    let tool = Tool::new(
+        "hub_postiz_find_slot",
+        "Suggest a Postiz time that avoids Hub and synced Postiz collisions. Does not schedule anything. Requires an Operator token.",
+        schema(json!({"integration_id": {"type": "string"}}), &["integration_id"]),
+    );
+    mail_tool(hub, tool, |hub, args| async move {
+        let id = args["integration_id"].as_str().ok_or("integration_id must be a string")?;
+        hub.postiz_find_slot(id).await.map(|value| json_text!(value)).map_err(|e| e.to_string())
     })
 }
 
@@ -970,6 +1012,9 @@ mod tests {
                 ("hub_content", Effect::Read),
                 ("hub_relationships", Effect::Read),
                 ("hub_intents", Effect::Read),
+                ("hub_postiz_integrations", Effect::Read),
+                ("hub_postiz_posts", Effect::Read),
+                ("hub_postiz_find_slot", Effect::Read),
                 ("hub_renewals", Effect::Read),
                 ("hub_opportunities", Effect::Read),
                 ("hub_opportunity", Effect::Read),

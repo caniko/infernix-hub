@@ -3,7 +3,7 @@
 //! decides workflow stages on its own; every state change goes through
 //! `hub-domain`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use domain::outbox::Delivery;
 use domain::ports::{ApprovalRequest, GenerationJob, IssueCommentRequest, IssueRequest, IssueUpdateRequest, PortError, PublicationTimer};
@@ -350,6 +350,10 @@ pub async fn drain_outbox(hub: &Hub) -> DResult<usize> {
 
 /// One reconciliation pass over every open external receipt.
 pub async fn reconcile(hub: &Hub) -> DResult<()> {
+    reconcile_inner(hub, None).await
+}
+
+async fn reconcile_inner(hub: &Hub, postiz_pacing: Option<(&mut Option<Instant>, Duration)>) -> DResult<()> {
     // Local repairs first: pipeline deadlines and stranded generations never
     // wait behind a remote read.
     production::reconcile_pipeline_deadlines(hub).await?;
@@ -369,9 +373,14 @@ pub async fn reconcile(hub: &Hub) -> DResult<()> {
         hub.record_worker_tick();
     }
     hub.record_worker_tick();
-    for (intent, account, key) in release::intents_to_reconcile(hub).await? {
-        release::reconcile_intent(hub, intent, &account, &key).await?;
-        hub.record_worker_tick();
+    if let Some((last, interval)) = postiz_pacing {
+        let include_postiz = last.is_none_or(|at| at.elapsed() >= interval);
+        if include_postiz {
+            *last = Some(Instant::now());
+        }
+        release::reconcile_intents_filtered(hub, include_postiz).await?;
+    } else {
+        release::reconcile_intents(hub).await?;
     }
     hub.record_worker_tick();
     engagement::reconcile_replies(hub).await?;
@@ -386,9 +395,13 @@ pub async fn reconcile(hub: &Hub) -> DResult<()> {
 
 /// Outbox + reconcile, for tests and the `dev` loop.
 pub async fn tick(hub: &Hub) -> DResult<()> {
+    tick_inner(hub, None).await
+}
+
+async fn tick_inner(hub: &Hub, postiz_pacing: Option<(&mut Option<Instant>, Duration)>) -> DResult<()> {
     hub.record_worker_tick();
     drain_outbox(hub).await?;
-    reconcile(hub).await
+    reconcile_inner(hub, postiz_pacing).await
 }
 
 /// Long-running worker: periodic ticks plus `/ws` progress listeners
@@ -397,6 +410,26 @@ pub async fn tick(hub: &Hub) -> DResult<()> {
 /// job-scoped subscription while one of its prompts is open.
 pub async fn run(hub: Hub, every: Duration) {
     hub.mark_worker_started();
+    let _postiz_sync = (hub.config.postiz_periodic_sync && hub.postiz_data.is_some()).then(|| {
+        let hub = hub.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let secs = std::env::var("HUB_POSTIZ_SYNC_INTERVAL_SECS").ok().and_then(|value| value.parse().ok()).unwrap_or(300u64);
+            let mut interval = tokio::time::interval(Duration::from_secs(secs.clamp(30, u64::from(u32::MAX))));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                match domain::postiz::sync_if_configured(&hub).await {
+                    Ok(Some(_)) => hub.record_sync_ok("postiz"),
+                    Ok(None) => {}
+                    Err(e) => {
+                        hub.record_sync_error("postiz", &e);
+                        tracing::warn!(error = %e, "Postiz sync failed");
+                    }
+                }
+                hub.record_worker_tick();
+            }
+        }))
+    });
     let engines: Vec<(String, String, bool)> =
         domain::sqlx::query_as("select id, base_url, coalesce(capabilities ->> 'on_demand', 'false') = 'true' from engine_instances")
             .fetch_all(&hub.db)
@@ -428,8 +461,11 @@ pub async fn run(hub: Hub, every: Duration) {
             }
         });
     }
+    let secs = std::env::var("HUB_POSTIZ_RECONCILE_INTERVAL_SECS").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(30);
+    let postiz_interval = Duration::from_secs(secs.max(5));
+    let mut last_postiz_reconcile = None;
     loop {
-        if let Err(e) = tick(&hub).await {
+        if let Err(e) = tick_inner(&hub, Some((&mut last_postiz_reconcile, postiz_interval))).await {
             tracing::error!(error = %e, "worker tick failed");
         }
         if let Err(e) = domain::look::notify_finished(&hub).await {

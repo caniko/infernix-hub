@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use contracts::{
-    ContentState, DispatchIn, DispatchOut, FreezeReleaseIn, IntentState, LinkApprovalIn, MediaRef, PublicationIntent, ReleaseAction,
-    ReleaseRevision, ReleaseState, ResolveIntentIn, Role, ScheduleIn,
+    ContentState, DispatchIn, DispatchOut, FreezeReleaseIn, IntentState, LinkApprovalIn, MediaRef, PublicationIntent,
+    PublicationIntentsQuery, ReleaseAction, ReleaseRevision, ReleaseState, ResolveIntentIn, Role, ScheduleIn,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::ports::{ApprovalStatus, ApprovalView, MediaBlob, PortError, ProviderState, PublishRequest, Publisher};
+use crate::ports::{
+    ApprovalStatus, ApprovalView, LookupRequest, MediaBlob, PortError, PortResult, ProviderPost, ProviderState, PublishRequest, Publisher,
+};
 use crate::{Actor, DResult, DomainError, Hub, OPERATOR, audit, conflict, decode, decode_one, hash, invalid, outbox};
 
 const RELEASE_COLS: &str =
@@ -371,9 +373,25 @@ pub async fn intents_for_content(hub: &Hub, content_id: Uuid) -> DResult<Vec<Pub
     decode(rows)
 }
 
-pub async fn all_intents(hub: &Hub, actor: &Actor) -> DResult<Vec<PublicationIntent>> {
-    actor.require(crate::ANY_READER)?;
-    let rows: Vec<Value> = sqlx::query_scalar(&format!("{INTENT_SELECT} order by i.due_at desc limit 500) t")).fetch_all(&hub.db).await?;
+pub async fn all_intents(hub: &Hub, actor: &Actor, query: PublicationIntentsQuery) -> DResult<Vec<PublicationIntent>> {
+    actor.require(OPERATOR)?;
+    if let (Some(start), Some(end)) = (query.start_date, query.end_date)
+        && end < start
+    {
+        return Err(invalid("invalid_intent_window", "end_date must not precede start_date"));
+    }
+    let rows = if query.start_date.is_none() && query.end_date.is_none() {
+        sqlx::query_scalar(&format!("{INTENT_SELECT} order by i.due_at desc limit 500) t")).fetch_all(&hub.db).await?
+    } else {
+        sqlx::query_scalar(&format!(
+            "{INTENT_SELECT} where ($1::timestamptz is null or i.due_at >= $1)
+              and ($2::timestamptz is null or i.due_at <= $2) ) t order by t.due_at, t.id"
+        ))
+        .bind(query.start_date)
+        .bind(query.end_date)
+        .fetch_all(&hub.db)
+        .await?
+    };
     decode(rows)
 }
 
@@ -648,16 +666,21 @@ pub async fn dispatch(hub: &Hub, actor: &Actor, intent_id: Uuid, input: Dispatch
         .await?;
     let key = format!("ihub-{intent_id}-{attempt}");
     let attempt_id = Uuid::new_v4();
-    sqlx::query("insert into delivery_attempts (id, intent_id, attempt, idempotency_key, trigger_id, state) values ($1, $2, $3, $4, $5, 'submitting')")
-        .bind(attempt_id)
-        .bind(intent_id)
-        .bind(attempt)
-        .bind(&key)
-        .bind(&input.trigger_id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query(
-        "update publication_intents set state = 'submitting', claimed_by = $2, claimed_at = now(), updated_at = now() where id = $1",
+        "insert into delivery_attempts (id, intent_id, attempt, idempotency_key, trigger_id, state)
+         values ($1, $2, $3, $4, $5, 'submitting')",
+    )
+    .bind(attempt_id)
+    .bind(intent_id)
+    .bind(attempt)
+    .bind(&key)
+    .bind(&input.trigger_id)
+    .execute(&mut *tx)
+    .await?;
+    // A retry must not reconcile against the previous attempt's provider receipt.
+    sqlx::query(
+        "update publication_intents set state = 'submitting', claimed_by = $2, claimed_at = now(),
+         provider_post_id = null, provider_url = null, updated_at = now() where id = $1",
     )
     .bind(intent_id)
     .bind(&input.trigger_id)
@@ -720,6 +743,7 @@ pub async fn dispatch(hub: &Hub, actor: &Actor, intent_id: Uuid, input: Dispatch
                 ProviderState::Published => IntentState::Published,
                 ProviderState::Accepted => IntentState::Accepted,
                 ProviderState::Failed => IntentState::Failed,
+                ProviderState::OutcomeUnknown => IntentState::OutcomeUnknown,
             };
             finish_attempt(hub, intent_id, attempt_id, state, post.raw.clone(), Some(&post)).await
         }
@@ -800,15 +824,66 @@ async fn mark_content_published(tx: &mut sqlx::PgConnection, intent_id: Uuid) ->
     Ok(())
 }
 
-/// Intents whose provider result must be confirmed before anything else.
-pub async fn intents_to_reconcile(hub: &Hub) -> DResult<Vec<(Uuid, String, String)>> {
-    Ok(sqlx::query_as(
-        "select i.id, i.account_id, d.idempotency_key from publication_intents i
+pub async fn reconcile_intents(hub: &Hub) -> DResult<()> {
+    reconcile_intents_filtered(hub, true).await
+}
+
+/// Skip paced Postiz reads, but always repair stranded submissions.
+pub async fn reconcile_intents_filtered(hub: &Hub, include_postiz: bool) -> DResult<()> {
+    #[derive(sqlx::FromRow)]
+    struct Attempt {
+        id: Uuid,
+        account_id: String,
+        idempotency_key: String,
+        transport: Option<String>,
+        provider_post_id: Option<String>,
+        submitted_at: DateTime<Utc>,
+    }
+
+    let default_is_postiz = hub.channels.get("postiz").is_some_and(|p| Arc::ptr_eq(p, &hub.publisher));
+    let attempts: Vec<Attempt> = sqlx::query_as(
+        "select i.id, i.account_id, d.idempotency_key, a->>'transport' as transport, i.provider_post_id, d.created_at as submitted_at
+         from publication_intents i
          join delivery_attempts d on d.intent_id = i.id and d.attempt = (select max(attempt) from delivery_attempts where intent_id = i.id)
-         where i.state in ('accepted', 'outcome_unknown') or (i.state = 'submitting' and i.claimed_at < now() - interval '2 minutes')",
+         join release_revisions r on r.id = i.release_revision_id
+         left join lateral jsonb_array_elements(r.actions) a on a->>'account_id' = i.account_id
+         where (i.state in ('accepted', 'outcome_unknown') and ($1 or coalesce(a->>'transport', $2) is distinct from 'postiz'))
+            or (i.state = 'submitting' and i.claimed_at < now() - interval '2 minutes')",
     )
+    .bind(include_postiz)
+    .bind(default_is_postiz.then_some("postiz"))
     .fetch_all(&hub.db)
-    .await?)
+    .await?;
+    let mut groups = BTreeMap::<_, (_, Vec<Uuid>, Vec<LookupRequest>)>::new();
+    for attempt in attempts {
+        let intent_id = attempt.id;
+        let publisher = match publisher_for(&hub.channels, &hub.publisher, attempt.transport.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(%intent_id, %e, "no channel to reconcile through");
+                continue;
+            }
+        };
+        let (_, ids, requests) = groups.entry(Arc::as_ptr(publisher).cast::<()>().addr()).or_insert_with(|| (publisher, vec![], vec![]));
+        ids.push(intent_id);
+        requests.push(LookupRequest {
+            account_id: attempt.account_id,
+            idempotency_key: attempt.idempotency_key,
+            provider_post_id: attempt.provider_post_id,
+            submitted_at: Some(attempt.submitted_at),
+        });
+    }
+    for (publisher, ids, requests) in groups.into_values() {
+        let outcomes = publisher.lookup_posts(&requests).await;
+        if outcomes.len() != requests.len() {
+            return Err(DomainError::Internal("publisher returned a mismatched reconciliation batch".into()));
+        }
+        for ((id, request), outcome) in ids.into_iter().zip(&requests).zip(outcomes) {
+            apply_reconcile_outcome(hub, id, request, outcome).await?;
+            hub.record_worker_tick();
+        }
+    }
+    Ok(())
 }
 
 /// Read under the intent's row lock, in a statement after the lock was taken.
@@ -819,25 +894,14 @@ async fn latest_attempt_key(tx: &mut sqlx::PgConnection, intent_id: Uuid) -> DRe
         .await?)
 }
 
-/// Reconcile one intent by its delivery idempotency key.
-pub async fn reconcile_intent(hub: &Hub, intent_id: Uuid, account_id: &str, key: &str) -> DResult<()> {
-    // Read back through the channel the attempt was submitted on.
-    let transport: Option<String> = sqlx::query_scalar(
-        "select a->>'transport' from publication_intents i join release_revisions r on r.id = i.release_revision_id,
-         jsonb_array_elements(r.actions) a where i.id = $1 and a->>'account_id' = i.account_id",
-    )
-    .bind(intent_id)
-    .fetch_optional(&hub.db)
-    .await?
-    .flatten();
-    let publisher = match publisher_for(&hub.channels, &hub.publisher, transport.as_deref()) {
-        Ok(p) => p.clone(),
-        Err(e) => {
-            tracing::warn!(%intent_id, %e, "no channel to reconcile through");
-            return Ok(());
-        }
-    };
-    let found = match publisher.lookup(account_id, key).await {
+async fn apply_reconcile_outcome(
+    hub: &Hub,
+    intent_id: Uuid,
+    request: &LookupRequest,
+    outcome: PortResult<Option<ProviderPost>>,
+) -> DResult<()> {
+    let key = request.idempotency_key.as_str();
+    let found = match outcome {
         Ok(f) => f,
         // No read, or a claim with no platform result (n8n `pending`).
         Err(PortError::Unsupported(_) | PortError::Ambiguous(_)) => {
@@ -874,14 +938,18 @@ pub async fn reconcile_intent(hub: &Hub, intent_id: Uuid, account_id: &str, key:
     let next = match &found {
         Some(p) if p.state == ProviderState::Published => "published",
         Some(p) if p.state == ProviderState::Failed => "failed",
+        Some(p) if p.state == ProviderState::OutcomeUnknown => "outcome_unknown",
         // The provider holds a pending record for the latest attempt, but no
         // submit response reached the hub (it crashed after the claim): whether
         // the post exists is unknown. Hand off to an operator; nothing is
         // resubmitted automatically.
         Some(_) if current == "submitting" => "outcome_unknown",
+        // A pending listing cannot disprove a recorded, uncertain outcome.
+        Some(_) if current == "outcome_unknown" && request.provider_post_id.is_some() => "outcome_unknown",
         Some(_) => "accepted",
-        // Provider has no record: definitely not published; re-armable via schedule.
-        None if current != "accepted" => "failed",
+        // A missing recorded ID in a provider's listing does not prove it was never published.
+        None if current != "accepted" && request.provider_post_id.is_none() => "failed",
+        None if current != "accepted" => "outcome_unknown",
         None => "accepted",
     };
     sqlx::query(
@@ -924,7 +992,7 @@ pub async fn resolve_intent(hub: &Hub, actor: &Actor, intent_id: Uuid, input: Re
         .fetch_optional(&mut *tx)
         .await?;
     let current = current.ok_or(DomainError::NotFound("publication intent"))?;
-    // `accepted` is resolvable too: a provider without lookup (Postiz) can never confirm it.
+    // An accepted intent can still need operator resolution if provider confirmation stalls.
     if !matches!(current.as_str(), "outcome_unknown" | "accepted") {
         return Err(conflict("intent_not_unknown", format!("intent is {current}")));
     }

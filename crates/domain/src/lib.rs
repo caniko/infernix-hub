@@ -29,6 +29,7 @@ pub mod notifications;
 pub mod opportunities;
 pub mod outbox;
 pub mod ports;
+pub mod postiz;
 pub mod production;
 pub mod projects;
 pub mod providers;
@@ -101,6 +102,7 @@ pub struct HubConfig {
     pub intel: intel::IntelConfig,
     /// Adapter name → (mode, verification, detail) for the status report.
     pub integrations: Vec<contracts::IntegrationStatus>,
+    pub postiz_periodic_sync: bool,
     /// Opt in to applying verified rewrites to assistant engagement drafts.
     pub humanizer_auto_apply: bool,
     /// How early a timer may fire relative to `due_at` (clock skew).
@@ -130,6 +132,7 @@ pub struct Hub {
     pub windmill: Arc<dyn ports::Windmill>,
     pub comfy: Arc<dyn ports::Comfy>,
     pub publisher: Arc<dyn ports::Publisher>,
+    pub postiz_data: Option<Arc<dyn ports::PostizDataSource>>,
     pub assets: Arc<dyn ports::AssetStore>,
     pub assistant: Arc<dyn ports::Assistant>,
     pub humanizer: Arc<dyn ports::Humanizer>,
@@ -262,19 +265,29 @@ pub(crate) async fn audit(
 }
 
 pub async fn history(db: &PgPool, subject_type: &str, subject_id: &str) -> DResult<Vec<contracts::HistoryEntry>> {
-    history_in_scope(db, subject_type, subject_id, None).await
+    history_in_scope(db, subject_type, subject_id, None, true).await
 }
 
 pub async fn history_for_actor(hub: &Hub, actor: &Actor, subject_type: &str, subject_id: &str) -> DResult<Vec<contracts::HistoryEntry>> {
+    if matches!(subject_type, "intent" | "release") {
+        actor.require(OPERATOR)?;
+    }
     if subject_type == "opportunity" && actor.principal.role == Role::Agent {
         let id = uuid::Uuid::parse_str(subject_id).map_err(|_| DomainError::NotFound("opportunity"))?;
         opportunities::get(hub, actor, id).await?;
     }
-    let owner = (subject_type == "notification" && actor.principal.role == Role::Operator).then_some(actor.principal.name.as_str());
-    history_in_scope(&hub.db, subject_type, subject_id, owner).await
+    let operator = actor.principal.role == Role::Operator;
+    let owner = (subject_type == "notification" && operator).then_some(actor.principal.name.as_str());
+    history_in_scope(&hub.db, subject_type, subject_id, owner, operator).await
 }
 
-async fn history_in_scope(db: &PgPool, subject_type: &str, subject_id: &str, owner: Option<&str>) -> DResult<Vec<contracts::HistoryEntry>> {
+async fn history_in_scope(
+    db: &PgPool,
+    subject_type: &str,
+    subject_id: &str,
+    owner: Option<&str>,
+    include_release_details: bool,
+) -> DResult<Vec<contracts::HistoryEntry>> {
     if matches!(subject_type, "signal" | "intel_source") {
         return Err(DomainError::NotFound("history"));
     }
@@ -289,11 +302,13 @@ async fn history_in_scope(db: &PgPool, subject_type: &str, subject_id: &str, own
             return Err(DomainError::NotFound("renewal"));
         }
     }
+    // Release audits on content can contain intent IDs and raw approval payloads.
     // Old bulk notification audits have no owner marker. Hide those rather than
     // exposing identifiers from the former cross-owner operator view.
     let rows: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(a) from (select id, at, actor, action, subject_type, subject_id, correlation_id, detail
          from audit_log a where subject_type = $1 and subject_id = $2
+           and ($4 or $1 <> 'content' or a.action not like 'release.%')
            and ($1 <> 'notification'
                 or ($2 = '*' and a.detail ? 'owner' and (a.detail->>'owner' is null or a.detail->>'owner' = $3))
                 or exists (select 1 from notifications n where n.id::text=$2 and (n.owner is null or n.owner=$3)))
@@ -302,6 +317,7 @@ async fn history_in_scope(db: &PgPool, subject_type: &str, subject_id: &str, own
     .bind(subject_type)
     .bind(subject_id)
     .bind(owner)
+    .bind(include_release_details)
     .fetch_all(db)
     .await?;
     decode(rows)

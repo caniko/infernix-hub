@@ -87,6 +87,7 @@ pub(crate) fn test_hub(db: PgPool, config: HubConfig) -> Hub {
         windmill: unused.clone(),
         comfy: unused.clone(),
         publisher: unused.clone(),
+        postiz_data: None,
         assets: unused.clone(),
         assistant: unused.clone(),
         humanizer: unused.clone(),

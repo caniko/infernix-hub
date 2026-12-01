@@ -49,6 +49,31 @@ impl HubClient {
         format!("{}/{API_VERSION}{path}", self.base)
     }
 
+    pub async fn postiz_integrations(&self) -> Result<Vec<PostizIntegration>, ClientError> {
+        self.get("/publisher/postiz/integrations").await
+    }
+
+    pub async fn postiz_sync(&self, input: &PostizSyncIn) -> Result<PostizSyncOut, ClientError> {
+        self.send(self.http.post(self.url("/publisher/postiz/sync")).json(input)).await
+    }
+
+    pub async fn postiz_posts(&self, query: &PostizPostsQuery) -> Result<Vec<PostizPost>, ClientError> {
+        self.send(self.http.get(self.url("/publisher/postiz/posts")).query(query)).await
+    }
+
+    pub async fn postiz_find_slot(&self, integration_id: &str) -> Result<PostizSlotOut, ClientError> {
+        if matches!(integration_id, "" | "." | "..") {
+            return Err(ClientError::Transport("invalid Postiz integration ID".into()));
+        }
+        let mut url =
+            reqwest::Url::parse(&self.url("/publisher/postiz/integrations")).map_err(|e| ClientError::Transport(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| ClientError::Transport("hub URL does not support path segments".into()))?
+            .push(integration_id)
+            .push("find-slot");
+        self.send(self.http.get(url)).await
+    }
+
     async fn send<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T, ClientError> {
         let resp = req
             .bearer_auth(&self.token)
@@ -237,6 +262,10 @@ impl HubClient {
     }
     pub async fn intents(&self) -> Result<Vec<PublicationIntent>, ClientError> {
         self.get("/intents").await
+    }
+
+    pub async fn intents_with_query(&self, query: &PublicationIntentsQuery) -> Result<Vec<PublicationIntent>, ClientError> {
+        self.send(self.http.get(self.url("/intents")).query(query)).await
     }
     pub async fn relationships(&self) -> Result<Vec<Relationship>, ClientError> {
         self.get("/relationships").await

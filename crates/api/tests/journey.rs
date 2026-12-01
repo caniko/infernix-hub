@@ -1257,6 +1257,334 @@ async fn accepted_is_tracked_until_confirmed_and_unclaimed_cancel_prevents_dispa
 }
 
 #[tokio::test]
+async fn intent_date_bounds_include_near_term_intents_beyond_the_default_limit() {
+    let Some(h) = harness().await else { return };
+    let account = "fixture-bluesky";
+    let (_, release) = h.ready_release(&[account]).await;
+    let near = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let intent = h.op.schedule(release.id, &ScheduleIn { due_at: near }).await.unwrap().remove(0);
+    domain::sqlx::query(
+        "with future as (
+            insert into release_revisions (id, content_item_id, revision, actions, payload_hash, state, created_by)
+            select gen_random_uuid(), r.content_item_id, n, r.actions, r.payload_hash, 'approved', r.created_by
+            from release_revisions r cross join generate_series(2, 502) n where r.id = $1
+            returning id, revision
+         )
+         insert into publication_intents (id, release_revision_id, account_id, due_at, state)
+         select gen_random_uuid(), id, $2, $3::timestamptz + interval '1 minute' * (revision - 1), 'scheduled' from future",
+    )
+    .bind(release.id)
+    .bind(account)
+    .bind(near)
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+
+    for client in [&h.agent, &h.procedure] {
+        assert!(matches!(client.intents().await.unwrap_err(), ClientError::Api { status: 403, .. }));
+    }
+    let default = h.op.intents().await.unwrap();
+    assert_eq!(default.len(), 500);
+    assert!(!default.iter().any(|i| i.id == intent.id));
+    assert!(default.windows(2).all(|pair| pair[0].due_at > pair[1].due_at));
+
+    let next = near + chrono::Duration::minutes(1);
+    let bounded = PublicationIntentsQuery { start_date: Some(near), end_date: Some(next) };
+    let rows = h.op.intents_with_query(&bounded).await.unwrap();
+    assert_eq!(rows.iter().map(|i| i.due_at).collect::<Vec<_>>(), [near, next]);
+    assert_eq!(rows[0].id, intent.id);
+
+    let since = PublicationIntentsQuery { end_date: None, ..bounded };
+    let rows = h.op.intents_with_query(&since).await.unwrap();
+    assert_eq!(rows.len(), 502, "date queries are not capped at 500");
+    assert_eq!(rows[0].id, intent.id);
+    let until = PublicationIntentsQuery { start_date: None, end_date: Some(near) };
+    let rows = h.op.intents_with_query(&until).await.unwrap();
+    assert_eq!(rows.iter().map(|i| i.id).collect::<Vec<_>>(), [intent.id]);
+
+    let reversed = PublicationIntentsQuery { start_date: Some(next), end_date: Some(near) };
+    assert!(matches!(h.op.intents_with_query(&reversed).await.unwrap_err(), ClientError::Api { status: 400, .. }));
+}
+
+#[tokio::test]
+async fn a_cross_company_agent_cannot_read_publication_details_or_social_accounts() {
+    let Some(h) = harness().await else { return };
+    // Agent principals are not company-scoped; the role must not expose another company's data.
+    let token = "phemus-agent-token";
+    domain::system::issue_token(&h.hub.db, "phemus-agent", Role::Agent, Some(token.into())).await.unwrap();
+    let agent = HubClient::new(&h.url, token);
+    let account_id = "fixture-mastodon";
+    let (item, release) = h.ready_release(&[account_id]).await;
+    h.op.schedule(release.id, &ScheduleIn { due_at: Utc::now() }).await.unwrap();
+    let published = h.fire(&h.armed().await[0]).await.unwrap().intent;
+    assert_eq!(published.state, IntentState::Published);
+    assert_eq!(published.account_id, account_id);
+    assert!(published.provider_post_id.is_some() && published.provider_url.is_some() && !published.attempts.is_empty());
+
+    let detail = h.op.content_detail(item.id).await.unwrap();
+    assert_eq!(detail.releases, [release]);
+    assert_eq!(detail.intents.as_slice(), std::slice::from_ref(&published));
+    assert!(detail.history.iter().any(|entry| entry.action == "release.scheduled"));
+
+    let detail = agent.content_detail(item.id).await.unwrap();
+    assert_eq!(detail.item.id, item.id);
+    assert!(!detail.assets.is_empty());
+    assert!(detail.releases.is_empty() && detail.intents.is_empty());
+    assert!(!detail.history.is_empty() && detail.history.iter().all(|entry| !entry.action.starts_with("release.")));
+    let history: Vec<HistoryEntry> = agent.get(&format!("/history/content/{}", item.id)).await.unwrap();
+    assert_eq!(history, detail.history);
+    let intent_history = format!("/history/intent/{}", published.id);
+    assert!(!h.op.get::<Vec<HistoryEntry>>(&intent_history).await.unwrap().is_empty());
+    assert!(matches!(agent.get::<Vec<HistoryEntry>>(&intent_history).await, Err(ClientError::Api { status: 403, .. })));
+
+    let account = h.op.accounts().await.unwrap().into_iter().find(|account| account.id == account_id).unwrap();
+    assert_eq!(account.company_id, "fixture-company");
+    assert_eq!(account.handle, "@juniper@fixture.social");
+    assert!(matches!(agent.accounts().await, Err(ClientError::Api { status: 403, .. })));
+}
+
+#[tokio::test]
+async fn postiz_sync_filters_links_and_avoids_collisions() {
+    use chrono::Duration;
+    use domain::ports::RemotePostizPost;
+
+    let Some(h) = harness().await else { return };
+    let account = "fixture-bluesky";
+    let fixture = h.fx.publisher.as_ref().unwrap();
+    let integrations = h.op.postiz_integrations().await.unwrap();
+    assert!(integrations.iter().any(|i| i.id == account), "the initial read fills the cache");
+    let (_, release) = h.ready_release(&[account]).await;
+    let at = chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+    let due = h.op.schedule(release.id, &ScheduleIn { due_at: at }).await.unwrap().remove(0);
+    fixture.set_postiz_slot(account, at);
+    let queued = RemotePostizPost {
+        post_id: "queued".into(),
+        integration_id: account.into(),
+        state: "QUEUE".into(),
+        publish_date: at + Duration::minutes(45),
+        release_url: None,
+        content_preview: "planned".into(),
+        raw: json!({"fixture":true}),
+    };
+    let unrelated = RemotePostizPost { post_id: "unrelated".into(), integration_id: "channel + %".into(), ..queued.clone() };
+    let failed =
+        RemotePostizPost { post_id: "failed".into(), publish_date: at + Duration::hours(1), state: "ERROR".into(), ..queued.clone() };
+    let recurring = RemotePostizPost { publish_date: at + Duration::minutes(70), ..queued.clone() };
+    fixture.set_postiz_posts(vec![queued.clone(), recurring.clone(), unrelated.clone(), failed]);
+    let sync_url = format!("{}/v1/publisher/postiz/sync", h.url);
+    let response = reqwest::Client::new().post(&sync_url).bearer_auth("op").send().await.unwrap();
+    let synced: PostizSyncOut = response.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!((synced.integrations_synced, synced.posts_synced), (2, 4));
+    let slot = h.op.postiz_find_slot(account).await.unwrap();
+    assert_eq!(slot.postiz_suggested_at, at);
+    assert_eq!(slot.suggested_at, at + Duration::minutes(100));
+    assert!(slot.adjusted_for_collision);
+    assert_eq!(slot.collisions.len(), 3);
+    assert_eq!((slot.collisions[0].source.as_str(), slot.collisions[0].id.as_str()), ("hub_intent", due.id.to_string().as_str()));
+    for (collision, occurrence) in slot.collisions[1..].iter().zip([queued, recurring.clone()]) {
+        assert_eq!((collision.source.as_str(), collision.id.as_str()), ("postiz_post", "queued"));
+        assert_eq!(collision.scheduled_at, occurrence.publish_date);
+    }
+    fixture.set_postiz_slot("channel + %", at);
+    assert_eq!(h.op.postiz_find_slot("channel + %").await.unwrap().suggested_at, at, "client encodes the path segment");
+
+    let timer = h.armed().await.remove(0);
+    let dispatched = h.fire(&timer).await.unwrap().intent;
+    fixture.set_postiz_posts(vec![recurring.clone(), unrelated]);
+    let narrow_window = PostizSyncIn { start_date: Some(at - Duration::hours(1)), end_date: Some(at + Duration::minutes(15)) };
+    assert_eq!(h.op.postiz_sync(&narrow_window).await.unwrap().posts_synced, 1);
+    assert_eq!(h.op.postiz_posts(&PostizPostsQuery::default()).await.unwrap().len(), 5, "sync keeps rows outside its window");
+    let _: PostizSyncOut = h.op.post("/publisher/postiz/sync", &json!({})).await.unwrap();
+    let all = h.op.postiz_posts(&PostizPostsQuery::default()).await.unwrap();
+    assert_eq!(all.len(), 3, "the failed post and only the removed occurrence are deleted");
+    assert_eq!(all.iter().filter(|p| p.post_id == "queued").map(|p| p.publish_date).collect::<Vec<_>>(), [recurring.publish_date]);
+    let query =
+        PostizPostsQuery { start_date: narrow_window.start_date, end_date: narrow_window.end_date, integration_id: Some(account.into()) };
+    let posts = h.op.postiz_posts(&query).await.unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].intent_id, Some(due.id));
+    assert_eq!(Some(&posts[0].post_id), dispatched.provider_post_id.as_ref());
+    assert_eq!(posts[0].state, "PUBLISHED");
+    assert_eq!(posts[0].release_url, dispatched.provider_url);
+    for client in [&h.agent, &h.procedure, &h.ingest] {
+        for error in [
+            client.postiz_integrations().await.unwrap_err(),
+            client.get::<Vec<PostizIntegration>>("/publisher/postiz/integrations?refresh=true").await.unwrap_err(),
+            client.postiz_posts(&query).await.unwrap_err(),
+            client.postiz_find_slot(account).await.unwrap_err(),
+            client.postiz_sync(&PostizSyncIn::default()).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, ClientError::Api { status: 403, .. }));
+        }
+    }
+    let query = PostizPostsQuery { integration_id: Some("channel + %".into()), ..Default::default() };
+    assert_eq!(h.op.postiz_posts(&query).await.unwrap()[0].post_id, "unrelated");
+    let slot = h.op.postiz_find_slot(account).await.unwrap();
+    assert_eq!(slot.collisions.len(), 1, "only the fixture dispatch occupies this slot");
+    assert_eq!(slot.collisions[0].id, posts[0].post_id);
+    fixture.set_postiz_integrations(vec![]);
+    let integrations: Vec<PostizIntegration> = h.op.get("/publisher/postiz/integrations?refresh=true").await.unwrap();
+    assert!(integrations.is_empty(), "refresh removes stale channels");
+    let audits: i64 =
+        domain::sqlx::query_scalar("select count(*) from audit_log where action = 'postiz.synced'").fetch_one(&h.hub.db).await.unwrap();
+    assert_eq!(audits, 3);
+
+    let long = PostizSyncIn { start_date: Some(at), end_date: Some(at + Duration::days(181)) };
+    let backwards = PostizPostsQuery { start_date: Some(at), end_date: Some(at - Duration::seconds(1)), integration_id: None };
+    for error in [h.op.postiz_sync(&long).await.unwrap_err(), h.op.postiz_posts(&backwards).await.unwrap_err()] {
+        assert!(matches!(error, ClientError::Api { status: 422, .. }));
+    }
+    h.op.postiz_sync(&PostizSyncIn::default()).await.unwrap();
+    let state_rows: i64 = domain::sqlx::query_scalar("select count(*) from postiz_sync_state").fetch_one(&h.hub.db).await.unwrap();
+    assert_eq!(state_rows, 1, "sync freshness stays a single generation row");
+}
+
+#[tokio::test]
+async fn postiz_worker_reconciles_real_adapter_receipts_without_another_submit() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::response::IntoResponse;
+
+    let Some(h) = harness().await else { return };
+    let accounts = ["fixture-mastodon", "fixture-bluesky", "fixture-postiz-queue"];
+    h.add_account(accounts[2], "fixture").await;
+    let (_, release) = h.ready_release(&accounts).await;
+    h.op.schedule(release.id, &ScheduleIn { due_at: Utc::now() }).await.unwrap();
+    let timers = h.armed().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let remote = Arc::new(Mutex::new(Vec::new()));
+    let reads = remote.clone();
+    let writes = remote.clone();
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let gets = get_count.clone();
+    let url = "https://example.test/confirmed";
+    let server = tokio::spawn(async move {
+        let posts = axum::routing::get(move || {
+            gets.fetch_add(1, Ordering::SeqCst);
+            let rows = reads.lock().unwrap().clone();
+            async move { axum::Json(json!({"posts":rows})) }
+        })
+        .post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let writes = writes.clone();
+            async move {
+                assert_eq!(body["type"], "now");
+                let id = body["posts"][0]["integration"]["id"].as_str().unwrap();
+                let (state, release_url) = match id {
+                    "fixture-mastodon" => ("PUBLISHED", Some(url)),
+                    "fixture-bluesky" | "postiz-retry" => ("ERROR", None),
+                    "fixture-postiz-queue" => ("QUEUE", None),
+                    _ => panic!("expected the Postiz integration ID (Hub account ID), got {id}"),
+                };
+                let post_id = format!("postiz-{id}");
+                let mut writes = writes.lock().unwrap();
+                if id == "postiz-retry" && writes.iter().any(|row: &serde_json::Value| row["id"] == post_id) {
+                    return axum::http::StatusCode::BAD_GATEWAY.into_response();
+                }
+                writes.push(json!({
+                    "id":post_id, "integrationId":id, "state":state, "publishDate":Utc::now(), "releaseURL":release_url,
+                }));
+                axum::Json(json!([{"postId":post_id}])).into_response()
+            }
+        });
+        let router = axum::Router::new()
+            .route("/posts", posts)
+            .route("/upload", axum::routing::post(|| async { axum::Json(json!({"id":"media","path":"/test-media.png"})) }));
+        axum::serve(listener, router).await.unwrap();
+    });
+    let publisher =
+        Arc::new(integrations::live::PostizClient::new(reqwest::Client::new(), integrations::live::PostizConfig::new(base, "test")));
+    // Only the test's hub clone sends to the loopback mock; boot-time approval policy is unchanged.
+    let mut channels = (*h.hub.channels).clone();
+    channels.insert("fixture".into(), publisher);
+    let hub = domain::Hub { channels: Arc::new(channels), ..h.hub.clone() };
+    for timer in timers {
+        let out = domain::release::dispatch(
+            &hub,
+            &timer_trigger(),
+            timer.intent_id.parse().unwrap(),
+            DispatchIn { schedule_revision: timer.schedule_revision, trigger_id: "postiz-test".into() },
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.intent.state, IntentState::Accepted);
+        assert_eq!(out.intent.provider_post_id, Some(format!("postiz-{}", out.intent.account_id)));
+    }
+    assert_eq!(remote.lock().unwrap().len(), 3);
+    worker::reconcile(&hub).await.unwrap();
+    assert_eq!(get_count.load(Ordering::SeqCst), 1, "all three accepted intents share one listing");
+    let intents = h.op.intents().await.unwrap();
+    for (account, state, expected_url) in [
+        (accounts[0], IntentState::Published, Some(url)),
+        (accounts[1], IntentState::OutcomeUnknown, None),
+        (accounts[2], IntentState::Accepted, None),
+    ] {
+        let intent = intents.iter().find(|i| i.account_id == account).unwrap();
+        assert_eq!((intent.state, intent.provider_url.as_deref()), (state, expected_url));
+    }
+    assert_eq!(remote.lock().unwrap().len(), 3);
+    {
+        let mut rows = remote.lock().unwrap();
+        let row = rows.iter_mut().find(|row| row["integrationId"] == accounts[1]).unwrap();
+        row["state"] = json!("PUBLISHED");
+        row["releaseURL"] = json!(url);
+    }
+    worker::reconcile(&hub).await.unwrap();
+    let intent = h.op.intents().await.unwrap().into_iter().find(|i| i.account_id == accounts[1]).unwrap();
+    assert_eq!((intent.state, intent.provider_url.as_deref()), (IntentState::Published, Some(url)));
+
+    h.add_account("postiz-retry", "fixture").await;
+    let (_, retry) = h.ready_release(&["postiz-retry"]).await;
+    for revision in [1, 2] {
+        let intent = h.op.schedule(retry.id, &ScheduleIn { due_at: Utc::now() }).await.unwrap().remove(0);
+        assert_eq!(intent.schedule_revision, revision);
+        domain::release::dispatch(
+            &hub,
+            &timer_trigger(),
+            intent.id,
+            DispatchIn { schedule_revision: revision, trigger_id: format!("retry-{revision}") },
+        )
+        .await
+        .unwrap();
+        worker::reconcile(&hub).await.unwrap();
+        let intent = h.op.intents().await.unwrap().into_iter().find(|i| i.id == intent.id).unwrap();
+        assert_eq!(intent.state, IntentState::OutcomeUnknown);
+        assert_eq!(intent.provider_post_id.is_some(), revision == 1, "an ambiguous retry must not inherit the failed receipt");
+        if revision == 1 {
+            let err = h.op.schedule(retry.id, &ScheduleIn { due_at: Utc::now() }).await.unwrap_err();
+            assert!(matches!(err, ClientError::Api { status: 409, error } if error.code == "intent_not_reschedulable"));
+            let resolved: PublicationIntent =
+                h.op.post(
+                    &format!("/intents/{}/resolve", intent.id),
+                    &ResolveIntentIn { published: false, provider_post_id: None, provider_url: None },
+                )
+                .await
+                .unwrap();
+            assert_eq!(resolved.state, IntentState::Failed);
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn postiz_disabled_mode_has_no_source_or_periodic_sync() {
+    let Some(db) = fresh_db().await else { return };
+    let assets = std::env::temp_dir().join(format!("ihub-test-{}", Uuid::new_v4()));
+    let h = start_with(&db, &assets, |s| s.publisher = AdapterMode::Disabled).await;
+    assert!(h.hub.postiz_data.is_none());
+    assert!(!h.hub.config.postiz_periodic_sync);
+    assert!(domain::postiz::sync_if_configured(&h.hub).await.unwrap().is_none());
+    assert!(h.op.postiz_integrations().await.unwrap().is_empty());
+    for error in
+        [h.op.postiz_sync(&PostizSyncIn::default()).await.unwrap_err(), h.op.postiz_find_slot("fixture-bluesky").await.unwrap_err()]
+    {
+        assert!(matches!(error, ClientError::Api { status: 503, .. }));
+        assert_eq!(code(error), "postiz_disabled");
+    }
+}
+
+#[tokio::test]
 async fn lost_generation_receipt_is_reconciled_by_known_prompt_id() {
     let Some(h) = harness().await else { return };
     h.fx.windmill.as_ref().unwrap().drop_receipts.store(true, std::sync::atomic::Ordering::SeqCst);

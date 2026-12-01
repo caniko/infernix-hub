@@ -1510,9 +1510,77 @@
         "x-roles": "ingest|procedure|operator|agent"
       }
     },
+    "/v1/publisher/postiz/integrations": {
+      "get": {
+        "operationId": "postiz_integrations",
+        "parameters": [
+          {"name": "refresh", "in": "query", "schema": {"type": "boolean", "default": false}}
+        ],
+        "responses": {
+          "200": {"description": "Postiz channels (Vec<PostizIntegration>)"},
+          "403": {"description": "Requires Operator or Procedure"}
+        },
+        "security": [{"bearer": []}],
+        "x-roles": "operator|procedure"
+      }
+    },
+    "/v1/publisher/postiz/sync": {
+      "post": {
+        "operationId": "postiz_sync",
+        "requestBody": {
+          "required": false,
+          "content": {"application/json": {"schema": {"type": "object", "properties": {
+            "start_date": {"type": "string", "format": "date-time"},
+            "end_date": {"type": "string", "format": "date-time"}
+          }}}}
+        },
+        "responses": {
+          "200": {"description": "PostizSyncOut"},
+          "422": {"description": "Invalid sync window"},
+          "503": {"description": "Postiz is disabled or unavailable"}
+        },
+        "security": [{"bearer": []}],
+        "x-roles": "operator|procedure"
+      }
+    },
+    "/v1/publisher/postiz/posts": {
+      "get": {
+        "operationId": "postiz_posts",
+        "parameters": [
+          {"name": "start_date", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "end_date", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "integration_id", "in": "query", "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Synced posts (Vec<PostizPost>)"},
+          "403": {"description": "Requires Operator or Procedure"}
+        },
+        "security": [{"bearer": []}],
+        "x-roles": "operator|procedure"
+      }
+    },
+    "/v1/publisher/postiz/integrations/{integration_id}/find-slot": {
+      "get": {
+        "operationId": "postiz_find_slot",
+        "parameters": [
+          {"name": "integration_id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Collision-checked time (PostizSlotOut), not a reservation"},
+          "403": {"description": "Requires Operator or Procedure"},
+          "503": {"description": "Postiz is disabled or unavailable, or no slot could be found"}
+        },
+        "security": [{"bearer": []}],
+        "x-roles": "operator|procedure"
+      }
+    },
     "/v1/intents": {
       "get": {
         "operationId": "intents",
+        "parameters": [
+          {"name": "start_date", "in": "query", "description": "Inclusive earliest due time", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "end_date", "in": "query", "description": "Inclusive latest due time", "schema": {"type": "string", "format": "date-time"}}
+        ],
         "responses": {
           "200": {
             "content": {
@@ -1525,8 +1593,9 @@
                 }
               }
             },
-            "description": "PublicationIntent[]"
+            "description": "With either bound, all matching intents in ascending due time; otherwise the latest 500 in descending due time."
           },
+          "400": {"description": "Invalid date query (including end_date before start_date)"},
           "4XX": {
             "content": {
               "application/json": {

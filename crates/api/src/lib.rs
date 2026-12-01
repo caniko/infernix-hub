@@ -63,7 +63,9 @@ impl ApiErr {
             DomainError::Forbidden(_) | DomainError::Denied { .. } => StatusCode::FORBIDDEN,
             DomainError::NotFound(_) => StatusCode::NOT_FOUND,
             DomainError::Conflict { .. } => StatusCode::CONFLICT,
-            DomainError::Invalid { code: "invalid_promotion_payload" | "reserved_intel_external_id", .. } => StatusCode::BAD_REQUEST,
+            DomainError::Invalid { code: "invalid_promotion_payload" | "reserved_intel_external_id" | "invalid_intent_window", .. } => {
+                StatusCode::BAD_REQUEST
+            }
             DomainError::Invalid { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             DomainError::Unavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             DomainError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -135,6 +137,7 @@ macro_rules! call {
 
 mod intel;
 pub mod mail_calendar;
+mod postiz;
 
 pub fn router(state: AppState) -> Router {
     router_with(state, Vec::new())
@@ -230,7 +233,8 @@ pub fn router_with(state: AppState, pack_routes: Vec<(String, Router<AppState>)>
         .route("/fixtures/paperclip/approvals", get(fixture_approvals))
         .route("/fixtures/paperclip/approvals/{id}/decide", post(fixture_decide))
         .merge(providers::routes())
-        .merge(mail_calendar::routes());
+        .merge(mail_calendar::routes())
+        .merge(postiz::routes());
     for (id, routes) in pack_routes {
         v1 = v1.nest(&format!("/p/{id}"), routes);
     }
@@ -1157,8 +1161,8 @@ async fn schedule(
 ) -> R<Vec<PublicationIntent>> {
     call!(a, domain::release::schedule(&s.hub, &a, id, b))
 }
-async fn intents(State(s): State<AppState>, Caller(a): Caller) -> R<Vec<PublicationIntent>> {
-    call!(a, domain::release::all_intents(&s.hub, &a))
+async fn intents(State(s): State<AppState>, Caller(a): Caller, Query(query): Query<PublicationIntentsQuery>) -> R<Vec<PublicationIntent>> {
+    call!(a, domain::release::all_intents(&s.hub, &a, query))
 }
 async fn cancel_intent(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>) -> R<PublicationIntent> {
     call!(a, domain::release::cancel_intent(&s.hub, &a, id))
