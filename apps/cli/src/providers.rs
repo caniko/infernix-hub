@@ -35,9 +35,14 @@ pub(super) enum Command {
     Use {
         #[arg(value_parser = provider_id)]
         provider_id: String,
-        account_id: String,
+        #[arg(required_unless_present = "clear")]
+        account_id: Option<String>,
         #[arg(long, conflicts_with = "persistent_scope")]
         pool_override: bool,
+        #[arg(long, requires = "pool_override")]
+        lane: Option<String>,
+        #[arg(long, requires = "pool_override", conflicts_with = "account_id")]
+        clear: bool,
         #[arg(long, value_enum)]
         persistent_scope: Option<Scope>,
         #[arg(long)]
@@ -186,11 +191,21 @@ pub(super) async fn run(client: &HubClient, cmd: Command) -> Result<()> {
             }
         }
         Command::Accounts { provider_id } => {
-            println!("ACCOUNT\tSTATUS\tENROLLMENT\tEMAIL\tPLAN\tPRIORITY\tWEIGHT\tSELECTION");
+            let policy = client.provider_routing(&provider_id).await?.policy;
+            for (label, by_lane, legacy) in [
+                ("requested", policy.requested_preferred_by_lane, policy.requested_preferred_account_id),
+                ("applied", policy.applied_preferred_by_lane, policy.preferred_account_id),
+                ("last_used", policy.last_used_by_lane, policy.last_used_account_id),
+            ] {
+                let values = by_lane.iter().map(|(lane, id)| format!("{}={}", text(lane), text(id))).collect::<Vec<_>>();
+                println!("{label}: {}", if values.is_empty() { text(legacy.as_deref().unwrap_or("—")) } else { values.join(", ") });
+            }
+            println!("ACCOUNT\tLANE\tSTATUS\tENROLLMENT\tEMAIL\tPLAN\tPRIORITY\tWEIGHT\tSELECTION");
             for a in client.provider_accounts(&provider_id).await? {
                 println!(
-                    "{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}{}{}",
+                    "{}\t{}\t{:?}\t{:?}\t{}\t{}\t{}\t{}\t{}{}{}",
                     text(&a.id),
+                    text(a.lane.as_deref().unwrap_or("—")),
                     a.status,
                     a.enrollment_state,
                     text(a.masked_email.as_deref().or(a.email.as_deref()).unwrap_or("—")),
@@ -207,21 +222,28 @@ pub(super) async fn run(client: &HubClient, cmd: Command) -> Result<()> {
             let cmd = ProviderCommand::Quota(QuotaCommand::RefreshQuota { account_id: account.clone() });
             submit(client, &provider_id, cmd, account, None, None).await?;
         }
-        Command::Use { provider_id, account_id, pool_override, persistent_scope, host, user } => {
-            let id = account_id.clone();
+        Command::Use { provider_id, account_id, pool_override, lane, clear: _, persistent_scope, host, user } => {
+            let id = || account_id.clone().ok_or_else(|| anyhow::anyhow!("account_id is required"));
             let command = if pool_override {
-                ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some(id) })
+                ProviderCommand::Routing(match (account_id.clone(), lane) {
+                    (None, Some(lane)) => RoutingCommand::ClearLaneOverride { lane },
+                    (account_id, lane) => RoutingCommand::SetPoolOverride { account_id, lane },
+                })
             } else if let Some(scope) = persistent_scope {
                 let (scope, target) = match scope {
                     Scope::Fleet => ("fleet", None),
                     Scope::Host => ("host", Some(host.clone().ok_or_else(|| anyhow::anyhow!("host scope requires --host"))?)),
                     Scope::User => ("user", Some(user.clone().ok_or_else(|| anyhow::anyhow!("user scope requires --user"))?)),
                 };
-                ProviderCommand::Account(AccountCommand::SelectPersistentAccount { account_id: id, scope: scope.into(), target })
+                ProviderCommand::Account(AccountCommand::SelectPersistentAccount { account_id: id()?, scope: scope.into(), target })
             } else {
-                ProviderCommand::Account(AccountCommand::SelectLocalAccount { account_id: id, host: host.clone(), unix_user: user.clone() })
+                ProviderCommand::Account(AccountCommand::SelectLocalAccount {
+                    account_id: id()?,
+                    host: host.clone(),
+                    unix_user: user.clone(),
+                })
             };
-            submit(client, &provider_id, command, Some(account_id), host, user).await?;
+            submit(client, &provider_id, command, account_id, host, user).await?;
         }
         Command::Collect(options) => collect::run(client, options).await?,
         Command::TransferExport { path } => transfer::export(client, &path).await?,
@@ -239,4 +261,29 @@ fn print_forecast(f: &QuotaForecast) {
         date(f.projected_exhaustion_at),
         f.resets_before_exhaustion
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn pool_override_clear_requires_the_flag_and_no_account() {
+        let parsed = Cli::try_parse_from(["providers", "use", "opencode", "--pool-override", "--lane", "codex", "--clear"]).unwrap();
+        assert!(matches!(parsed.command, Command::Use { account_id: None, lane: Some(lane), clear: true, .. } if lane == "codex"));
+        for args in [
+            vec!["providers", "use", "opencode", "--clear"],
+            vec!["providers", "use", "opencode", "--pool-override"],
+            vec!["providers", "use", "opencode", "account", "--pool-override", "--clear"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
 }

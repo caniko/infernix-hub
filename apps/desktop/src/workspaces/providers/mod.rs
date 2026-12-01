@@ -1047,6 +1047,9 @@ mod tests {
                 pools: vec![],
                 active_account_id: None,
                 preferred_account_id: None,
+                requested_preferred_by_lane: Default::default(),
+                applied_preferred_by_lane: Default::default(),
+                last_used_by_lane: Default::default(),
                 next_pick_account_id: None,
             };
             let mut routed = provider.clone();
@@ -1119,6 +1122,9 @@ mod tests {
                 pools: vec![],
                 active_account_id: None,
                 preferred_account_id: None,
+                requested_preferred_by_lane: Default::default(),
+                applied_preferred_by_lane: Default::default(),
+                last_used_by_lane: Default::default(),
                 next_pick_account_id: None,
             };
             routed.accounts.push(

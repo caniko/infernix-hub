@@ -268,14 +268,15 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                  success_count, failure_count, rolling_starter,
                  error_kind, error_source, error_http_status, error_code, error_message,
                  error_action_hint, error_action_url, error_at, error_consecutive_count, error_backoff_until,
-                  observation_batch_at, publisher_host, publisher_user, source_publisher, updated_at)
+                   observation_batch_at, publisher_host, publisher_user, source_publisher, lane, updated_at)
              values ($1, $2, $3, $4, $5, $6, $7, $8,
                      $9, $10, $11, $12, $13, $14,
                      $15, $16, $17, $18, $19, $20,
                      $21, $22, $23, $24,
-                      $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $42, now())
+                       $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $42, $43, now())
              on conflict (provider_id, id) do update set
                 source_account_id = excluded.source_account_id,
+                lane = coalesce(excluded.lane, model_accounts.lane),
                 display_name = excluded.display_name,
                 email = coalesce(excluded.email, model_accounts.email),
                 masked_email = coalesce(excluded.masked_email, model_accounts.masked_email),
@@ -295,7 +296,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                 host = coalesce(excluded.host, model_accounts.host),
                 unix_user = coalesce(excluded.unix_user, model_accounts.unix_user),
                 credential_fingerprint = coalesce(excluded.credential_fingerprint, model_accounts.credential_fingerprint),
-                last_used_at = coalesce(excluded.last_used_at, model_accounts.last_used_at),
+                last_used_at = greatest(excluded.last_used_at, model_accounts.last_used_at),
                 last_observed_at = greatest(model_accounts.last_observed_at, excluded.last_observed_at),
                 capabilities = excluded.capabilities,
                 success_count = greatest(model_accounts.success_count, excluded.success_count),
@@ -363,6 +364,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         .bind(publisher.map(|p| p.1))
         .bind(reports_error_state)
         .bind(source_publisher)
+        .bind(&acct.lane)
         .execute(&mut *tx)
         .await?;
         if row.rows_affected() == 0 {
@@ -412,6 +414,19 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         }
     }
 
+    // Capture use from legacy snapshots too, before inventory pruning removes the evidence.
+    let account_usage = if batch.routing_status.is_some() {
+        sqlx::query_as::<_, (Option<String>, String, DateTime<Utc>)>(
+            "select distinct on (lane) lane, id, last_used_at from model_accounts
+             where provider_id = $1 and last_used_at is not null
+             order by lane, last_used_at desc, id desc",
+        )
+        .bind(provider_id)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        Vec::new()
+    };
     if let (Some((host, user)), Some(source_publisher)) = (publisher.filter(|_| batch.account_inventory_complete), source_publisher) {
         let ids: Vec<_> = batch.accounts.iter().map(|a| a.id.as_str()).collect();
         sqlx::query(
@@ -517,6 +532,28 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     }
 
     if let Some(routing) = &batch.routing_status {
+        let previous =
+            sqlx::query_scalar::<_, sqlx::types::Json<RoutingPolicy>>("select policy from provider_routing_state where provider_id = $1")
+                .bind(provider_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .map(|policy| policy.0)
+                .unwrap_or_default();
+        let lane_usage = |policy: RoutingPolicy| {
+            policy.last_used_by_lane.into_iter().filter_map(move |(lane, id)| {
+                let at = *policy.last_used_at_by_lane.get(&lane)?;
+                Some((Some(lane), id, at))
+            })
+        };
+        let mut usage: BTreeMap<_, _> = BTreeMap::new();
+        for (lane, id, at) in lane_usage(previous).chain(account_usage).chain(lane_usage(routing.policy.clone())) {
+            if usage.get(&lane).is_none_or(|(last_at, _)| at > *last_at) {
+                usage.insert(lane, (at, id));
+            }
+        }
+        let last_used_account_id = usage.values().max().map(|(_, id)| id.clone());
+        let (last_used_by_lane, last_used_at_by_lane) =
+            usage.into_iter().filter_map(|(lane, (at, id))| lane.map(|lane| ((lane.clone(), id), (lane, at)))).unzip();
         // Only Antigravity uses the proxy pool as its quota source. Claude and
         // OpenCode also use direct-login quota, even when their proxy pool is empty.
         let routed_account_ids = (provider_id == "antigravity"
@@ -546,7 +583,9 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                 router_id = excluded.router_id,
                 revision = greatest(provider_routing_state.revision, excluded.revision),
                 runtime = excluded.runtime,
-                policy = excluded.policy,
+                policy = excluded.policy || jsonb_strip_nulls(jsonb_build_object(
+                    'requested_preferred_account_id', provider_routing_state.policy->'requested_preferred_account_id',
+                    'requested_preferred_by_lane', provider_routing_state.policy->'requested_preferred_by_lane')),
                 clients = excluded.clients,
                 lockouts = excluded.lockouts,
                 recent_logs = excluded.recent_logs,
@@ -561,7 +600,14 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         .bind(&routing.router_id)
         .bind(routing.revision)
         .bind(routing.runtime.as_ref().and_then(|r| serde_json::to_value(r).ok()))
-        .bind(serde_json::to_value(&routing.policy).unwrap_or_else(|_| json!({})))
+        .bind(serde_json::to_value(RoutingPolicy {
+            requested_preferred_account_id: None,
+            requested_preferred_by_lane: BTreeMap::new(),
+            last_used_account_id,
+            last_used_by_lane,
+            last_used_at_by_lane,
+            ..routing.policy.clone()
+        }).unwrap_or_else(|_| json!({})))
         .bind(serde_json::to_value(&routing.clients).unwrap_or_else(|_| json!([])))
         .bind(serde_json::to_value(&routing.lockouts).unwrap_or_else(|_| json!([])))
         .bind(serde_json::to_value(&clean_logs).unwrap_or_else(|_| json!([])))
@@ -971,6 +1017,12 @@ async fn load_descriptor(hub: &Hub, provider_id: &str) -> DResult<ProviderDescri
 }
 
 async fn build_provider_summary(hub: &Hub, descriptor: ProviderDescriptor) -> DResult<ProviderSummary> {
+    let policy: Option<sqlx::types::Json<RoutingPolicy>> =
+        sqlx::query_scalar("select policy from provider_routing_state where provider_id = $1")
+            .bind(&descriptor.id)
+            .fetch_optional(&hub.db)
+            .await?;
+    let policy = policy.map(|p| p.0).unwrap_or_default();
     let routed_account_ids = routed_account_ids(&hub.db, &descriptor.id).await?.map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
     let accounts = load_accounts_with_latest_windows(&hub.db, &descriptor.id, None, None, descriptor.mode == AdapterMode::Live).await?;
     let pool_accounts = accounts.iter().filter(|a| routed_account_ids.as_ref().is_none_or(|ids| ids.contains(&a.id)));
@@ -986,6 +1038,9 @@ async fn build_provider_summary(hub: &Hub, descriptor: ProviderDescriptor) -> DR
         enabled_accounts,
         active_account_id,
         preferred_account_id,
+        requested_preferred_by_lane: policy.requested_preferred_by_lane,
+        applied_preferred_by_lane: policy.applied_preferred_by_lane,
+        last_used_by_lane: policy.last_used_by_lane,
         next_pick_account_id,
         pools,
         accounts,
@@ -1010,7 +1065,7 @@ async fn load_accounts_with_latest_windows(
 ) -> DResult<Vec<ModelAccount>> {
     let acct_rows: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(a) from (
-            select id, provider_id, source_account_id, display_name, email, masked_email, note, plan,
+            select id, provider_id, source_account_id, lane, display_name, email, masked_email, note, plan,
                    tier_multiplier, enabled, priority, weight, cooldown_until, status_message,
                    is_active, is_preferred, is_next_pick, enrollment_state, host, unix_user,
                    credential_fingerprint, last_used_at, last_observed_at, capabilities,
@@ -1473,7 +1528,7 @@ fn build_forecast(
 
 // ── Capability-Gated Typed Operations ───────────────────────────────────────
 
-pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, input: SubmitOperationIn) -> DResult<ProviderOperation> {
+pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut input: SubmitOperationIn) -> DResult<ProviderOperation> {
     actor.require(OPERATOR)?;
     if input.idempotency_key.trim().is_empty() {
         return Err(invalid("missing_idempotency_key", "idempotency_key is required"));
@@ -1487,6 +1542,18 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, input
     let required = input.command.required_capability();
     if !desc.capabilities.contains(&required) {
         return Err(invalid("capability_unsupported", format!("provider {provider_id} does not support {:?}", required)));
+    }
+    match &input.command {
+        ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id, lane: Some(lane) }) => {
+            if account_id.is_none() {
+                return Err(invalid("invalid_routing_command", "use clear_lane_override to clear a lane"));
+            }
+            validate_override_lane(&desc.family, lane)?;
+        }
+        ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+            validate_override_lane(&desc.family, lane)?;
+        }
+        _ => {}
     }
 
     let cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
@@ -1533,6 +1600,22 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, input
     let op_id = Uuid::new_v4();
     let command_kind = input.command.kind_name();
     let mut tx = hub.db.begin().await?;
+    match &mut input.command {
+        ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id, lane }) => {
+            *lane = resolve_override_lane(&mut tx, provider_id, lane.as_deref(), account_id.as_deref())
+                .await?
+                .as_deref()
+                .map(|lane| validate_override_lane(&desc.family, lane).map(str::to_owned))
+                .transpose()?;
+            record_requested_override(&mut tx, provider_id, lane.as_deref(), account_id.as_deref()).await?;
+        }
+        ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+            *lane = validate_override_lane(&desc.family, lane)?.to_owned();
+            record_requested_override(&mut tx, provider_id, Some(lane), None).await?;
+        }
+        _ => {}
+    }
+    let cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
     sqlx::query(
         "insert into model_operations
             (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command,
@@ -1651,6 +1734,133 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, input
     get_operation(hub, actor, op_id).await
 }
 
+fn validate_override_lane(family: &str, lane: &str) -> DResult<&'static str> {
+    canonical_routing_lane(lane)
+        .filter(|lane| lane_belongs_to_provider(family, lane))
+        .ok_or_else(|| invalid("invalid_routing_lane", "lane does not belong to provider"))
+}
+
+async fn resolve_override_lane(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: &str,
+    lane: Option<&str>,
+    account_id: Option<&str>,
+) -> DResult<Option<String>> {
+    if let Some(lane) = lane {
+        return Ok(Some(lane.to_owned()));
+    }
+    let Some(id) = account_id else { return Ok(None) };
+    Ok(sqlx::query_scalar("select lane from model_accounts where provider_id = $1 and id = $2")
+        .bind(provider_id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten())
+}
+
+async fn lock_routing_policy(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, provider_id: &str) -> DResult<RoutingPolicy> {
+    sqlx::query("insert into provider_routing_state (provider_id) values ($1) on conflict do nothing")
+        .bind(provider_id)
+        .execute(&mut **tx)
+        .await?;
+    let policy: sqlx::types::Json<RoutingPolicy> =
+        sqlx::query_scalar("select policy from provider_routing_state where provider_id = $1 for update")
+            .bind(provider_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(policy.0)
+}
+
+async fn record_requested_override(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: &str,
+    lane: Option<&str>,
+    id: Option<&str>,
+) -> DResult<()> {
+    let policy = lock_routing_policy(tx, provider_id).await?;
+    let mut by_lane = policy.requested_preferred_by_lane;
+    let preferred = match (lane, id) {
+        (Some(lane), Some(id)) => {
+            by_lane.insert(lane.to_owned(), id.to_owned());
+            Some(id.to_owned())
+        }
+        (Some(lane), None) => {
+            let removed = by_lane.remove(lane);
+            policy.requested_preferred_account_id.filter(|id| removed.as_ref() != Some(id)).or_else(|| by_lane.values().next().cloned())
+        }
+        (None, Some(id)) => Some(id.to_owned()),
+        (None, None) => {
+            by_lane.clear();
+            None
+        }
+    };
+    sqlx::query("update provider_routing_state set policy = policy || $2, updated_at = now() where provider_id = $1")
+        .bind(provider_id)
+        .bind(json!({"requested_preferred_by_lane": by_lane, "requested_preferred_account_id": preferred}))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn apply_pool_override(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: &str,
+    command_lane: Option<&str>,
+    command_id: Option<&str>,
+    receipt: Option<&Value>,
+) -> DResult<()> {
+    let lane =
+        resolve_override_lane(tx, provider_id, command_lane.or_else(|| receipt.and_then(|r| r["lane"].as_str())), command_id).await?;
+    if let Some(lane) = &lane {
+        let family: String =
+            sqlx::query_scalar("select family from model_provider_instances where id = $1").bind(provider_id).fetch_one(&mut **tx).await?;
+        validate_override_lane(&family, lane)?;
+    }
+    let authoritative: Option<BTreeMap<String, String>> =
+        receipt.and_then(|r| r.get("applied_preferred_by_lane")).and_then(|map| serde_json::from_value(map.clone()).ok());
+    let id = match (&authoritative, lane.as_deref()) {
+        (Some(map), Some(lane)) => map.get(lane).map(String::as_str),
+        _ => receipt.and_then(|r| r.get("applied_account_id")).map_or(command_id, Value::as_str),
+    };
+    let clear_family = lane.is_none() && command_id.is_none();
+    sqlx::query(
+        "update model_accounts set is_preferred =
+             case when $4 then coalesce(id = ($5::jsonb ->> lane), false) else coalesce(id = $3, false) end,
+             updated_at = now()
+         where provider_id = $1 and ($4 or lane = $2 or id = $3 or ($2::text is null and lane is null))",
+    )
+    .bind(provider_id)
+    .bind(&lane)
+    .bind(id)
+    .bind(clear_family)
+    .bind(serde_json::to_value(&authoritative).unwrap_or(Value::Null))
+    .execute(&mut **tx)
+    .await?;
+
+    let mut applied = lock_routing_policy(tx, provider_id).await?.applied_preferred_by_lane;
+    match (lane, id) {
+        (Some(lane), Some(id)) => {
+            applied.insert(lane, id.to_owned());
+        }
+        (Some(lane), None) => {
+            applied.remove(&lane);
+        }
+        (None, _) if clear_family => {
+            applied = authoritative.clone().unwrap_or_default();
+        }
+        _ => {}
+    }
+    let preferred = id.or_else(|| applied.values().next().map(String::as_str));
+    sqlx::query(
+        "update provider_routing_state set policy = policy || $2, revision = revision + 1, updated_at = now() where provider_id = $1",
+    )
+    .bind(provider_id)
+    .bind(json!({"applied_preferred_by_lane": applied, "preferred_account_id": preferred}))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Apply hub-persisted metadata reflections for completed commands so DB views stay immediate.
 async fn apply_hub_side_effects(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1709,32 +1919,29 @@ async fn apply_hub_side_effects(
                 .execute(&mut **tx)
                 .await?;
         }
-        ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id }) => {
-            sqlx::query(
-                "update model_accounts set is_preferred = ($2::text is not null and id = $2), updated_at = now() where provider_id = $1",
-            )
-            .bind(provider_id)
-            .bind(account_id)
-            .execute(&mut **tx)
-            .await?;
-            sqlx::query(
-                "update provider_routing_state
-                 set policy = jsonb_set(policy, '{preferred_account_id}', coalesce(to_jsonb($2::text), 'null'::jsonb), true),
-                     revision = revision + 1,
-                     updated_at = now()
-                 where provider_id = $1",
-            )
-            .bind(provider_id)
-            .bind(account_id)
-            .execute(&mut **tx)
-            .await?;
+        ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id, lane }) => {
+            if account_id.is_none() && lane.is_some() {
+                return Err(invalid("invalid_routing_command", "use clear_lane_override to clear a lane"));
+            }
+            apply_pool_override(tx, provider_id, lane.as_deref(), account_id.as_deref(), receipt).await?;
+        }
+        ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+            apply_pool_override(tx, provider_id, Some(lane), None, None).await?;
         }
         ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) => {
             sqlx::query(
                 "insert into provider_routing_state (provider_id, policy, revision, updated_at)
-                 values ($1, $2, 1, now())
+                 values ($1, $2::jsonb - 'last_used_by_lane' - 'last_used_at_by_lane' - 'last_used_account_id', 1, now())
                  on conflict (provider_id) do update set
-                    policy = excluded.policy,
+                    policy = excluded.policy - 'requested_preferred_account_id' - 'requested_preferred_by_lane'
+                        - 'applied_preferred_by_lane'
+                        || jsonb_strip_nulls(jsonb_build_object(
+                            'requested_preferred_account_id', provider_routing_state.policy->'requested_preferred_account_id',
+                            'requested_preferred_by_lane', provider_routing_state.policy->'requested_preferred_by_lane',
+                            'applied_preferred_by_lane', provider_routing_state.policy->'applied_preferred_by_lane',
+                            'last_used_account_id', provider_routing_state.policy->'last_used_account_id',
+                            'last_used_by_lane', provider_routing_state.policy->'last_used_by_lane',
+                            'last_used_at_by_lane', provider_routing_state.policy->'last_used_at_by_lane')),
                     revision = provider_routing_state.revision + 1,
                     updated_at = now()",
             )
@@ -2440,6 +2647,237 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn routing_last_use_survives_inventory_pruning_until_a_newer_request() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let hub = &test_hub(db, Default::default());
+        let actor = internal_operator("routing-test");
+        let provider = "opencode";
+        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+        let account = |id, lane, last_used_at| {
+            json!({
+                "provider_id": provider, "id": id, "source_account_id": id, "display_name": id,
+                "lane": lane, "enabled": true, "last_used_at": last_used_at,
+            })
+        };
+        let mut batch: ObservationBatch = serde_json::from_value(json!({
+            "provider_id": provider, "provider_label": "Native test proxy", "provider_family": "opencode",
+            "source_host": "fixture-proxy", "source_user": "fixture-user", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": now, "account_inventory_complete": true,
+            "accounts": [
+                account("withdrawn", "codex", now),
+                account("backup", "codex", now - chrono::Duration::seconds(2)),
+                account("go", "opencode-go", now - chrono::Duration::seconds(1)),
+            ],
+            "routing_status": {
+                "provider_id": provider, "router_id": "fleetix-proxy", "revision": 1,
+                "clients": [], "lockouts": [], "recent_logs": [],
+                "rolling_starter": RollingWindowStarterConfig::default(), "policy": {},
+            },
+        }))
+        .unwrap();
+        ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+
+        batch.accounts.retain(|a| a.id != "withdrawn");
+        for _ in 0..2 {
+            batch.collected_at += chrono::Duration::seconds(1);
+            ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+            let summary = get_provider(hub, &actor, provider).await.unwrap();
+            assert!(!summary.accounts.iter().any(|a| a.id == "withdrawn"));
+            let policy = get_routing(hub, &actor, provider).await.unwrap().policy;
+            assert_eq!(policy.last_used_by_lane["codex"], "withdrawn");
+            assert_eq!(policy.last_used_at_by_lane["codex"], now);
+            assert_eq!(policy.last_used_account_id.as_deref(), Some("withdrawn"));
+        }
+
+        batch.collected_at += chrono::Duration::seconds(1);
+        batch.accounts.iter_mut().find(|a| a.id == "backup").unwrap().last_used_at = Some(batch.collected_at);
+        let used_at = batch.collected_at;
+        ingest_pushed_observations(hub, &actor, provider, batch).await.unwrap();
+        let policy = get_routing(hub, &actor, provider).await.unwrap().policy;
+        assert_eq!(policy.last_used_by_lane["codex"], "backup");
+        assert_eq!(policy.last_used_at_by_lane["codex"], used_at);
+        assert_eq!(policy.last_used_account_id.as_deref(), Some("backup"));
+        hub.db.close().await;
+        sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pool_override_keeps_requested_applied_and_last_used_independent() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let hub = &test_hub(db, Default::default());
+        let actor = internal_operator("routing-test");
+        let provider = "routing-test-proxy";
+        let initial = json!({"codex":"primary","opencode-go":"go"});
+        let accounts = [("primary", "codex"), ("backup", "codex"), ("go", "opencode-go")].map(|(id, lane)| {
+            json!({
+                "provider_id": provider, "id": id, "source_account_id": id, "display_name": id,
+                "lane": lane, "enabled": true, "is_preferred": id != "backup",
+            })
+        });
+        let mut batch: ObservationBatch = serde_json::from_value(json!({
+            "provider_id": provider, "provider_label": "Native test proxy", "provider_family": "opencode",
+            "source_host": "fixture-proxy", "source_user": "fixture-user", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": Utc::now(), "capabilities": ["set_pool_override"],
+            "accounts": accounts,
+            "routing_status": {
+                "provider_id": provider, "revision": 1, "clients": [], "lockouts": [], "recent_logs": [],
+                "rolling_starter": RollingWindowStarterConfig::default(),
+                "policy": {
+                "preferred_account_id": "primary", "applied_preferred_by_lane": initial,
+                },
+            },
+        }))
+        .unwrap();
+        ingest_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+        let submit_routing = |command: RoutingCommand, target_account_id: Option<String>| {
+            submit_operation(
+                hub,
+                &actor,
+                provider,
+                SubmitOperationIn {
+                    idempotency_key: Uuid::new_v4().to_string(),
+                    expected_revision: None,
+                    target_account_id,
+                    target_host: None,
+                    target_user: None,
+                    command: ProviderCommand::Routing(command),
+                },
+            )
+        };
+        let submit = |id: Option<&str>, lane: Option<&str>| {
+            submit_routing(
+                RoutingCommand::SetPoolOverride { account_id: id.map(str::to_owned), lane: lane.map(str::to_owned) },
+                id.map(str::to_owned),
+            )
+        };
+        let clear = |lane: &str| submit_routing(RoutingCommand::ClearLaneOverride { lane: lane.into() }, None);
+        assert!(matches!(clear("codex").await, Err(DomainError::Invalid { code: "capability_unsupported", .. })));
+        assert!(matches!(submit(None, Some("codex")).await, Err(DomainError::Invalid { code: "invalid_routing_command", .. })));
+        assert!(matches!(submit(Some("backup"), Some("anthropic")).await, Err(DomainError::Invalid { code: "invalid_routing_lane", .. })));
+        sqlx::query("update model_accounts set lane = 'claude' where provider_id = $1 and id = 'backup'")
+            .bind(provider)
+            .execute(&hub.db)
+            .await
+            .unwrap();
+        assert!(matches!(submit(Some("backup"), None).await, Err(DomainError::Invalid { code: "invalid_routing_lane", .. })));
+        assert!(get_provider(hub, &actor, provider).await.unwrap().requested_preferred_by_lane.is_empty());
+        let operations: i64 = sqlx::query_scalar("select count(*) from model_operations where provider_id = $1")
+            .bind(provider)
+            .fetch_one(&hub.db)
+            .await
+            .unwrap();
+        assert_eq!(operations, 0);
+        sqlx::query("update model_accounts set lane = 'codex' where provider_id = $1 and id = 'backup'")
+            .bind(provider)
+            .execute(&hub.db)
+            .await
+            .unwrap();
+        let report = |id, status, receipt| report_operation_receipt(hub, &actor, id, OperationReceiptIn { status, receipt, error: None });
+        let summary = || get_provider(hub, &actor, provider);
+        let failed = submit(Some("backup"), None).await.unwrap();
+        assert_eq!(failed.status, OperationStatus::Pending);
+        assert!(
+            matches!(failed.command, ProviderCommand::Routing(RoutingCommand::SetPoolOverride { lane: Some(ref lane), .. }) if lane == "codex")
+        );
+        let pending = summary().await.unwrap();
+        assert_eq!(pending.requested_preferred_by_lane["codex"], "backup");
+        assert_eq!(pending.applied_preferred_by_lane["codex"], "primary");
+        assert!(pending.accounts.iter().find(|a| a.id == "primary").unwrap().is_preferred);
+        report(failed.id, OperationStatus::Failed, None).await.unwrap();
+        assert_eq!(summary().await.unwrap().applied_preferred_by_lane["codex"], "primary");
+
+        let succeeded = submit(Some("backup"), Some("codex")).await.unwrap();
+        let applied = json!({"codex":"backup","opencode-go":"go"});
+        report(
+            succeeded.id,
+            OperationStatus::Succeeded,
+            Some(json!({
+                "ok":true,"lane":"codex","applied_account_id":"backup","applied_preferred_by_lane":applied
+            })),
+        )
+        .await
+        .unwrap();
+        let received = summary().await.unwrap();
+        assert_eq!(received.applied_preferred_by_lane["codex"], "backup");
+        assert_eq!(received.accounts.iter().filter(|a| a.is_preferred).count(), 2);
+        assert!(received.accounts.iter().find(|a| a.id == "go").unwrap().is_preferred);
+
+        batch.collected_at += chrono::Duration::seconds(1);
+        for account in &mut batch.accounts {
+            account.is_preferred = account.id != "primary";
+            account.last_used_at = match account.id.as_str() {
+                "primary" => Some(batch.collected_at),
+                "go" => Some(batch.collected_at - chrono::Duration::seconds(1)),
+                _ => None,
+            };
+        }
+        let routing = batch.routing_status.as_mut().unwrap();
+        routing.policy.preferred_account_id = Some("backup".into());
+        routing.policy.applied_preferred_by_lane = serde_json::from_value(applied).unwrap();
+        routing.policy.last_used_account_id = Some("primary".into());
+        routing.policy.last_used_by_lane.insert("codex".into(), "primary".into());
+        routing.policy.requested_preferred_by_lane.insert("codex".into(), "not-owned-by-proxy".into());
+        ingest_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+        let observed = summary().await.unwrap();
+        assert_eq!(observed.requested_preferred_by_lane["codex"], "backup");
+        assert_eq!(observed.applied_preferred_by_lane["codex"], "backup");
+        assert_eq!(observed.last_used_by_lane["codex"], "primary");
+
+        batch.collected_at += chrono::Duration::seconds(1);
+        for account in &mut batch.accounts {
+            account.last_used_at = None;
+        }
+        let policy = &mut batch.routing_status.as_mut().unwrap().policy;
+        policy.last_used_account_id = None;
+        policy.last_used_by_lane.clear();
+        batch.capabilities.insert(ProviderCapability::ClearLaneOverride);
+        ingest_observations(hub, &actor, provider, batch).await.unwrap();
+        let after_restart = get_routing(hub, &actor, provider).await.unwrap();
+        assert_eq!(after_restart.policy.last_used_account_id.as_deref(), Some("primary"));
+        assert_eq!(
+            after_restart.policy.last_used_by_lane,
+            BTreeMap::from([("codex".into(), "primary".into()), ("opencode-go".into(), "go".into())])
+        );
+
+        assert!(matches!(clear("anthropic").await, Err(DomainError::Invalid { code: "invalid_routing_lane", .. })));
+        let mut tx = hub.db.begin().await.unwrap();
+        let invalid_clear = ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane: "anthropic".into() });
+        assert!(matches!(
+            apply_hub_side_effects(&mut tx, Uuid::new_v4(), provider, &invalid_clear, None).await,
+            Err(DomainError::Invalid { code: "invalid_routing_lane", .. })
+        ));
+        tx.rollback().await.unwrap();
+        let cleared = clear("openai").await.unwrap();
+        report(
+            cleared.id,
+            OperationStatus::Succeeded,
+            Some(json!({
+                "ok":true,"lane":"codex","applied_account_id":null,"applied_preferred_by_lane":{"opencode-go":"go"}
+            })),
+        )
+        .await
+        .unwrap();
+        let cleared = summary().await.unwrap();
+        assert!(!cleared.requested_preferred_by_lane.contains_key("codex"));
+        assert!(!cleared.applied_preferred_by_lane.contains_key("codex"));
+        assert_eq!(cleared.applied_preferred_by_lane["opencode-go"], "go");
+        assert!(cleared.accounts.iter().find(|a| a.id == "go").unwrap().is_preferred);
+        assert_eq!(cleared.last_used_by_lane["codex"], "primary");
+        hub.db.close().await;
+        sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+    }
+
     #[test]
     fn pool_forecast_weights_mixed_tiers_and_keeps_resets_per_account() {
         let now = DateTime::UNIX_EPOCH;
@@ -2505,6 +2943,7 @@ mod tests {
             id: id.into(),
             provider_id: "test".into(),
             source_account_id: id.into(),
+            lane: None,
             display_name: id.into(),
             email: Some(format!("{id}@example.com")),
             masked_email: Some(mask_email(&format!("{id}@example.com"))),

@@ -47,6 +47,9 @@ impl SpillwayProxyProvider {
         ]);
         if v8 {
             descriptor.capabilities.extend([SetWeight, SetCapacity, RenewLogin, SetPoolOverride, MoveConversation]);
+            if matches!(family, "opencode" | "claude" | "antigravity") {
+                descriptor.capabilities.insert(ClearLaneOverride);
+            }
             if matches!(family, "claude" | "codex") {
                 descriptor.evidence_kinds.insert(EvidenceKind::ResetGrants);
                 descriptor.capabilities.extend([RefreshQuota, RefreshGrants, ClaimResetGrant, StartRollingWindow]);
@@ -106,6 +109,7 @@ impl SpillwayProxyProvider {
         str_field(&raw["provider"])
             .or_else(|| str_field(&raw["type"]))
             .is_some_and(|provider| provider.eq_ignore_ascii_case(&self.descriptor.family))
+            || matches!((self.descriptor.family.as_str(), wire_lane(raw)), ("opencode", Some("codex" | "opencode-go")))
     }
 
     async fn inventory(&self, token: &str) -> PortResult<Value> {
@@ -301,20 +305,34 @@ impl SpillwayProxyProvider {
     }
 
     async fn submit_routing(&self, token: &str, command: RoutingCommand) -> PortResult<ProviderDispatch> {
+        let validate_lane = |lane: &str| {
+            canonical_routing_lane(lane)
+                .filter(|lane| lane_belongs_to_provider(&self.descriptor.family, lane))
+                .ok_or_else(|| rejected(400, "lane does not belong to provider"))
+        };
         match command {
-            RoutingCommand::SetPoolOverride { account_id } => {
-                let index = match account_id {
-                    Some(id) => auth_index(&self.quota_account(token, &id).await?)?.to_owned(),
+            RoutingCommand::SetPoolOverride { account_id, lane } => {
+                if account_id.is_none() && lane.is_some() {
+                    return Err(rejected(400, "use clear_lane_override to clear a lane"));
+                }
+                let lane = lane.as_deref().map(validate_lane).transpose()?;
+                let index = match &account_id {
+                    Some(id) => auth_index(&self.quota_account(token, id).await?)?.to_owned(),
                     None => String::new(),
                 };
                 self.update(
                     token,
                     Method::PUT,
                     "/routing/preferred-auth",
-                    json!({"provider": self.descriptor.family, "auth_index": index}),
+                    json!({"provider": lane.unwrap_or(&self.descriptor.family), "auth_index": index}),
                 )
                 .await?;
-                completed(json!({"applied": true, "override_enabled": !index.is_empty()}))
+                completed(json!({"applied": true, "override_enabled": !index.is_empty(), "lane": lane, "applied_account_id": account_id}))
+            }
+            RoutingCommand::ClearLaneOverride { lane } => {
+                let lane = validate_lane(&lane)?;
+                self.update(token, Method::PUT, "/routing/preferred-auth", json!({"provider": lane, "auth_index": ""})).await?;
+                completed(json!({"applied": true, "override_enabled": false, "lane": lane, "applied_account_id": null}))
             }
             RoutingCommand::MoveConversation { session_id, target_account_id, include_subagents } => {
                 if !include_subagents {
@@ -668,6 +686,18 @@ impl ModelProvider for SpillwayProxyProvider {
         .flatten()
         .find_map(parse_route_strategy)
         .unwrap_or_default();
+        let mut last_used_by_lane = BTreeMap::new();
+        let mut last_used_account = None;
+        for account in &batch.accounts {
+            if let Some(at) = account.last_used_at {
+                let use_at = (at, &account.id);
+                last_used_account = last_used_account.max(Some(use_at));
+                if let Some(lane) = &account.lane {
+                    let last = last_used_by_lane.entry(lane.clone()).or_insert(use_at);
+                    *last = (*last).max(use_at);
+                }
+            }
+        }
         let policy = RoutingPolicy {
             strategy: route_strategy,
             session_affinity_secs: if config["routing"]["session-affinity"].as_bool() == Some(false) {
@@ -681,6 +711,15 @@ impl ModelProvider for SpillwayProxyProvider {
                 ApiKeyOrder::KeysLast
             },
             preferred_account_id: batch.accounts.iter().find(|a| a.is_preferred).map(|a| a.id.clone()),
+            applied_preferred_by_lane: batch
+                .accounts
+                .iter()
+                .filter(|a| a.enabled && a.is_preferred)
+                .filter_map(|a| Some((a.lane.clone()?, a.id.clone())))
+                .collect(),
+            last_used_account_id: last_used_account.map(|(_, id)| id.clone()),
+            last_used_at_by_lane: last_used_by_lane.iter().map(|(lane, (at, _))| (lane.clone(), *at)).collect(),
+            last_used_by_lane: last_used_by_lane.into_iter().map(|(lane, (_, id))| (lane, id.clone())).collect(),
             ..RoutingPolicy::default()
         };
         let debug_logs = config["debug"].as_bool().or_else(|| config["logging"]["debug"].as_bool()).unwrap_or(false);
@@ -810,7 +849,20 @@ fn set_identity(group: &mut Value, mode: RequestIdentityMode) {
     }
 }
 
+fn wire_lane(raw: &Value) -> Option<&'static str> {
+    match str_field(&raw["lane"]).or_else(|| str_field(&raw["provider"])).or_else(|| str_field(&raw["type"]))? {
+        "codex" | "openai" | "openai_compat" => Some("codex"),
+        "opencode-go" | "go" => Some("opencode-go"),
+        "claude" | "anthropic" => Some("claude"),
+        "antigravity" | "google" | "gemini" => Some("antigravity"),
+        _ => None,
+    }
+}
+
 fn read_account(account: &mut ModelAccount, raw: &Value, quota_row: bool, now: DateTime<Utc>) {
+    if let Some(lane) = wire_lane(raw) {
+        account.lane = Some(lane.into());
+    }
     if let Some(label) = str_field(&raw["label"]) {
         account.display_name = label.into();
     }

@@ -536,7 +536,7 @@ async fn act(action: Action, client: &HubClient, desktop: &mut Desktop, state: &
             let target_host = target.and_then(|a| a.host.clone());
             let target_user = target.and_then(|a| a.unix_user.clone());
             let command = if pool_override {
-                ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: account_id.clone() })
+                ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: account_id.clone(), lane: None })
             } else if let Some(aid) = account_id.clone() {
                 ProviderCommand::Account(AccountCommand::SelectLocalAccount {
                     account_id: aid,

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::IpAddr,
     sync::Arc,
@@ -283,23 +283,20 @@ pub(crate) fn override_account(pool: &mut Pool, lane: Option<Lane>, id: Option<&
                 .ok_or_else(missing)
         })
         .transpose()?;
-    let changed = if let Some((lane, id)) = account {
-        pool.overrides.insert(lane, id.clone()).as_deref() != Some(id.as_str())
-    } else if let Some(lane) = lane {
-        let had_override = pool.overrides.remove(&lane).is_some();
-        if pool.policy.preferred_account_id.as_deref().and_then(|id| pool.find(id)).is_some_and(|a| a.lane == lane) {
-            pool.policy.preferred_account_id = None;
-            true
-        } else {
-            had_override
-        }
-    } else {
-        let changed = !pool.overrides.is_empty() || pool.policy.preferred_account_id.is_some();
-        pool.overrides.clear();
+    if let Some((lane, id)) = account {
+        let mut next = pool.overrides.clone();
+        next.insert(lane, id);
+        return pool.set_overrides(next).map_err(|_| disk());
+    }
+    clear_overrides(pool, lane.as_slice(), lane.is_none())
+}
+
+pub(crate) fn clear_overrides(pool: &mut Pool, lanes: &[Lane], all: bool) -> Result<(), Failure> {
+    let mut next = pool.overrides.clone();
+    next.retain(|lane, _| !all && !lanes.contains(lane));
+    pool.set_overrides(next).map_err(|_| disk())?;
+    if pool.policy.preferred_account_id.as_deref().is_some_and(|id| all || pool.find(id).is_some_and(|a| lanes.contains(&a.lane))) {
         pool.policy.preferred_account_id = None;
-        changed
-    };
-    if changed {
         pool.revision += 1;
     }
     Ok(())
@@ -333,7 +330,11 @@ fn preferred(pool: &Pool) -> Value {
             Some((lane.name().into(), json!(index)))
         })
         .collect::<Map<String, Value>>();
-    json!({"preferred":preferred})
+    let preferred_ids: BTreeMap<_, _> = [Lane::Claude, Lane::Codex, Lane::Google, Lane::Go]
+        .into_iter()
+        .filter_map(|lane| Some((lane.name(), pool.preferred(lane)?)))
+        .collect();
+    json!({"preferred":preferred,"preferred_ids":preferred_ids})
 }
 
 async fn move_session(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Value>) -> Reply {
@@ -460,10 +461,28 @@ struct Name {
 
 async fn upload(State(proxy): State<Arc<Proxy>>, Query(query): Query<Name>, Json(raw): Json<Value>) -> Reply {
     let name = query.name.as_deref().ok_or_else(|| bad("credential file name required"))?;
-    let accounts = parse_credentials(name, &raw, false).map_err(|_| bad("unsupported credential document"))?;
+    let mut accounts = parse_credentials(name, &raw, false).map_err(|_| bad("unsupported credential document"))?;
     let hydrate_google = accounts.iter().any(Account::needs_google_metadata);
     let credential_guard = proxy.oauth_refresh.lock().await;
+    let is_codex = |a: &Account| a.lane == Lane::Codex && !a.api_key;
+    if accounts.iter().any(is_codex) {
+        if proxy.state.read().await.pool.suppression_unavailable() {
+            return Err(Failure(StatusCode::SERVICE_UNAVAILABLE, "credential suppression records are unavailable"));
+        }
+        proxy.verify_pool_codex_identities(true).await;
+        for account in accounts.iter_mut().filter(|a| is_codex(a)) {
+            account.verified_codex_identity = proxy.verify_codex_jwt_identity(&account.access).await;
+        }
+    }
     let mut state = proxy.state.write().await;
+    if accounts.iter().any(|account| state.pool.is_suppressed_credential(account)) {
+        return Err(Failure(StatusCode::CONFLICT, "credential is already managed by a provenance enrollment"));
+    }
+    if state.pool.accounts.values().any(|old| {
+        old.provenance_manifest.is_some() && accounts.iter().any(|uploaded| crate::pool::codex_same_verified_identity(old, uploaded))
+    }) {
+        return Err(Failure(StatusCode::CONFLICT, "account is already managed by a provenance enrollment"));
+    }
     if state.pool.accounts.values().any(|a| a.name == name && a.local) {
         return Err(Failure(StatusCode::CONFLICT, "discovered accounts cannot be overwritten"));
     }

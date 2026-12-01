@@ -1350,6 +1350,7 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
             id: "live-ag:real".into(),
             provider_id: "live-ag".into(),
             source_account_id: "real".into(),
+            lane: None,
             display_name: "Real".into(),
             email: None,
             masked_email: None,

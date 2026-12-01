@@ -502,6 +502,14 @@ impl Collector {
                 let id = self.proxy_id(provider, row)?;
                 let source_id = id.strip_prefix(provider)?.strip_prefix(':')?;
                 let mut a = model_account(provider, source_id, str_field(&row["label"]).unwrap_or("Local proxy account"));
+                a.lane = proxy_family(provider, row).map(|name| {
+                    match name {
+                        "openai" => "codex",
+                        "opencode" => "opencode-go",
+                        name => name,
+                    }
+                    .to_owned()
+                });
                 a.masked_email = str_field(&row["email"]).map(mask_email);
                 a.plan = str_field(&row["plan"]["label"]).map(str::to_owned);
                 a.enabled = row["disabled"].as_bool() != Some(true);
@@ -532,7 +540,7 @@ impl Collector {
                     .map(AccountError::summary)
                     .or_else(|| legacy_error.then(|| "Local proxy reports an account error".into()));
                 if str_field(&row["auth_index"]).is_some() && !row["api_key"].is_object() {
-                    a.capabilities.extend([REFRESH, OVERRIDE]);
+                    a.capabilities.extend([REFRESH, OVERRIDE, ProviderCapability::ClearLaneOverride]);
                 }
                 a.windows = row["windows"]
                     .as_array()
@@ -632,7 +640,7 @@ impl Collector {
                     .await
                     .map_err(|_| failed("Hub did not accept refreshed observations"))?;
             }
-            ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some(target) }) => {
+            ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some(target), lane }) => {
                 if op.target_host.as_deref() != Some(&self.host) || op.target_user.as_deref() != Some(&self.user) {
                     return Err(failed("Local proxy switching requires an explicit host and user"));
                 }
@@ -646,7 +654,22 @@ impl Collector {
                         .then_some((proxy_family(provider, row)?, str_field(&row["auth_index"])?))
                     })
                     .ok_or_else(|| failed("Account is not switchable on the local proxy"))?;
-                self.proxy_request(Method::PUT, "routing/preferred-auth", Some(json!({"provider": family, "auth_index": index})))
+                self.proxy_request(
+                    Method::PUT,
+                    "routing/preferred-auth",
+                    Some(json!({"provider": lane.as_deref().unwrap_or(family), "auth_index": index})),
+                )
+                .await
+                .map_err(|_| ambiguous)?;
+            }
+            ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+                if op.target_host.as_deref() != Some(&self.host) || op.target_user.as_deref() != Some(&self.user) {
+                    return Err(failed("Local proxy switching requires an explicit host and user"));
+                }
+                if proxy_family(provider, &json!({"provider":lane})).is_none() {
+                    return Err(failed("Lane does not belong to provider"));
+                }
+                self.proxy_request(Method::PUT, "routing/preferred-auth", Some(json!({"provider":lane,"auth_index":""})))
                     .await
                     .map_err(|_| ambiguous)?;
             }
@@ -659,7 +682,9 @@ impl Collector {
 fn proxy_family<'a>(provider: &str, row: &'a Value) -> Option<&'a str> {
     let family = str_field(&row["provider"]).or_else(|| str_field(&row["type"]))?;
     match (provider, family) {
-        ("claude", "claude") | ("antigravity", "antigravity") | ("opencode", "opencode" | "openai" | "codex") => Some(family),
+        ("claude", "claude") | ("antigravity", "antigravity") | ("opencode", "opencode" | "opencode-go" | "openai" | "codex") => {
+            Some(family)
+        }
         _ => None,
     }
 }

@@ -364,7 +364,7 @@ fn RoutingPolicyView(provider: ProviderSummary, policy: RoutingPolicy, revision:
                 div { class: "row content-bounded",
                     Choice { label: "Preferred pool account", value: preferred(), options, change: move |v| preferred.set(v) }
                     OperationButton { provider, label: "Apply override", revision, confirm: true,
-                        command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: optional(&preferred()) }) }
+                        command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: optional(&preferred()), lane: None }) }
                 }
             }
         }

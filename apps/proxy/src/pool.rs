@@ -1,12 +1,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use contracts::providers::*;
@@ -30,7 +31,7 @@ impl Lane {
             "claude" | "anthropic" => Self::Claude,
             "codex" | "openai" | "openai_compat" => Self::Codex,
             "antigravity" | "google" | "gemini" => Self::Google,
-            "opencode-go" | "opencode" => Self::Go,
+            "opencode-go" | "opencode" | "go" => Self::Go,
             _ => return None,
         })
     }
@@ -213,6 +214,7 @@ pub struct Account {
     pub(super) auth_multiplier: Option<f64>,
     pub(super) observed_plan: Option<String>,
     pub access: String,
+    pub(crate) verified_codex_identity: Option<(String, String)>,
     pub refresh: Option<String>,
     // In-memory only: labels on disk can still contain retired credentials.
     // Keep safe labels keyed by the original label digest for the life of this account.
@@ -225,6 +227,7 @@ pub struct Account {
     pub google_client: Option<String>,
     pub google_secret: Option<String>,
     provenance_enrollment: Option<String>,
+    pub(crate) provenance_manifest: Option<PathBuf>,
     provenance_project: Option<String>,
     pub project: Option<String>,
     pub api_key: bool,
@@ -308,6 +311,7 @@ impl Account {
         let old = std::mem::replace(&mut self.access, access);
         if old != self.access {
             self.quota_probe_policy_error = None;
+            self.verified_codex_identity = None;
         }
         self.scrub_label(&[&old]);
     }
@@ -903,6 +907,8 @@ impl Account {
             "cooldown_until": self.cooldown_until(), "observed_at": self.observed, "last_used_at": self.last_used,
             "last_error": self.reported_error(),
             "preferred": pool.preferred(self.lane) == Some(self.id.as_str()),
+            "enrollment": self.provenance_enrollment,
+            "source_kind": if self.provenance_manifest.is_some() { "provenance" } else if self.local { "local" } else { "managed" },
         });
         if self.plan.is_some() || self.multiplier.is_some() {
             let mut plan = serde_json::Map::new();
@@ -1002,6 +1008,10 @@ pub fn filename(name: &str) -> bool {
         && name.len() <= 200
         && !name.starts_with('.')
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@+".contains(&b))
+}
+
+fn auth_index_for(id: &str) -> String {
+    hex::encode(&Sha256::digest(format!("fleetix-proxy:{id}"))[..12])
 }
 
 pub fn parse_credentials(name: &str, raw: &Value, local: bool) -> Result<Vec<Account>> {
@@ -1150,13 +1160,17 @@ fn parse_credentials_with_options(
             _ => text(group, &["note"]).or_else(|| text(raw, &["note"])).map(str::to_owned),
         };
         let mut account = Account {
-            auth_index: hex::encode(&Sha256::digest(format!("fleetix-proxy:{id}"))[..12]),
+            auth_index: auth_index_for(&id),
             id,
             name: name.into(),
             lane,
             provider: if api_key && lane == Lane::Codex { "openai" } else { lane.name() },
             label: text(entry, &["label"]).or_else(|| text(raw, &["label", "name"])).unwrap_or(name).into(),
-            email: text(entry, &["email"]).or_else(|| text(raw, &["email"])).or_else(|| text(&claims, &["email"])).map(str::to_owned),
+            email: text(entry, &["email"])
+                .or_else(|| text(raw, &["email"]))
+                .or_else(|| text(&claims, &["email"]))
+                .or_else(|| (lane == Lane::Codex).then(|| text(&access_claims["https://api.openai.com/profile"], &["email"])).flatten())
+                .map(str::to_owned),
             note,
             plan: auth_plan.clone().or_else(|| observed_plan.clone()),
             disabled,
@@ -1172,6 +1186,7 @@ fn parse_credentials_with_options(
             auth_multiplier,
             observed_plan,
             access: access.into(),
+            verified_codex_identity: None,
             refresh: refresh.map(str::to_owned),
             redacted_labels: HashMap::new(),
             expires: ["expires_at", "expiresAt", "expiry", "expired", "expires", "/claudeAiOauth/expiresAt"]
@@ -1185,6 +1200,7 @@ fn parse_credentials_with_options(
             google_client,
             google_secret,
             provenance_enrollment: None,
+            provenance_manifest: None,
             provenance_project: None,
             project: text(entry, &["project_id", "projectId", "project"]).map(str::to_owned),
             api_key,
@@ -1393,6 +1409,11 @@ pub struct Pool {
     pub accounts: BTreeMap<String, Account>,
     pub policy: RoutingPolicy,
     pub overrides: BTreeMap<Lane, String>,
+    routing_overrides_path: Option<PathBuf>,
+    suppressed_credentials_path: Option<PathBuf>,
+    suppressed_credentials: BTreeMap<String, String>,
+    suppressed_credentials_corrupt: bool,
+    suppressed_credentials_dirty: bool,
     pub cursors: HashMap<(Lane, bool, Vec<String>), u64>,
     pub revision: i64,
     pub source_host: String,
@@ -1403,7 +1424,72 @@ pub struct Pool {
     undiscovered_cooldowns: Vec<(String, AccountQuotaState)>,
     account_defaults: BTreeMap<String, Value>,
     account_overrides: BTreeMap<String, AccountOverride>,
+    account_overrides_dirty: bool,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+const SUPPRESSED_CREDENTIALS_FILE: &str = "suppressed-credentials.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SuppressedCredentials {
+    version: u32,
+    suppressed: Vec<SuppressedCredential>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SuppressedCredential {
+    fingerprint: String,
+    enrollment: String,
+}
+
+fn load_suppressed_credentials(path: &Path) -> Option<BTreeMap<String, String>> {
+    match crate::config::read_text(path) {
+        Ok(Some(raw)) => match serde_json::from_str(&raw) {
+            Ok(SuppressedCredentials { version: 1, suppressed })
+                if suppressed.iter().all(|record| {
+                    record.fingerprint.len() == 64
+                        && record.fingerprint.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        && !record.enrollment.trim().is_empty()
+                }) =>
+            {
+                return Some(suppressed.into_iter().map(|record| (record.fingerprint, record.enrollment)).collect());
+            }
+            _ => tracing::warn!("corrupt or unsupported proxy credential suppression records; blocking unmanaged Codex OAuth"),
+        },
+        Ok(None) if fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {
+            return Some(BTreeMap::new());
+        }
+        Ok(None) => tracing::warn!("proxy credential suppression file exists but cannot be read"),
+        Err(error) => tracing::warn!(%error, "could not read proxy credential suppression records"),
+    }
+    None
+}
+
+fn write_suppressed_credentials(path: &Path, suppressed: &BTreeMap<String, String>) -> Result<()> {
+    let record = SuppressedCredentials {
+        version: 1,
+        suppressed: suppressed
+            .iter()
+            .map(|(fingerprint, enrollment)| SuppressedCredential { fingerprint: fingerprint.clone(), enrollment: enrollment.clone() })
+            .collect(),
+    };
+    crate::config::write_private(path, &serde_json::to_vec(&record)?, true)
+}
+
+fn invalidate_suppressed_credentials(path: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // An existing file may still be writable when atomic replacement in its directory fails.
+    let mut file = fs::File::from(open(
+        path,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    ensure!(file.metadata()?.is_file(), "suppression path is not a regular file");
+    file.write_all(b"!")?;
+    file.sync_all()?;
+    fs::File::open(path.parent().context("missing proxy state directory")?)?.sync_all()?;
+    Ok(())
 }
 
 const AMPLE_SESSION_HEADROOM: f64 = 0.05;
@@ -1585,7 +1671,7 @@ impl Pool {
         let path = state_dir.join(ACCOUNT_OVERRIDES_FILE);
         let previous = serde_json::to_vec_pretty(&self.account_overrides)?;
         let updated = serde_json::to_vec_pretty(&next)?;
-        if previous != updated {
+        if previous != updated || self.account_overrides_dirty {
             crate::config::write_private(&path, &updated, true)?;
         }
         if let Err(error) = credential_change() {
@@ -1597,6 +1683,7 @@ impl Pool {
             return Err(error);
         }
         self.account_overrides = next;
+        self.account_overrides_dirty = false;
         Ok(())
     }
 
@@ -1763,9 +1850,25 @@ impl Pool {
                 None
             }
         };
+        let routing_overrides_path = config.state_dir.join("routing-overrides.json");
+        let overrides = read_json(&routing_overrides_path)
+            .filter(|raw| raw["version"].as_u64() == Some(1))
+            .and_then(|raw| serde_json::from_value::<BTreeMap<String, String>>(raw["preferred"].clone()).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(lane, id)| Some((Lane::parse(&lane)?, id)))
+            .collect();
+        let suppressed_credentials_path = config.state_dir.join(SUPPRESSED_CREDENTIALS_FILE);
+        let suppressed_credentials = load_suppressed_credentials(&suppressed_credentials_path);
         let mut pool = Self {
+            overrides,
+            routing_overrides_path: Some(routing_overrides_path),
+            suppressed_credentials_path: Some(suppressed_credentials_path),
+            suppressed_credentials_corrupt: suppressed_credentials.is_none(),
+            suppressed_credentials: suppressed_credentials.unwrap_or_default(),
             account_defaults: account_defaults.unwrap_or_default(),
             account_overrides: account_overrides.unwrap_or_default(),
+            account_overrides_dirty: false,
             ..Self::default()
         };
         for path in paths(&config.auth_dir) {
@@ -1938,8 +2041,45 @@ impl Pool {
         parse_credentials(&account.name, &raw, false).ok()?.into_iter().find(|a| a.id == account.id)
     }
 
+    pub(crate) fn suppression_unavailable(&self) -> bool {
+        self.suppressed_credentials_corrupt || self.suppressed_credentials_dirty
+    }
+
+    fn flush_suppressed_credentials(&mut self) {
+        if self.suppressed_credentials_corrupt || !self.suppressed_credentials_dirty {
+            return;
+        }
+        let result = self
+            .suppressed_credentials_path
+            .as_deref()
+            .context("missing proxy credential suppression path")
+            .and_then(|path| write_suppressed_credentials(path, &self.suppressed_credentials));
+        match result {
+            Ok(()) => self.suppressed_credentials_dirty = false,
+            Err(error) => {
+                tracing::error!(%error, "could not persist credential suppression; blocking unmanaged Codex OAuth admission");
+                if let Some(path) = &self.suppressed_credentials_path
+                    && let Err(error) = invalidate_suppressed_credentials(path)
+                {
+                    tracing::error!(%error, "could not invalidate stale credential suppression records; restart may lose pending suppressions");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_suppressed_credential(&self, account: &Account) -> bool {
+        account.lane == Lane::Codex
+            && !account.api_key
+            && account.provenance_manifest.is_none()
+            && (self.suppression_unavailable()
+                || account.source_fingerprint.as_ref().is_some_and(|fingerprint| self.suppressed_credentials.contains_key(fingerprint)))
+    }
+
     pub fn insert(&mut self, accounts: Vec<Account>) {
         for mut a in accounts {
+            if self.is_suppressed_credential(&a) {
+                continue;
+            }
             a.pending_quota.clear();
             // Record BOTH rows' fingerprints symmetrically whenever an API-key row and an
             // OAuth row share any lane-scoped credential fingerprint (including saved
@@ -1974,6 +2114,9 @@ impl Pool {
                     && (a.lane != Lane::Google || a.project.is_none() || a.project == old.project)
                     && if a.source_fingerprint.is_some() { a.source_fingerprint == old.source_fingerprint } else { old.same_secret(&a) };
                 if unchanged {
+                    if a.access != old.access || a.verified_codex_identity.is_none() {
+                        a.verified_codex_identity.clone_from(&old.verified_codex_identity);
+                    }
                     a.access.clone_from(&old.access);
                     a.refresh.clone_from(&old.refresh);
                     a.expires = old.expires;
@@ -2021,7 +2164,23 @@ impl Pool {
     }
 
     pub fn find(&self, id: &str) -> Option<&Account> {
-        self.accounts.get(id).or_else(|| self.accounts.values().find(|a| a.auth_index == id || self.hub_id(a) == id || a.hub_id() == id))
+        self.accounts.get(id).or_else(|| {
+            self.accounts
+                .values()
+                .find(|a| a.auth_index == id || a.provenance_enrollment.as_deref() == Some(id) || self.hub_id(a) == id || a.hub_id() == id)
+        })
+    }
+
+    pub(crate) fn set_overrides(&mut self, next: BTreeMap<Lane, String>) -> Result<()> {
+        if self.overrides != next {
+            if let Some(path) = &self.routing_overrides_path {
+                let preferred: BTreeMap<_, _> = next.iter().map(|(lane, id)| (lane.name(), id)).collect();
+                crate::config::write_private(path, &serde_json::to_vec(&json!({"version": 1, "preferred": preferred}))?, true)?;
+            }
+            self.overrides = next;
+            self.revision += 1;
+        }
+        Ok(())
     }
 
     fn support_exclusion(&self, account: &Account, model: &str, required_project: Option<&str>) -> Option<&'static str> {
@@ -2558,8 +2717,20 @@ fn add(pool: &mut Pool, lane: Lane, label: &str, raw: Value) {
 }
 
 fn add_with_api_key(pool: &mut Pool, lane: Lane, label: &str, raw: Value, force_api_key: bool) {
+    add_local_accounts(pool, parse_local_accounts(lane, label, &raw, force_api_key));
+}
+
+fn parse_local_accounts(lane: Lane, label: &str, raw: &Value, force_api_key: bool) -> Vec<Account> {
     let name = local_credential_name(lane, label);
-    if let Ok(found) = parse_credentials_with_options(&name, &raw, true, Some(lane), force_api_key) {
+    parse_credentials_with_options(&name, raw, true, Some(lane), force_api_key).unwrap_or_default()
+}
+
+fn add_local_accounts(pool: &mut Pool, found: Vec<Account>) {
+    add_local_accounts_with_provenance(pool, found, &[]);
+}
+
+fn add_local_accounts_with_provenance(pool: &mut Pool, found: Vec<Account>, incoming_provenance: &[&Account]) {
+    if !found.is_empty() {
         let cutoff = Utc::now() + chrono::TimeDelta::seconds(30);
         let mut api_key_conflicts = Vec::new();
         let found = found
@@ -2580,21 +2751,68 @@ fn add_with_api_key(pool: &mut Pool, lane: Lane, label: &str, raw: Value, force_
                     }
                     api_key_conflicts.push(a.clone());
                 }
-                if a.lane == Lane::Codex
-                    && !a.api_key
-                    && a.chatgpt_id.is_some()
-                    && pool.accounts.values().any(|old| {
-                        old.id != a.id
-                            && !old.local
-                            && !old.api_key
-                            && old.lane == Lane::Codex
-                            && old.chatgpt_id == a.chatgpt_id
-                            && old.chatgpt_user == a.chatgpt_user
-                    })
+                if let Some(mut matched) = pool
+                    .accounts
+                    .values()
+                    .filter(|old| old.provenance_manifest.is_some())
+                    .chain(incoming_provenance.iter().copied())
+                    .find(|old| codex_same_verified_identity(old, &a))
+                    .cloned()
                 {
+                    pool.apply_account_settings(&mut a);
+                    let stale = pool.accounts.get(&a.id).filter(|old| old.local && old.provenance_manifest.is_none()).cloned();
+                    let was_disabled = a.disabled || stale.as_ref().is_some_and(|old| old.disabled);
+                    let state_dir = pool.suppressed_credentials_path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+                    if !pool.suppressed_credentials_corrupt {
+                        let mut changed = false;
+                        for fingerprint in
+                            a.source_fingerprint.into_iter().chain(stale.as_ref().and_then(|old| old.source_fingerprint.clone()))
+                        {
+                            if !pool.suppressed_credentials.contains_key(&fingerprint) {
+                                pool.suppressed_credentials.insert(fingerprint, matched.id.clone());
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            pool.suppressed_credentials_dirty = true;
+                            pool.flush_suppressed_credentials();
+                        }
+                    }
+                    if stale.is_some() {
+                        if pool.overrides.get(&Lane::Codex).is_some_and(|id| id == &a.id && id != &matched.id) {
+                            let mut overrides = pool.overrides.clone();
+                            overrides.insert(Lane::Codex, matched.id.clone());
+                            if let Err(error) = pool.set_overrides(overrides) {
+                                tracing::warn!(%error, "could not repoint Codex routing override");
+                            }
+                        }
+                        pool.accounts.remove(&a.id);
+                        pool.revision += 1;
+                    }
+                    if was_disabled && inherit_disabled_for_provenance(pool, state_dir.as_deref(), &mut matched) {
+                        if let Some(existing) = pool.accounts.get_mut(&matched.id)
+                            && !existing.disabled
+                        {
+                            existing.disabled = true;
+                            pool.revision += 1;
+                        }
+                    }
                     return None;
                 }
-                let mut duplicates = pool.accounts.values_mut().filter(|old| old.id != a.id && old.shares_discovery_token(&a)).peekable();
+                if pool.is_suppressed_credential(&a) {
+                    return None;
+                }
+                if pool.accounts.values().any(|old| old.id != a.id && codex_same_verified_identity(old, &a)) {
+                    return None;
+                }
+                if a.lane == Lane::Codex && !a.api_key {
+                    return Some(a);
+                }
+                let mut duplicates = pool
+                    .accounts
+                    .values_mut()
+                    .filter(|old| old.provenance_manifest.is_none() && old.id != a.id && old.shares_discovery_token(&a))
+                    .peekable();
                 if duplicates.peek().is_none() {
                     return Some(a);
                 }
@@ -2627,6 +2845,14 @@ fn add_with_api_key(pool: &mut Pool, lane: Lane, label: &str, raw: Value, force_
 }
 
 pub(crate) fn provenance_google_manifests(config: &Config, user: &str) -> Vec<(String, PathBuf)> {
+    provenance_manifests(config, user, "google", "antigravity")
+}
+
+pub(crate) fn provenance_openai_manifests(config: &Config, user: &str) -> Vec<(String, PathBuf)> {
+    provenance_manifests(config, user, "openai", "opencode")
+}
+
+fn provenance_manifests(config: &Config, user: &str, provider: &str, profile: &str) -> Vec<(String, PathBuf)> {
     if user.is_empty() {
         return Vec::new();
     }
@@ -2639,7 +2865,7 @@ pub(crate) fn provenance_google_manifests(config: &Config, user: &str) -> Vec<(S
                 return None;
             }
             let raw = read_json(&path)?;
-            if text(&raw, &["/target/provider"]) != Some("google") || text(&raw, &["/target/profile"]) != Some("antigravity") {
+            if text(&raw, &["/target/provider"]) != Some(provider) || text(&raw, &["/target/profile"]) != Some(profile) {
                 return None;
             }
             let stem = path.file_stem()?.to_str()?;
@@ -2648,6 +2874,221 @@ pub(crate) fn provenance_google_manifests(config: &Config, user: &str) -> Vec<(S
             Some((label, path))
         })
         .collect()
+}
+
+pub(crate) fn codex_same_verified_identity(a: &Account, b: &Account) -> bool {
+    a.lane == Lane::Codex
+        && b.lane == Lane::Codex
+        && !a.api_key
+        && !b.api_key
+        && ((!a.access.is_empty() && a.access == b.access)
+            || (a.verified_codex_identity.is_some() && a.verified_codex_identity == b.verified_codex_identity))
+}
+
+pub(crate) fn provenance_openai_account(
+    enrollment: &str,
+    manifest: PathBuf,
+    access: String,
+    expires_ms: u64,
+    chatgpt_account_id: Option<String>,
+    chatgpt_user_id: Option<String>,
+) -> Option<Account> {
+    let helper_expires = DateTime::from_timestamp_millis(i64::try_from(expires_ms).ok()?)?;
+    let mut account = parse_credentials_for_lane(
+        &format!("{enrollment}.json"),
+        &json!({"type": "codex", "access_token": access}),
+        true,
+        Some(Lane::Codex),
+    )
+    .ok()?
+    .pop()?;
+    account.id = enrollment.to_owned();
+    account.name = enrollment.to_owned();
+    account.label = enrollment.to_owned();
+    account.auth_index = auth_index_for(enrollment);
+    account.codex_oauth_explicit = true;
+    account.chatgpt_id = account.chatgpt_id.or_else(|| chatgpt_account_id.filter(|s| !s.trim().is_empty()));
+    account.chatgpt_user = account.chatgpt_user.or_else(|| chatgpt_user_id.filter(|s| !s.trim().is_empty()));
+    account.expires = Some(account.expires.map_or(helper_expires, |jwt_exp| jwt_exp.min(helper_expires)));
+    account.auth_plan.clone_from(&account.plan);
+    account.provenance_enrollment = Some(enrollment.to_owned());
+    account.provenance_manifest = Some(manifest);
+    account.source_fingerprint = Some(account.compute_source_fingerprint(None));
+    Some(account)
+}
+
+impl Account {
+    pub(crate) fn accepts_provenance_openai(&self, next: &Self) -> bool {
+        self.chatgpt_id.as_ref().is_none_or(|id| next.chatgpt_id.as_ref() == Some(id))
+            && self.chatgpt_user.as_ref().is_none_or(|user| next.chatgpt_user.as_ref() == Some(user))
+    }
+
+    pub(crate) fn update_provenance_openai(&mut self, next: Account) {
+        self.replace_access(next.access);
+        if next.verified_codex_identity.is_some() {
+            self.verified_codex_identity = next.verified_codex_identity;
+        }
+        self.expires = next.expires;
+        self.chatgpt_id = next.chatgpt_id;
+        self.chatgpt_user = next.chatgpt_user;
+        self.email = next.email;
+        self.plan = next.plan;
+        self.auth_plan = next.auth_plan;
+        self.auth_multiplier = next.auth_multiplier;
+        self.source_fingerprint = next.source_fingerprint;
+        self.provenance_manifest = next.provenance_manifest;
+    }
+}
+
+pub(crate) fn reconcile_codex_against_provenance(pool: &mut Pool, config: &Config) {
+    pool.flush_suppressed_credentials();
+    let enrollments: Vec<_> = pool
+        .accounts
+        .values()
+        .filter(|a| {
+            a.provenance_manifest.is_some()
+                && pool.accounts.values().any(|old| old.provenance_enrollment.is_none() && codex_same_verified_identity(old, a))
+        })
+        .cloned()
+        .collect();
+    for enrollment in enrollments {
+        add_provenance_openai(pool, config, enrollment);
+    }
+}
+
+pub(crate) fn accepts_provenance_update(pool: &Pool, next: &Account) -> bool {
+    let enrollment = next.id.as_str();
+    let enrolled = pool
+        .accounts
+        .get(enrollment)
+        .filter(|old| old.provenance_manifest.is_some() && old.provenance_enrollment.as_deref() == Some(enrollment));
+    if enrolled.is_some_and(|old| !old.accepts_provenance_openai(next)) {
+        return false;
+    }
+    if enrolled.is_none()
+        && let Some(existing) = pool.accounts.get(enrollment)
+        && !(existing.provenance_enrollment.is_none() && codex_same_verified_identity(existing, next))
+    {
+        return false;
+    }
+    true
+}
+
+fn inherit_disabled_for_provenance(pool: &mut Pool, state_dir: Option<&Path>, target: &mut Account) -> bool {
+    let enrollment = target.id.as_str();
+    if pool.account_overrides.get(enrollment).is_some_and(|settings| settings.matches(target) && settings.disabled.is_some()) {
+        return false;
+    }
+    target.disabled = true;
+    let mut overrides = pool.account_overrides.clone();
+    let settings = overrides.entry(enrollment.to_owned()).or_default();
+    if !settings.matches(target) {
+        *settings = AccountOverride::default();
+    }
+    settings.credential_fingerprint = Some(target.stable_credential_fingerprint());
+    settings.disabled = Some(true);
+    if let Some(state_dir) = state_dir {
+        if let Err(error) = pool.commit_account_overrides(state_dir, overrides.clone(), || Ok(())) {
+            tracing::warn!(%error, "could not persist disabled Codex enrollment; keeping it disabled in memory");
+            pool.account_overrides = overrides;
+            pool.account_overrides_dirty = true;
+        }
+    } else {
+        pool.account_overrides = overrides;
+    }
+    true
+}
+
+pub(crate) fn add_provenance_openai(pool: &mut Pool, config: &Config, mut next: Account) {
+    let state_dir = &config.state_dir;
+    let id = next.id.clone();
+    let enrollment = id.as_str();
+    if !accepts_provenance_update(pool, &next) {
+        tracing::warn!("conflicting Codex identity for provenance enrollment");
+        return;
+    }
+    let duplicates: Vec<_> = pool
+        .accounts
+        .values()
+        .filter(|old| old.provenance_enrollment.is_none() && codex_same_verified_identity(old, &next))
+        .map(|old| old.id.clone())
+        .collect();
+    let enrolled = pool
+        .accounts
+        .get(enrollment)
+        .filter(|old| old.provenance_manifest.is_some() && old.provenance_enrollment.as_deref() == Some(enrollment));
+    if let Some(old) = enrolled {
+        let mut updated = old.clone();
+        updated.update_provenance_openai(next);
+        next = updated;
+    }
+    let mut suppressed = pool.suppressed_credentials.clone();
+    for duplicate in &duplicates {
+        let old = &pool.accounts[duplicate];
+        if let Some(fingerprint) = &old.source_fingerprint {
+            suppressed.insert(fingerprint.clone(), enrollment.to_owned());
+        }
+        if !old.local
+            && filename(&old.name)
+            && let Some(raw) = read_json(&config.auth_dir.join(&old.name))
+            && let Ok(accounts) = parse_credentials(&old.name, &raw, false)
+        {
+            for fingerprint in accounts
+                .into_iter()
+                .filter(|a| a.id == old.id && (a.same_credential(old) || codex_same_verified_identity(a, &next)))
+                .filter_map(|a| a.source_fingerprint)
+            {
+                suppressed.insert(fingerprint, enrollment.to_owned());
+            }
+        }
+    }
+    if !pool.suppressed_credentials_corrupt && suppressed != pool.suppressed_credentials {
+        pool.suppressed_credentials = suppressed;
+        pool.suppressed_credentials_dirty = true;
+        pool.flush_suppressed_credentials();
+    }
+    pool.apply_account_settings(&mut next);
+    if duplicates.iter().any(|id| pool.accounts[id].disabled) {
+        inherit_disabled_for_provenance(pool, Some(state_dir), &mut next);
+    }
+    if pool.overrides.get(&Lane::Codex).is_some_and(|id| id != enrollment && duplicates.contains(id)) {
+        let mut overrides = pool.overrides.clone();
+        overrides.insert(Lane::Codex, enrollment.to_owned());
+        if let Err(error) = pool.set_overrides(overrides) {
+            tracing::warn!(%error, "could not repoint Codex routing override");
+        }
+    }
+    let reconciled = !duplicates.is_empty();
+    for id in duplicates {
+        if let Some(old) = pool.accounts.remove(&id) {
+            if let Some(cooldown) = old.cooldown {
+                next.cooldown = Some(next.cooldown.map_or(cooldown, |current| current.merge(cooldown)));
+            }
+            for (scope, cooldown) in old.scoped_cooldowns {
+                next.scoped_cooldowns.entry(scope).and_modify(|current| *current = current.merge(cooldown)).or_insert(cooldown);
+            }
+            for window in old.windows {
+                if let Some(current) = next
+                    .windows
+                    .iter_mut()
+                    .find(|current| current.window_key == window.window_key && current.scope_model == window.scope_model)
+                {
+                    if window.observed_at.or(old.observed) > current.observed_at.or(next.observed) {
+                        *current = window;
+                    }
+                } else {
+                    next.windows.push(window);
+                }
+            }
+            next.observed = next.observed.max(old.observed);
+            next.last_used = next.last_used.max(old.last_used);
+            next.success = next.success.saturating_add(old.success);
+            next.failure = next.failure.saturating_add(old.failure);
+        }
+    }
+    let changed = pool.accounts.get(enrollment).is_none_or(|old| !old.same_credential(&next) || old.expires != next.expires);
+    pool.accounts.insert(enrollment.to_owned(), next);
+    pool.revision += i64::from(changed || reconciled);
 }
 
 fn merge_google_duplicate(survivor: &mut Account, replacement: Account, explicit_client: bool, explicit_secret: bool) {
@@ -2962,21 +3403,42 @@ fn extract_api_key_token_fps(record: &Value, lane: Lane, force_api_key: bool) ->
 }
 
 pub(crate) fn add_opencode(pool: &mut Pool, raw: &Value, excluded: &BTreeSet<Lane>) {
+    add_opencode_candidates(pool, parse_opencode_candidates(raw, excluded));
+}
+
+pub(crate) struct OpencodeCandidates {
+    api_key_fps: Vec<(Lane, [u8; 32])>,
+    pub(crate) accounts: Vec<Account>,
+}
+
+pub(crate) fn add_opencode_candidates(pool: &mut Pool, rows: Vec<OpencodeCandidates>) {
+    add_opencode_candidates_with_provenance(pool, rows, &[]);
+}
+
+pub(crate) fn add_opencode_candidates_with_provenance(pool: &mut Pool, rows: Vec<OpencodeCandidates>, incoming_provenance: &[&Account]) {
+    for row in rows {
+        pool.merge_api_key_conflict_fps(&row.api_key_fps);
+        add_local_accounts_with_provenance(pool, row.accounts, incoming_provenance);
+    }
+}
+
+pub(crate) fn parse_opencode_candidates(raw: &Value, excluded: &BTreeSet<Lane>) -> Vec<OpencodeCandidates> {
     let rows = raw.get("credentials").unwrap_or(raw);
     let object = rows.as_object().into_iter().flatten().map(|(name, row)| (name.as_str(), row));
     let list =
         rows.as_array().into_iter().flatten().filter_map(|row| Some((text(row, &["integrationID", "provider", "providerID", "id"])?, row)));
+    let mut candidates = Vec::new();
     for (name, entry) in object.chain(list) {
         if let Some(lane) = Lane::parse(name).filter(|lane| !excluded.contains(lane)) {
-            if let Some(value) = entry.get("value").filter(|v| v.is_object()) {
+            let (api_key_fps, accounts) = if let Some(value) = entry.get("value").filter(|v| v.is_object()) {
                 // OpenCode V2 `auth export` entry: {id, integrationID, label, active, value: {type, access, refresh, expires, methodID, metadata}}
                 let (outer_api, outer_oauth) = record_api_key_evidence(entry, lane);
                 let (inner_api, inner_oauth) = record_api_key_evidence(value, lane);
                 let force_api_key = outer_api || inner_api;
                 let mut explicit_fps = extract_api_key_token_fps(entry, lane, force_api_key);
                 explicit_fps.extend(extract_api_key_token_fps(value, lane, force_api_key));
-                pool.merge_api_key_conflict_fps(&explicit_fps);
                 if force_api_key && (outer_oauth || inner_oauth) {
+                    candidates.push(OpencodeCandidates { api_key_fps: explicit_fps, accounts: Vec::new() });
                     continue;
                 }
                 let mut normalized = value.as_object().cloned().unwrap_or_default();
@@ -2990,7 +3452,7 @@ pub(crate) fn add_opencode(pool: &mut Pool, raw: &Value, excluded: &BTreeSet<Lan
                     normalized.entry("client_id").or_insert_with(|| json!(client_id));
                 }
                 let key = text(entry, &["id", "label"]).map(|id| format!("{name}:{id}")).unwrap_or_else(|| name.to_owned());
-                add_with_api_key(pool, lane, &key, Value::Object(normalized), force_api_key);
+                (explicit_fps, parse_local_accounts(lane, &key, &Value::Object(normalized), force_api_key))
             } else if let Some(auth) = entry.get("auth") {
                 // Classify outer and inner records independently before unwrapping so
                 // neither layer can mask API-key markers or contradictory OAuth fields.
@@ -3001,18 +3463,19 @@ pub(crate) fn add_opencode(pool: &mut Pool, raw: &Value, excluded: &BTreeSet<Lan
                 // before unwrapping or rejecting the row.
                 let mut explicit_fps = extract_api_key_token_fps(entry, lane, force_api_key);
                 explicit_fps.extend(extract_api_key_token_fps(auth, lane, force_api_key));
-                pool.merge_api_key_conflict_fps(&explicit_fps);
-                if force_api_key && (outer_oauth || inner_oauth) {
-                    continue;
-                }
-                add_with_api_key(pool, lane, name, auth.clone(), force_api_key);
+                let accounts = if force_api_key && (outer_oauth || inner_oauth) {
+                    Vec::new()
+                } else {
+                    parse_local_accounts(lane, name, auth, force_api_key)
+                };
+                (explicit_fps, accounts)
             } else {
-                let explicit_fps = extract_api_key_token_fps(entry, lane, false);
-                pool.merge_api_key_conflict_fps(&explicit_fps);
-                add(pool, lane, name, entry.clone());
-            }
+                (extract_api_key_token_fps(entry, lane, false), parse_local_accounts(lane, name, entry, false))
+            };
+            candidates.push(OpencodeCandidates { api_key_fps, accounts });
         }
     }
+    candidates
 }
 
 fn discover_claude(config: &Config, pool: &mut Pool) {

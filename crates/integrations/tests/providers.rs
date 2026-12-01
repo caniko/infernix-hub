@@ -414,7 +414,7 @@ async fn fixture_routes_discovers_and_records_sanitized_probes() {
         )
         .await
         .unwrap();
-    routing.submit(&op(), &RoutingCommand::SetPoolOverride { account_id: Some(id.clone()) }).await.unwrap();
+    routing.submit(&op(), &RoutingCommand::SetPoolOverride { account_id: Some(id.clone()), lane: None }).await.unwrap();
     routing.submit(&op(), &RoutingCommand::ControlProxy { action: ProxyAction::Stop }).await.unwrap();
     let group_id = "demo:new".to_string();
     let groups = facets.key_groups.unwrap();
@@ -568,6 +568,36 @@ async fn proxy_inventory_only_preserves_tier_multipliers() {
 }
 
 #[tokio::test]
+async fn spillway_v8_codex_account_only_override_accepts_its_inferred_lane() {
+    let path = std::env::temp_dir().join(format!("hub-provider-test-{}", Uuid::new_v4()));
+    tokio::fs::write(&path, "fake-management-token-for-loopback").await.unwrap();
+    let (base, task) = serve(|request, payload| {
+        let body = match request.lines().next().unwrap() {
+            "GET /v8/management/usage/windows HTTP/1.1" => {
+                json!({"credentials":[{"id":"codex.json","provider":"codex","auth_index":"codex-index"}]})
+            }
+            "PUT /v8/management/routing/preferred-auth HTTP/1.1" => {
+                assert_eq!(payload, json!({"provider":"codex","auth_index":"codex-index"}));
+                json!({"preferred":{"codex":"codex-index"}})
+            }
+            _ => return (404, String::new(), Value::Null),
+        };
+        (200, String::new(), body)
+    })
+    .await;
+    let provider = SpillwayProxyProvider::new("my-proxy", "Spillway", "codex", "router-1", &base, &path).unwrap();
+    let routing = provider.facets().routing.unwrap();
+    for lane in [None, Some("codex".into())] {
+        routing
+            .submit(&intent("my-proxy"), &RoutingCommand::SetPoolOverride { account_id: Some("my-proxy:codex.json".into()), lane })
+            .await
+            .unwrap();
+    }
+    task.abort();
+    tokio::fs::remove_file(path).await.unwrap();
+}
+
+#[tokio::test]
 async fn proxy_uses_first_recognized_route_strategy() {
     let path = std::env::temp_dir().join(format!("hub-provider-test-{}", Uuid::new_v4()));
     tokio::fs::write(&path, "fake-management-token-for-loopback").await.unwrap();
@@ -631,8 +661,12 @@ async fn proxy_collects_typed_observations_and_dispatches_against_auth_index() {
                 }));
             }
             "GET /v8/management/observability/logs?limit=100" => json!({"lines": [format!("[2026-11-21 12:00:00] [request] [warn] Authorization: Bearer {API_KEY}")]}),
-            "PUT /v8/management/routing/preferred-auth" => {
-                assert_eq!(payload, json!({"provider": "claude", "auth_index": "proxy-index"}));
+             "PUT /v8/management/routing/preferred-auth" => {
+                 if payload["auth_index"] == "" {
+                     assert_eq!(payload, json!({"provider": "claude", "auth_index": ""}));
+                     return (200, String::new(), json!({"preferred": {}}));
+                 }
+                 assert_eq!(payload, json!({"provider": "claude", "auth_index": "proxy-index"}));
                 json!({"preferred": {"claude": "proxy-index"}})
             }
             "POST /v8/management/routing/move-session" => {
@@ -688,6 +722,7 @@ async fn proxy_collects_typed_observations_and_dispatches_against_auth_index() {
         assert_eq!(batch.reset_grants[0].1.grant_id, "grant-one");
         let view = batch.routing_status.as_ref().unwrap();
         assert_eq!(view.policy.strategy, RouteStrategy::CapacityBalanced);
+        assert_eq!(view.policy.applied_preferred_by_lane["claude"], account.id);
         assert_eq!(view.runtime.as_ref().unwrap().build_version.as_deref(), Some("v8.2.3"));
         assert_eq!(view.recent_logs[0].level, "warn");
         let text = serde_json::to_string(&batch).unwrap();
@@ -712,7 +747,21 @@ async fn proxy_collects_typed_observations_and_dispatches_against_auth_index() {
             )
             .await
             .unwrap();
-        routing.submit(&op, &RoutingCommand::SetPoolOverride { account_id: Some(account.id.clone()) }).await.unwrap();
+        routing.submit(&op, &RoutingCommand::SetPoolOverride { account_id: Some(account.id.clone()), lane: None }).await.unwrap();
+        for command in [
+            RoutingCommand::ClearLaneOverride { lane: "codex".into() },
+            RoutingCommand::SetPoolOverride { account_id: Some(account.id.clone()), lane: Some("openai".into()) },
+            RoutingCommand::SetPoolOverride { account_id: None, lane: Some("claude".into()) },
+        ] {
+            assert!(matches!(routing.submit(&op, &command).await, Err(PortError::Rejected { status: 400, .. })));
+        }
+        let cleared = routing.submit(&op, &RoutingCommand::ClearLaneOverride { lane: "anthropic".into() }).await.unwrap();
+        assert_eq!(
+            cleared,
+            ProviderDispatch::Completed {
+                receipt: json!({"applied":true,"override_enabled":false,"lane":"claude","applied_account_id":null})
+            }
+        );
         routing
             .submit(
                 &op,

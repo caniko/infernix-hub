@@ -5,7 +5,7 @@
 //! Spillway-compatible proxies, and future providers all flow through stable
 //! string provider ids, capability flags, and typed command facets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,7 @@ pub enum ProviderCapability {
     ConfigureProxy,
     SetRoutePolicy,
     SetPoolOverride,
+    ClearLaneOverride,
     MoveConversation,
     ReadClientWiring,
     ApplyClientWiring,
@@ -131,6 +132,12 @@ pub struct ProviderSummary {
     pub enabled_accounts: usize,
     pub active_account_id: Option<String>,
     pub preferred_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requested_preferred_by_lane: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub applied_preferred_by_lane: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_used_by_lane: BTreeMap<String, String>,
     pub next_pick_account_id: Option<String>,
     pub pools: Vec<PoolWindowSummary>,
     /// Retained account inventory, including accounts outside the router pool.
@@ -718,6 +725,8 @@ pub struct ModelAccount {
     pub id: String,
     pub provider_id: String,
     pub source_account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
     pub display_name: String,
     #[serde(default)]
     pub email: Option<String>,
@@ -1116,16 +1125,77 @@ pub enum ProxyAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RoutingCommand {
-    ControlProxy { action: ProxyAction },
-    UpdateProxyConfig { port: Option<u16>, lan_bind: Option<bool>, auto_start: Option<bool>, debug_logs: Option<bool> },
-    SetRoutePolicy { policy: RoutingPolicy },
-    SetPoolOverride { account_id: Option<String> },
-    MoveConversation { session_id: String, target_account_id: String, include_subagents: bool },
-    ApplyClientWiring { client_id: String },
-    UndoClientWiring { client_id: String },
-    ReapplyClientWiring { client_id: String },
+    ControlProxy {
+        action: ProxyAction,
+    },
+    UpdateProxyConfig {
+        port: Option<u16>,
+        lan_bind: Option<bool>,
+        auto_start: Option<bool>,
+        debug_logs: Option<bool>,
+    },
+    SetRoutePolicy {
+        policy: RoutingPolicy,
+    },
+    SetPoolOverride {
+        account_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<String>,
+    },
+    ClearLaneOverride {
+        lane: String,
+    },
+    MoveConversation {
+        session_id: String,
+        target_account_id: String,
+        include_subagents: bool,
+    },
+    ApplyClientWiring {
+        client_id: String,
+    },
+    UndoClientWiring {
+        client_id: String,
+    },
+    ReapplyClientWiring {
+        client_id: String,
+    },
     RegenerateClientKey,
-    UnlockOutsideTool { lockout_id: String },
+    UnlockOutsideTool {
+        lockout_id: String,
+    },
+}
+
+pub fn canonical_routing_lane(lane: &str) -> Option<&'static str> {
+    match lane {
+        "codex" | "openai" | "openai_compat" => Some("codex"),
+        "opencode-go" | "opencode" | "go" => Some("opencode-go"),
+        "claude" | "anthropic" => Some("claude"),
+        "antigravity" | "google" | "gemini" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+pub fn lane_belongs_to_provider(provider_id: &str, canonical_lane: &str) -> bool {
+    match provider_id {
+        "opencode" => matches!(canonical_lane, "codex" | "opencode-go"),
+        _ => canonical_routing_lane(provider_id) == Some(canonical_lane),
+    }
+}
+
+#[test]
+fn lane_clear_has_a_distinct_wire_op_and_capability() {
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case")]
+    enum LegacyRoutingCommand {
+        SetPoolOverride {},
+    }
+
+    let routing = RoutingCommand::ClearLaneOverride { lane: "codex".into() };
+    let wire = serde_json::to_value(&routing).unwrap();
+    assert_eq!(wire, serde_json::json!({"op":"clear_lane_override","lane":"codex"}));
+    assert!(serde_json::from_value::<LegacyRoutingCommand>(wire.clone()).is_err());
+    assert_eq!(serde_json::from_value::<RoutingCommand>(wire).unwrap(), routing);
+    assert_eq!(ProviderCommand::Routing(routing).required_capability(), ProviderCapability::ClearLaneOverride);
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1202,6 +1272,7 @@ impl ProviderCommand {
             Self::Routing(RoutingCommand::UpdateProxyConfig { .. }) => ProviderCapability::ConfigureProxy,
             Self::Routing(RoutingCommand::SetRoutePolicy { .. }) => ProviderCapability::SetRoutePolicy,
             Self::Routing(RoutingCommand::SetPoolOverride { .. }) => ProviderCapability::SetPoolOverride,
+            Self::Routing(RoutingCommand::ClearLaneOverride { .. }) => ProviderCapability::ClearLaneOverride,
             Self::Routing(RoutingCommand::MoveConversation { .. }) => ProviderCapability::MoveConversation,
             Self::Routing(RoutingCommand::ApplyClientWiring { .. } | RoutingCommand::ReapplyClientWiring { .. }) => {
                 ProviderCapability::ApplyClientWiring
@@ -1249,6 +1320,7 @@ impl ProviderCommand {
             Self::Routing(RoutingCommand::UpdateProxyConfig { .. }) => "routing.update_proxy_config",
             Self::Routing(RoutingCommand::SetRoutePolicy { .. }) => "routing.set_route_policy",
             Self::Routing(RoutingCommand::SetPoolOverride { .. }) => "routing.set_pool_override",
+            Self::Routing(RoutingCommand::ClearLaneOverride { .. }) => "routing.clear_lane_override",
             Self::Routing(RoutingCommand::MoveConversation { .. }) => "routing.move_conversation",
             Self::Routing(RoutingCommand::ApplyClientWiring { .. }) => "routing.apply_client_wiring",
             Self::Routing(RoutingCommand::UndoClientWiring { .. }) => "routing.undo_client_wiring",
@@ -1495,6 +1567,18 @@ pub struct RoutingPolicy {
     pub session_affinity_secs: u64,
     #[serde(default)]
     pub preferred_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_preferred_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requested_preferred_by_lane: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub applied_preferred_by_lane: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_used_by_lane: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_used_at_by_lane: BTreeMap<String, DateTime<Utc>>,
     #[serde(default = "default_cooldown_secs")]
     pub failover_cooldown_secs: u64,
     #[serde(default = "default_true")]
@@ -1522,6 +1606,12 @@ impl Default for RoutingPolicy {
             api_key_order: ApiKeyOrder::KeysLast,
             session_affinity_secs: default_affinity_secs(),
             preferred_account_id: None,
+            requested_preferred_account_id: None,
+            requested_preferred_by_lane: BTreeMap::new(),
+            applied_preferred_by_lane: BTreeMap::new(),
+            last_used_account_id: None,
+            last_used_by_lane: BTreeMap::new(),
+            last_used_at_by_lane: BTreeMap::new(),
             failover_cooldown_secs: default_cooldown_secs(),
             switch_on_server_error: default_true(),
             near_reset_wait_secs: 0,

@@ -4926,12 +4926,17 @@ async fn management_wire_contracts_reject_cross_origin_and_manage_pool() {
             assert_eq!(policy["strategy"], policy_name);
         }
     }
-    assert_eq!(
-        http.management("PUT", "/v8/management/routing/preferred-auth", Some(json!({"auth_index":index,"provider":"claude"})))
-            .await
-            .status(),
-        200
-    );
+    let preference_path = "/v8/management/routing/preferred-auth";
+    let preference: Value = http
+        .management("PUT", preference_path, Some(json!({"auth_index":index,"provider":"claude"})))
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preference, json!({"preferred":{"claude":index},"preferred_ids":{"claude":"a.json"}}));
+    assert_eq!(http.management("GET", preference_path, None).await.json::<Value>().await.unwrap(), preference);
     let models: Value = http.management("GET", "/v8/management/credentials/models?name=a.json", None).await.json().await.unwrap();
     assert_eq!(models["models"], json!([{"id":"claude-fixture"}]));
     let credentials = "/v8/management/credentials";
@@ -6412,10 +6417,13 @@ async fn google_first_byte_timeout_with_peer_cooldown_returns_504_not_429() {
         let mut state = proxy.state.write().await;
         state.pool.policy.first_byte_timeout_secs = 1;
         state.pool.policy.switch_on_server_error = true;
-        state.pool.accounts.get_mut("google-b.json").unwrap().scoped_cooldowns.insert(
-            "gemini".into(),
-            pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true },
-        );
+        state
+            .pool
+            .accounts
+            .get_mut("google-b.json")
+            .unwrap()
+            .scoped_cooldowns
+            .insert("gemini".into(), pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true });
     }
     let server = serve(proxy.clone().app()).await;
     let response = Http::new(&server)
@@ -6452,10 +6460,13 @@ async fn google_server_error_with_peer_cooldown_returns_503_not_429() {
     {
         let mut state = proxy.state.write().await;
         state.pool.policy.switch_on_server_error = true;
-        state.pool.accounts.get_mut("google-b.json").unwrap().scoped_cooldowns.insert(
-            "gemini".into(),
-            pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true },
-        );
+        state
+            .pool
+            .accounts
+            .get_mut("google-b.json")
+            .unwrap()
+            .scoped_cooldowns
+            .insert("gemini".into(), pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true });
     }
     let server = serve(proxy.clone().app()).await;
     let response = Http::new(&server)
@@ -11092,7 +11103,6 @@ fUzIU8/LOvSpg1rgVwKzTzwyTGAuI0Ch8RiMsNoOOoO/6dXeoA==
 }
 
 fn codex_jwt(account_id: &str, user_id: &str, exp: i64) -> String {
-    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(
         json!({
             "exp": exp,
@@ -11105,7 +11115,1453 @@ fn codex_jwt(account_id: &str, user_id: &str, exp: i64) -> String {
         })
         .to_string(),
     );
-    format!("{header}.{payload}.sig")
+    format!("e30.{payload}.fake")
+}
+
+#[test]
+fn local_codex_oauth_discovery_keeps_distinct_bearers_with_shared_refresh() {
+    let mut pool = Pool::default();
+    let credential = |access| json!({"type":"codex","access_token":access,"refresh_token":"shared"});
+    pool.insert(pool::parse_credentials("uploaded.json", &credential("uploaded-bearer"), false).unwrap());
+    pool::add_opencode(&mut pool, &json!({"openai":credential("local-bearer")}), &BTreeSet::new());
+
+    let uploaded = &pool.accounts["uploaded.json"];
+    let local = pool.accounts.values().find(|a| a.local).expect("distinct local Codex bearer must not be suppressed");
+    assert_eq!(local.access, "local-bearer");
+    assert_eq!(local.refresh.as_deref(), Some("shared"));
+    assert_eq!(local.refresh, uploaded.refresh);
+    assert!(local.verified_codex_identity.is_none() && uploaded.verified_codex_identity.is_none());
+}
+
+#[test]
+fn local_codex_oauth_sources_deduplicate_only_exact_unverified_bearers() {
+    let mut pool = Pool::default();
+    let credential = |access| json!({"type":"codex","access_token":access,"refresh_token":"shared"});
+    pool.insert(pool::parse_credentials("local-codex.json", &credential("codex-bearer"), true).unwrap());
+
+    pool::add_opencode(&mut pool, &json!({"openai":credential("codex-bearer")}), &BTreeSet::new());
+    assert_eq!(pool.accounts.len(), 1);
+    pool::add_opencode(&mut pool, &json!({"openai":credential("opencode-bearer")}), &BTreeSet::new());
+    assert_eq!(pool.accounts.len(), 2);
+    assert!(pool.accounts.values().all(|a| a.local && a.verified_codex_identity.is_none() && a.refresh.as_deref() == Some("shared")));
+}
+
+#[test]
+fn local_codex_rediscovery_keeps_verified_identity_bound_to_retained_access() {
+    let local = json!({"openai":{"type":"codex","access_token":"disk-bearer","refresh_token":"shared"}});
+    let excluded = BTreeSet::new();
+    let mut pool = Pool::default();
+    pool::add_opencode(&mut pool, &local, &excluded);
+    let account = pool.accounts.values_mut().next().unwrap();
+    account.replace_access("rotated-bearer".into());
+    let mut rows = pool::parse_opencode_candidates(&local, &excluded);
+    rows[0].accounts[0].verified_codex_identity = Some(("workspace".into(), "operator".into()));
+    pool::add_opencode_candidates(&mut pool, rows);
+    let account = pool.accounts.values().next().unwrap();
+    assert_eq!(account.access, "rotated-bearer");
+    assert!(account.verified_codex_identity.is_none());
+}
+
+#[test]
+fn provenance_codex_opaque_refresh_uses_chatgpt_workspace_not_opencode_credential_id() {
+    let expires = 4_000_000_000_i64;
+    let initial = pool::provenance_openai_account(
+        "enrolled",
+        "manifest.json".into(),
+        codex_jwt("ws-a", "user-a", expires),
+        (expires * 1000) as u64,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(initial.chatgpt_id.as_deref(), Some("ws-a"));
+    assert_eq!(initial.chatgpt_user.as_deref(), Some("user-a"));
+
+    for (workspace, user, accepted) in [
+        (Some("ws-a"), Some("user-a"), true),
+        (Some("oc-cred-1"), Some("user-a"), false),
+        (None, Some("user-a"), false),
+        (Some("ws-a"), Some("other-user"), false),
+        (Some("ws-a"), None, false),
+        (Some("ws-a"), Some("  "), false),
+    ] {
+        let mut reply = json!({"accessToken":"opaque-refreshed","accountId":"oc-cred-1","expiresAt":expires * 1000});
+        if let Some(workspace) = workspace {
+            reply["chatgptAccountId"] = json!(workspace);
+        }
+        if let Some(user) = user {
+            reply["chatgptUserId"] = json!(user);
+        }
+        let access: super::ProvenanceOpenAiAccess = serde_json::from_value(reply).unwrap();
+        let refreshed = access.into_account("enrolled", "manifest.json".into()).unwrap();
+        assert_eq!(refreshed.chatgpt_id.as_deref(), workspace);
+        assert_eq!(initial.accepts_provenance_openai(&refreshed), accepted);
+    }
+}
+
+#[test]
+fn provenance_codex_requires_valid_helper_expiry_and_uses_earliest_deadline() {
+    let exp = 4_000_000_000_i64;
+    let account = |expires_ms| {
+        pool::provenance_openai_account("enrolled", "manifest.json".into(), codex_jwt("workspace", "operator", exp), expires_ms, None, None)
+    };
+    let helper_exp = exp * 1000 - 1234;
+    assert_eq!(account(helper_exp as u64).unwrap().expires, DateTime::from_timestamp_millis(helper_exp));
+    assert_eq!(account((exp * 1000 + 1234) as u64).unwrap().expires, DateTime::from_timestamp(exp, 0));
+    assert!(account(i64::MAX as u64).is_none());
+    assert!(account(u64::MAX).is_none());
+}
+
+#[tokio::test]
+async fn provenance_codex_discovery_refresh_and_401_use_only_locked_access() {
+    let dir = Scratch::new();
+    let at = Utc::now().timestamp();
+    let expired = codex_jwt("workspace", "operator", at - 60);
+    let rejected = codex_jwt("workspace", "operator", at + 3600);
+    let rotated = codex_jwt("workspace", "operator", at + 7200);
+    let auth_dir = dir.join("auth");
+    config::private_dir(&auth_dir).unwrap();
+    let access_file = dir.join("access");
+    let log_file = dir.join("calls");
+    let set_access = |token: &str| {
+        fs::write(&access_file, json!({"accessToken":token,"accountId":"fallback","expiresAt":(at+3600)*1000}).to_string()).unwrap();
+    };
+    set_access(&expired);
+    let directly_refreshed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fallback_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/test/codex-token",
+                post({
+                    let directly_refreshed = directly_refreshed.clone();
+                    move || async move {
+                        directly_refreshed.store(true, Ordering::SeqCst);
+                        StatusCode::BAD_REQUEST
+                    }
+                }),
+            )
+            .route(
+                "/backend-api/codex/responses",
+                post({
+                    let rotated = rotated.clone();
+                    let fallback_only = fallback_only.clone();
+                    let attempts = attempts.clone();
+                    move |headers: axum::http::HeaderMap| async move {
+                        let bearer = headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
+                        attempts.lock().unwrap().push(bearer.to_owned());
+                        let accepted = if fallback_only.load(Ordering::SeqCst) { "fallback" } else { &rotated };
+                        if bearer == accepted { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-main.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"openai-caniko2"}}"#, true)
+        .unwrap();
+    let bin = dir.join("fake-provenance-oauth");
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --config ] && [ \"$2\" = '{}' ] || exit 1\n\
+         if [ \"$3\" = status ]; then printf '%s\\n' '{{\"state\":\"enrolled\"}}'; exit; fi\n\
+         [ \"$3\" = access ] && [ \"$4\" = --proxy ] || exit 1\n\
+         shift 4\nprintf '%s\\n' \"$*\" >> '{}'\ncat '{}'\n",
+            manifest.display(),
+            log_file.display(),
+            access_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin.clone());
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    let proxy = Arc::new(proxy);
+    proxy.discover_local_commands().await;
+    let id = "openai-caniko2";
+    let enrolled = proxy.state.read().await.pool.accounts[id].clone();
+    assert_eq!(enrolled.access, expired);
+    assert_eq!(enrolled.label, id);
+    assert_eq!(enrolled.chatgpt_id.as_deref(), Some("workspace"));
+    assert_eq!(enrolled.plan.as_deref(), Some("pro"));
+    proxy.state.write().await.pool.accounts.get_mut(id).unwrap().success = 9;
+
+    set_access(&rejected);
+    let guard = proxy.oauth_refresh.lock().await;
+    let locked_refresh = proxy.token_account(&enrolled, false);
+    tokio::pin!(locked_refresh);
+    assert!(futures_util::poll!(&mut locked_refresh).is_pending());
+    assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+    drop(guard);
+    let (fresh, concurrent) = tokio::join!(locked_refresh, proxy.token_account(&enrolled, false));
+    let fresh = fresh.unwrap();
+    assert_eq!(fresh.access, rejected);
+    assert_eq!(concurrent.unwrap().access, rejected);
+    assert_eq!(fresh.auth_index, enrolled.auth_index);
+    assert_eq!(fresh.success, 9);
+
+    set_access(&rotated);
+    let server = serve(proxy.clone().app()).await;
+    let request = || async {
+        Http::new(&server)
+            .request("POST", "/backend-api/codex/responses")
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gpt-fixture"}))
+            .send()
+            .await
+            .unwrap()
+    };
+    let response = request().await;
+    assert_eq!(response.status(), 200);
+    let _ = response.bytes().await.unwrap();
+    {
+        let state = proxy.state.read().await;
+        let live = &state.pool.accounts[id];
+        assert_eq!(live.access, rotated);
+        assert!(live.refresh.is_none());
+        assert_eq!(live.inventory(&state.pool)["source_kind"], "provenance");
+    }
+    assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 3);
+    assert_eq!(
+        fs::read_to_string(&log_file).unwrap().lines().last().unwrap(),
+        format!("--refresh-if-access-sha256 {}", hex::encode(Sha256::digest(rejected.as_bytes())))
+    );
+    assert!(*attempts.lock().unwrap() == [rejected, rotated.clone()], "expected a retry with the rotated bearer");
+    assert!(!directly_refreshed.load(Ordering::SeqCst));
+    assert_eq!(fs::read_dir(&auth_dir).unwrap().count(), 0);
+
+    let live = proxy.state.read().await.pool.accounts[id].clone();
+    assert!(proxy.token_account(&live, true).await.is_err());
+    set_access(&codex_jwt("workspace", "different-user", at + 7200));
+    assert!(proxy.token_account(&live, true).await.is_err());
+    assert_eq!(proxy.state.read().await.pool.accounts[id].access, rotated);
+
+    fallback_only.store(true, Ordering::SeqCst);
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.insert(
+            pool::parse_credentials("backup.json", &json!({"type":"codex","access_token":"fallback","account_id":"backup"}), false)
+                .unwrap(),
+        );
+        management::override_account(&mut state.pool, Some(Lane::Codex), Some(id)).unwrap();
+    }
+    let mismatched = codex_jwt("workspace", "different-user", at + 7200);
+    let expiring = codex_jwt("workspace", "operator", at + 10);
+    for (case, reply) in [
+        ("unchanged bearer", Some(rotated.as_str())),
+        ("identity mismatch", Some(mismatched.as_str())),
+        ("expiring bearer", Some(expiring.as_str())),
+        ("helper failure", None),
+    ] {
+        if let Some(reply) = reply {
+            set_access(reply);
+        } else {
+            fs::write(
+                &bin,
+                format!(
+                    "#!/bin/sh\nif [ \"$3\" = status ]; then printf '%s\\n' '{{\"state\":\"enrolled\"}}'; exit; fi\n\
+                     shift 4\nprintf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+                    log_file.display()
+                ),
+            )
+            .unwrap();
+        }
+        attempts.lock().unwrap().clear();
+        let calls = fs::read_to_string(&log_file).unwrap().lines().count();
+        let response = request().await;
+        assert_eq!(response.status(), StatusCode::OK, "{case}");
+        let _ = response.bytes().await.unwrap();
+        assert!(
+            *attempts.lock().unwrap() == [rotated.as_str(), "fallback"],
+            "{case}: expected failover without retrying the rejected bearer"
+        );
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(logged.lines().count(), calls + 1);
+        assert_eq!(
+            logged.lines().last().unwrap(),
+            format!("--refresh-if-access-sha256 {}", hex::encode(Sha256::digest(rotated.as_bytes())))
+        );
+        let mut state = proxy.state.write().await;
+        let enrolled = state.pool.accounts.get_mut(id).unwrap();
+        enrolled.cooldown = None;
+        enrolled.clear_account_error();
+    }
+    proxy.discover_local_commands().await;
+    assert!(proxy.state.read().await.pool.accounts.contains_key(id));
+    let revision = proxy.state.read().await.pool.revision;
+    fs::remove_file(manifest).unwrap();
+    proxy.discover_local_commands().await;
+    let state = proxy.state.read().await;
+    assert!(!state.pool.accounts.contains_key(id));
+    assert_eq!(state.pool.preview(Lane::Codex).as_deref(), Some("backup.json"));
+    assert!(state.pool.revision > revision);
+}
+
+#[tokio::test]
+async fn provenance_codex_revoked_grant_evicts_cached_bearer_on_next_request() {
+    let dir = Scratch::new();
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = serve(Router::new().route(
+        "/backend-api/codex/responses",
+        post({
+            let attempts = attempts.clone();
+            move |headers: axum::http::HeaderMap| async move {
+                attempts.lock().unwrap().push(headers["authorization"].to_str().unwrap().to_owned());
+                StatusCode::OK
+            }
+        }),
+    ))
+    .await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let id = "primary";
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-main.json", hub_sync::source_identity().1));
+    let status_file = dir.join("status.json");
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"primary"}}"#, true).unwrap();
+    fs::write(&status_file, br#"{"state":"enrolled"}"#).unwrap();
+    config::write_private(
+        &config.auth_dir.join("backup.json"),
+        br#"{"type":"codex","access_token":"fallback","account_id":"backup"}"#,
+        true,
+    )
+    .unwrap();
+    let bin = dir.join("fake-provenance-oauth");
+    let calls = dir.join("calls");
+    let expires = Utc::now() + TimeDelta::hours(2);
+    let reply =
+        json!({"accessToken":"primary-bearer","accountId":"oc-cred-1","chatgptAccountId":"primary","expiresAt":expires.timestamp_millis()});
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$3\" = status ]; then exec cat '{}'; fi\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{reply}'\n",
+            status_file.display(),
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    let proxy = Arc::new(proxy);
+    proxy.discover_local_commands().await;
+    management::override_account(&mut proxy.state.write().await.pool, Some(Lane::Codex), Some(id)).unwrap();
+    let server = serve(proxy.clone().app()).await;
+    let request = || async {
+        let response = Http::new(&server)
+            .request("POST", "/backend-api/codex/responses")
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gpt-fixture"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.bytes().await.unwrap();
+    };
+    request().await;
+    let revision = proxy.state.read().await.pool.revision;
+    fs::write(&status_file, br#"{"state":"removed"}"#).unwrap();
+    request().await;
+
+    assert_eq!(*attempts.lock().unwrap(), ["Bearer primary-bearer", "Bearer fallback"]);
+    assert!(manifest.is_file());
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 1, "only startup discovery should request helper access");
+    let state = proxy.state.read().await;
+    assert!(!state.pool.accounts.contains_key(id));
+    assert!(state.pool.revision > revision);
+}
+
+#[tokio::test]
+#[ignore = "requires PROVENANCE_OAUTH_TEST_BIN"]
+async fn provenance_codex_discovers_opencode_with_real_helper() {
+    let bin = PathBuf::from(std::env::var_os("PROVENANCE_OAUTH_TEST_BIN").expect("PROVENANCE_OAUTH_TEST_BIN must name the helper binary"));
+    assert!(bin.is_file(), "PROVENANCE_OAUTH_TEST_BIN is not a file: {}", bin.display());
+    let dir = Scratch::new();
+    let (mock, token) = codex_jwks_fixture().await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    config.provenance_oauth_bin = Some(bin.clone());
+    let (host, user) = hub_sync::source_identity();
+    let id = "openai-real-fixture";
+    let target = json!({"host":host,"user":user,"provider":"openai","profile":"opencode","account":"default","enrollment":id});
+    let state_dir = dir.join("real-openai-state");
+    let manifest = config.provenance_oauth_dir.join(format!("{user}-{id}.json"));
+    let expires = Utc::now() + TimeDelta::hours(2);
+    let bearer = token("real-helper", expires.timestamp());
+    let write = |path: &Path, value: Value| config::write_private(path, value.to_string().as_bytes(), true).unwrap();
+    write(
+        &manifest,
+        json!({
+            "version":1,"target":target,"stateDirectory":state_dir,
+            "recoveryRecipients":["age1zax3uj6sxgczk3ltv2zmfl8smcnvaqjjnps58swtwnuu4p4yhdhssgvfcq"]
+        }),
+    );
+    write(
+        &state_dir.join("state.json"),
+        json!({
+            "version":1,"target":target,"generation":1,"enrollmentDigest":"fixture","revision":1,"refreshPending":false,
+            "grant":{
+                "accessToken":bearer,"refreshToken":"fixture-refresh",
+                "accountId":"fixture-account","expiresAt":expires.timestamp_millis(),
+                "opencode":{"methodID":"oauth","metadata":{"accountId":"workspace","chatgptUserId":"operator"}}
+            }
+        }),
+    );
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    proxy.discover_local_commands().await;
+    let enrolled = proxy.state.read().await.pool.accounts[id].clone();
+    assert_eq!(enrolled.provenance_manifest.as_deref(), Some(manifest.as_path()));
+    assert_eq!(enrolled.access, bearer);
+    assert_eq!(enrolled.chatgpt_id.as_deref(), Some("workspace"));
+    assert_eq!(enrolled.chatgpt_user.as_deref(), Some("operator"));
+    assert!(enrolled.refresh.is_none());
+    assert!(state_dir.join("checkpoint.age").is_file());
+    assert!(proxy.provenance_enrollment_liveness(&manifest).await == EnrollmentLiveness::Enrolled);
+    assert!(proxy.authorize_codex(&bearer).await);
+    assert!(proxy.token_account(&enrolled, false).await.is_ok());
+    assert!(tokio::process::Command::new(bin).arg("--config").arg(&manifest).arg("remove").status().await.unwrap().success());
+    assert!(manifest.is_file());
+    assert!(proxy.provenance_enrollment_liveness(&manifest).await == EnrollmentLiveness::Removed);
+    assert!(!proxy.authorize_codex(&bearer).await);
+    assert!(matches!(proxy.token_account(&enrolled, false).await, Err(error) if error.kind == AccountErrorKind::AuthExpired));
+    assert!(!proxy.state.read().await.pool.accounts.contains_key(id));
+}
+
+async fn codex_jwks_fixture() -> (Server, impl Fn(&str, i64) -> String) {
+    use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+    let jwks = json!({"keys":[{
+        "kid":"fixture","kty":"RSA","e":"AQAB",
+        "n":concat!(
+            "tLxhIQD_O8UKbCit3QY1ybQbGoqWnA-rFcAL_l8vTwuZD8rxI6aeibrwlSYQh80aGDrJ63xkDxGilA68xLAT29xEbWvCWeCazbh6Kk",
+            "48D_vJhF4sCEgZwP7IrU38ZanW84NZ2A-kfR8vCbUsAOPTaeSybvJD_5dI-k4UijfeyPQIlyrN8bPOS4ykc2myqGQV3_RcnfXKqiK",
+            "bfrWK2iLGPVjR9bn9fftV5SRqd_vj0YrEDLM9GKAuk3tUeZSXXctRTxDLl3HJQzMw_9YJ_lr11tlN9VV_E_5nPmhTBdHLHP-JW80jdi",
+            "_zuSMxtGU8vbe85tE6MMOgluexjS7_28oQeQ"
+        )
+    }]});
+    let mock = serve(Router::new().route("/test/openai-jwks", get(move || async move { axum::Json(jwks) }))).await;
+    let key = include_str!("../tests/codex-jwks-test-key.b64").lines().collect::<String>();
+    let key = RsaKeyPair::from_pkcs8(&STANDARD.decode(key).unwrap()).unwrap();
+    let token = move |serial: &str, exp| {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"fixture"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({
+                "iss":"https://auth.openai.com","aud":["https://api.openai.com/v1"],"exp":exp,"jti":serial,
+                "https://api.openai.com/auth":{"chatgpt_account_id":"workspace","chatgpt_user_id":"operator"}
+            })
+            .to_string(),
+        );
+        let signed = format!("{header}.{payload}");
+        let mut signature = vec![0; key.public().modulus_len()];
+        key.sign(&RSA_PKCS1_SHA256, &ring::rand::SystemRandom::new(), signed.as_bytes(), &mut signature).unwrap();
+        format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
+    };
+    (mock, token)
+}
+
+#[tokio::test]
+async fn provenance_codex_reconciles_signed_bearers_and_rejects_signed_duplicate_upload() {
+    let dir = Scratch::new();
+    let (mock, token) = codex_jwks_fixture().await;
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let credential = |access| json!({"type":"codex","access_token":access});
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    config::write_private(&config.auth_dir.join("old.json"), credential(token("old", exp)).to_string().as_bytes(), true).unwrap();
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let bin = dir.join("fake-provenance-oauth");
+    let enrolled = token("enrolled", exp);
+    let reply = json!({"accessToken":enrolled,"accountId":"workspace","expiresAt":exp*1000});
+    fs::write(
+        &bin,
+        format!("#!/bin/sh\nif [ \"$3\" = status ]; then printf '%s\\n' '{{\"state\":\"enrolled\"}}'; else printf '%s\\n' '{reply}'; fi\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    let proxy = Arc::new(proxy);
+    assert!(proxy.state.read().await.pool.accounts.contains_key("old.json"));
+    proxy.discover_local_commands().await;
+    let uploaded = token("upload", exp);
+    {
+        let mut state = proxy.state.write().await;
+        assert!(!state.pool.accounts.contains_key("old.json"));
+        let live = state.pool.accounts.get_mut("enrolled").unwrap();
+        assert_eq!(live.access, enrolled);
+        assert_eq!(live.verified_codex_identity, Some(("workspace".into(), "operator".into())));
+        live.replace_access(uploaded.clone());
+        assert!(live.verified_codex_identity.is_none());
+    }
+    assert!(proxy.authorize_codex(&uploaded).await);
+    assert!(!proxy.authorize_codex(&token("expired", exp - 10_000)).await);
+    let server = serve(proxy.clone().app()).await;
+    let response =
+        Http::new(&server).management("POST", "/v8/management/credentials?name=duplicate.json", Some(credential(enrolled))).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(proxy.state.read().await.pool.accounts["enrolled"].verified_codex_identity.is_some());
+}
+
+#[tokio::test]
+async fn provenance_codex_revocation_rejects_inbound_login_with_another_account_preferred() {
+    let dir = Scratch::new();
+    let (mock, token) = codex_jwks_fixture().await;
+    let mut config = fixture_config(&dir, &mock);
+    let manifest = dir.join("manifest.json");
+    let bin = dir.join("fake-provenance-oauth");
+    fs::write(&bin, "#!/bin/sh\n[ \"$3\" = status ] || exit 1\nexec cat \"$2\"\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    fs::write(&manifest, br#"{"state":"enrolled"}"#).unwrap();
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let bearer = token("inbound", exp);
+    let revision = {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.insert(
+            pool::parse_credentials(
+                "preferred.json",
+                &json!({
+                    "type":"codex","auth_mode":"chatgpt","access_token":codex_jwt("other-workspace","operator",exp)
+                }),
+                false,
+            )
+            .unwrap(),
+        );
+        let enrolled =
+            pool::provenance_openai_account("enrolled", manifest.clone(), bearer.clone(), (exp * 1000) as u64, None, None).unwrap();
+        pool::add_provenance_openai(pool, &proxy.config, enrolled);
+        management::override_account(pool, Some(Lane::Codex), Some("preferred.json")).unwrap();
+        assert_eq!(pool.preview(Lane::Codex).as_deref(), Some("preferred.json"));
+        pool.revision
+    };
+    assert!(proxy.authorize_codex(&bearer).await);
+    fs::write(&manifest, "invalid JSON").unwrap();
+    assert!(!proxy.authorize_codex(&bearer).await);
+    let cached = proxy.state.read().await.pool.accounts["enrolled"].clone();
+    assert!(matches!(
+        proxy.token_account(&cached, false).await,
+        Err(error) if error.kind == AccountErrorKind::UpstreamUnavailable
+    ));
+    assert_eq!(proxy.state.read().await.pool.revision, revision);
+    fs::write(&manifest, br#"{"state":"reauthorization-required"}"#).unwrap();
+    assert!(!proxy.authorize_codex(&bearer).await);
+    let state = proxy.state.read().await;
+    assert!(!state.pool.accounts.contains_key("enrolled"));
+    assert_eq!(state.pool.revision, revision + 1);
+    assert_eq!(state.pool.preview(Lane::Codex).as_deref(), Some("preferred.json"));
+}
+
+#[tokio::test]
+async fn provenance_codex_rediscovery_evicts_tombstone_but_keeps_live_grant_when_helper_fails() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let bin = dir.join("fake-provenance-oauth");
+    let status_file = dir.join("status.json");
+    fs::write(&bin, format!("#!/bin/sh\n[ \"$3\" = status ] || exit 1\nexec cat '{}'\n", status_file.display())).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    fs::write(&status_file, br#"{"state":"enrolled"}"#).unwrap();
+    let proxy = Proxy::new(config).unwrap();
+    let expires = (Utc::now() + TimeDelta::hours(2)).timestamp_millis() as u64;
+    let next = pool::provenance_openai_account("enrolled", manifest.clone(), "bearer".into(), expires, None, None).unwrap();
+    pool::add_provenance_openai(&mut proxy.state.write().await.pool, &proxy.config, next);
+    proxy.discover_local_commands_locked().await;
+    assert!(proxy.state.read().await.pool.accounts.contains_key("enrolled"));
+    let revision = proxy.state.read().await.pool.revision;
+    fs::remove_file(&status_file).unwrap();
+    proxy.discover_local_commands_locked().await;
+    assert_eq!(proxy.state.read().await.pool.revision, revision);
+    assert!(proxy.state.read().await.pool.accounts.contains_key("enrolled"));
+    fs::write(&status_file, br#"{"state":"removed"}"#).unwrap();
+    proxy.discover_local_commands_locked().await;
+    let state = proxy.state.read().await;
+    assert!(manifest.is_file());
+    assert!(!state.pool.accounts.contains_key("enrolled"));
+    assert_eq!(state.pool.revision, revision + 1);
+}
+
+#[tokio::test]
+async fn scoped_worker_routes_with_only_a_provenance_codex_enrollment() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new().route(
+        CODEX_RESPONSES,
+        post(|headers: HeaderMap| async move {
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer provenance-bearer");
+            (StatusCode::OK, "from provenance")
+        }),
+    ))
+    .await;
+    let mut config = fixture_config(&dir, &mock);
+    let bin = dir.join("fake-provenance-oauth");
+    fs::write(&bin, "#!/bin/sh\n[ \"$3\" = status ] || exit 1\nprintf '%s\\n' '{\"state\":\"enrolled\"}'\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let worker = WorkerOptions {
+        worker_unix_socket: Some(dir.join("worker.sock")),
+        worker_allowed_models: vec!["gpt-test".into()],
+        ..Default::default()
+    }
+    .validate(&config)
+    .unwrap()
+    .unwrap()
+    .with_test_upstream(mock.0.join(CODEX_RESPONSES).unwrap());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    let manifest = dir.join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    let expiry = (Utc::now() + TimeDelta::hours(2)).timestamp_millis() as u64;
+    let enrolled = pool::provenance_openai_account("enrolled", manifest, "provenance-bearer".into(), expiry, None, None).unwrap();
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool::add_provenance_openai(pool, &proxy.config, enrolled);
+        assert_eq!(pool.accounts.len(), 1);
+        assert!(pool.accounts["enrolled"].refresh.is_none());
+    }
+    let listener = serve(worker.app(proxy)).await;
+    let response =
+        Http::new(&listener).request("POST", CODEX_RESPONSES).json(&json!({"model":"gpt-test","input":"hello"})).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.text().await.unwrap(), "from provenance");
+}
+
+#[tokio::test]
+async fn provenance_codex_suppresses_uploaded_refresh_owner_across_restart() {
+    let dir = Scratch::new();
+    let (mock, token) = codex_jwks_fixture().await;
+    let make_config = || {
+        let mut config = fixture_config(&dir, &mock);
+        config.discover_local = true;
+        config.exclude_local_lanes.insert(Lane::Google);
+        config.provenance_oauth_bin = Some(dir.join("missing-helper"));
+        config
+    };
+    let config = make_config();
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let file = config.auth_dir.join("uploaded.json");
+    let uploaded = json!({"type":"codex","access_token":token("uploaded", exp),"refresh_token":"old-refresh"});
+    config::write_private(&file, uploaded.to_string().as_bytes(), true).unwrap();
+    {
+        let mut proxy = Proxy::new(make_config()).unwrap();
+        proxy.set_mock_endpoints(mock.0.clone());
+        proxy.verify_pool_codex_identities(false).await;
+        let mut next =
+            pool::provenance_openai_account("enrolled", manifest, token("enrolled", exp), (exp * 1000) as u64, None, None).unwrap();
+        next.verified_codex_identity = proxy.verify_codex_jwt_identity(&next.access).await;
+        assert!(next.verified_codex_identity.is_some());
+        let pool = &mut proxy.state.write().await.pool;
+        let original = &pool.accounts["uploaded.json"];
+        assert_eq!(original.refresh.as_deref(), Some("old-refresh"));
+        assert!(original.verified_codex_identity.is_some());
+        let fingerprint = original.source_fingerprint.clone().unwrap();
+        pool::add_provenance_openai(pool, &config, next);
+        assert!(!pool.accounts.contains_key("uploaded.json"));
+        assert!(pool.accounts.contains_key("enrolled"));
+        let path = config.state_dir.join("suppressed-credentials.json");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+            json!({
+                "version":1,"suppressed":[{"fingerprint":fingerprint,"enrollment":"enrolled"}]
+            })
+        );
+    }
+    assert!(file.is_file());
+    assert!(Pool::load(&config).unwrap().accounts.is_empty());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    proxy.discover_local_commands().await;
+    let server = serve(proxy.clone().app()).await;
+    let response = Http::new(&server).management("POST", "/v8/management/credentials?name=reupload.json", Some(uploaded)).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(proxy.state.read().await.pool.accounts.is_empty());
+    assert!(!proxy.config.auth_dir.join("reupload.json").exists());
+}
+
+#[tokio::test]
+async fn provenance_codex_does_not_suppress_replaced_upload_on_restart() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    config.provenance_oauth_bin = Some(dir.join("missing-helper"));
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let file = config.auth_dir.join("dup.json");
+    config::write_private(&file, br#"{"type":"codex","access_token":"duplicate-bearer","account_id":"duplicate-workspace"}"#, true)
+        .unwrap();
+    let mut pool = Pool::load(&config).unwrap();
+    assert_eq!(pool.accounts["dup.json"].access, "duplicate-bearer");
+    config::write_private(&file, br#"{"type":"codex","access_token":"other-bearer","account_id":"other-workspace"}"#, true).unwrap();
+    let expires = (Utc::now() + TimeDelta::hours(2)).timestamp_millis() as u64;
+    let next = pool::provenance_openai_account("enrolled", manifest, "duplicate-bearer".into(), expires, None, None).unwrap();
+    pool::add_provenance_openai(&mut pool, &config, next);
+    assert!(!pool.accounts.contains_key("dup.json"));
+    assert!(pool.accounts.contains_key("enrolled"));
+
+    let restarted = Proxy::new(config).unwrap();
+    restarted.discover_local_commands().await;
+    let state = restarted.state.read().await;
+    assert_eq!(state.pool.accounts.keys().collect::<Vec<_>>(), ["dup.json"]);
+    assert_eq!(state.pool.accounts["dup.json"].access, "other-bearer");
+}
+
+#[tokio::test]
+async fn provenance_codex_suppresses_local_copy_after_manifest_removal() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    let manifest = dir.join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    config::write_private(&dir.join(".codex/auth.json"), br#"{"tokens":{"access_token":"shared-codex-bearer"}}"#, true).unwrap();
+    let mut pool = Pool::load(&config).unwrap();
+    assert!(pool.accounts.values().any(|a| a.local && a.lane == Lane::Codex));
+    let expires = (Utc::now() + TimeDelta::hours(2)).timestamp_millis() as u64;
+    let next = pool::provenance_openai_account("enrolled", manifest.clone(), "shared-codex-bearer".into(), expires, None, None).unwrap();
+    pool::add_provenance_openai(&mut pool, &config, next);
+    assert_eq!(pool.accounts.len(), 1);
+    assert!(pool.accounts.contains_key("enrolled"));
+    fs::remove_file(manifest).unwrap();
+    assert!(Pool::load(&config).unwrap().accounts.is_empty());
+}
+
+#[tokio::test]
+async fn provenance_codex_suppresses_late_local_copy_after_restart() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let config = fixture_config(&dir, &mock);
+    let manifest = dir.join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    let expires = (Utc::now() + TimeDelta::hours(2)).timestamp_millis();
+    let local = json!({"openai":{"type":"oauth","access":"shared-codex-bearer","refresh":"local-refresh","expires":expires}});
+    let mut pool = Pool::load(&config).unwrap();
+    let next =
+        pool::provenance_openai_account("enrolled", manifest.clone(), "shared-codex-bearer".into(), expires as u64, None, None).unwrap();
+    pool::add_provenance_openai(&mut pool, &config, next);
+    pool::add_opencode(&mut pool, &local, &BTreeSet::new());
+    assert_eq!(pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+    assert!(!pool.suppression_unavailable());
+
+    fs::remove_file(manifest).unwrap();
+    let mut restarted = Pool::load(&config).unwrap();
+    pool::add_opencode(&mut restarted, &local, &BTreeSet::new());
+    assert!(!restarted.suppression_unavailable());
+    assert!(restarted.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn provenance_codex_suppresses_late_signed_login_when_helper_access_fails() {
+    let dir = Scratch::new();
+    let (mock, token) = codex_jwks_fixture().await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let bin = dir.join("helper");
+    fs::write(&bin, "#!/bin/sh\n[ \"$3\" = status ] || exit 1\nprintf '%s\\n' '{\"state\":\"enrolled\"}'\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    config::write_private(
+        &config.auth_dir.join("loaded.json"),
+        &serde_json::to_vec(&json!({"type":"codex","access_token":token("already-loaded", exp)})).unwrap(),
+        true,
+    )
+    .unwrap();
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    let config = &proxy.config;
+    let cached =
+        pool::provenance_openai_account("enrolled", manifest.clone(), token("cached", exp), (exp * 1000) as u64, None, None).unwrap();
+    pool::add_provenance_openai(&mut proxy.state.write().await.pool, config, cached);
+    assert!(proxy.state.read().await.pool.accounts.contains_key("loaded.json"));
+    assert!(proxy.fetch_provenance_openai_access(&manifest, None).await.is_none());
+    assert!(proxy.provenance_enrollment_liveness(&manifest).await == EnrollmentLiveness::Enrolled);
+    let local = json!({"openai":{"type":"oauth","access":token("late", exp),"refresh":"local-refresh","expires":exp * 1000}});
+    let candidates = pool::parse_opencode_candidates(&local, &config.exclude_local_lanes);
+    let fingerprint = candidates[0].accounts[0].source_fingerprint.as_deref().unwrap();
+    proxy.discover_local_commands_with_opencode(Some(&local)).await;
+    {
+        let state = proxy.state.read().await;
+        assert_eq!(state.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+        assert_eq!(state.pool.accounts["enrolled"].verified_codex_identity, Some(("workspace".into(), "operator".into())));
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(config.state_dir.join("suppressed-credentials.json")).unwrap()).unwrap();
+    assert_eq!(saved["suppressed"].as_array().unwrap().len(), 2);
+    assert!(saved["suppressed"].as_array().unwrap().contains(&json!({"fingerprint":fingerprint,"enrollment":"enrolled"})));
+    fs::remove_file(manifest).unwrap();
+    let mut restart_config = fixture_config(&dir, &mock);
+    restart_config.discover_local = true;
+    restart_config.exclude_local_lanes.insert(Lane::Google);
+    let mut restarted = Proxy::new(restart_config).unwrap();
+    restarted.set_mock_endpoints(mock.0.clone());
+    restarted.discover_local_commands_with_opencode(Some(&local)).await;
+    assert!(restarted.state.read().await.pool.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn provenance_codex_suppresses_late_signed_login_during_opaque_rotation() {
+    let dir = Scratch::new();
+    let (mock, token) = codex_jwks_fixture().await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let bin = dir.join("helper");
+    let rotated = json!({
+        "accessToken": "opaque-rotated",
+        "expiresAt": exp * 1000,
+        "accountId": "oc-cred-1",
+        "chatgptAccountId": "workspace",
+        "chatgptUserId": "operator",
+    });
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$3\" = status ]; then printf '%s\\n' '{{\"state\":\"enrolled\"}}'; else printf '%s\\n' '{rotated}'; fi\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let mut proxy = Proxy::new(config).unwrap();
+    proxy.set_mock_endpoints(mock.0.clone());
+    let config = &proxy.config;
+    let cached =
+        pool::provenance_openai_account("enrolled", manifest.clone(), token("cached", exp), (exp * 1000) as u64, None, None).unwrap();
+    pool::add_provenance_openai(&mut proxy.state.write().await.pool, config, cached);
+    let local = json!({"openai":{"type":"oauth","access":token("late", exp),"refresh":"local-refresh","expires":exp * 1000}});
+    let candidates = pool::parse_opencode_candidates(&local, &config.exclude_local_lanes);
+    let fingerprint = candidates[0].accounts[0].source_fingerprint.as_deref().unwrap();
+    proxy.discover_local_commands_with_opencode(Some(&local)).await;
+    {
+        let state = proxy.state.read().await;
+        assert_eq!(state.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+        assert_eq!(state.pool.accounts["enrolled"].access, "opaque-rotated");
+        assert_eq!(state.pool.accounts["enrolled"].verified_codex_identity, None);
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(config.state_dir.join("suppressed-credentials.json")).unwrap()).unwrap();
+    assert!(saved["suppressed"].as_array().unwrap().contains(&json!({"fingerprint":fingerprint,"enrollment":"enrolled"})));
+    fs::remove_file(manifest).unwrap();
+    let mut restart_config = fixture_config(&dir, &mock);
+    restart_config.discover_local = true;
+    restart_config.exclude_local_lanes.insert(Lane::Google);
+    let mut restarted = Proxy::new(restart_config).unwrap();
+    restarted.set_mock_endpoints(mock.0.clone());
+    restarted.discover_local_commands_with_opencode(Some(&local)).await;
+    assert!(restarted.state.read().await.pool.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn provenance_codex_suppresses_incoming_local_sharing_rotated_opaque_bearer_with_unmanaged() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let bin = dir.join("helper");
+    let rotated = json!({
+        "accessToken": "opaque-rotated",
+        "expiresAt": exp * 1000,
+        "accountId": "oc-cred-1",
+        "chatgptAccountId": "workspace",
+        "chatgptUserId": "operator",
+    });
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$3\" = status ]; then printf '%s\\n' '{{\"state\":\"enrolled\"}}'; else printf '%s\\n' '{rotated}'; fi\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    config::write_private(
+        &config.auth_dir.join("unmanaged.json"),
+        &serde_json::to_vec(&json!({"type":"codex","access_token":"opaque-rotated","refresh_token":"unmanaged-refresh"})).unwrap(),
+        true,
+    )
+    .unwrap();
+    let proxy = Proxy::new(config).unwrap();
+    let config = &proxy.config;
+    let unmanaged_fp = proxy.state.read().await.pool.accounts["unmanaged.json"].source_fingerprint.clone().unwrap();
+    let local = json!({"openai":{"type":"oauth","access":"opaque-rotated","refresh":"local-refresh","expires":exp * 1000}});
+    let candidates = pool::parse_opencode_candidates(&local, &config.exclude_local_lanes);
+    let local_fp = candidates[0].accounts[0].source_fingerprint.clone().unwrap();
+    assert_ne!(unmanaged_fp, local_fp);
+    proxy.discover_local_commands_with_opencode(Some(&local)).await;
+    assert_eq!(proxy.state.read().await.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+    let saved: Value = serde_json::from_slice(&fs::read(config.state_dir.join("suppressed-credentials.json")).unwrap()).unwrap();
+    let entries = saved["suppressed"].as_array().unwrap();
+    assert!(entries.contains(&json!({"fingerprint":unmanaged_fp,"enrollment":"enrolled"})));
+    assert!(entries.contains(&json!({"fingerprint":local_fp,"enrollment":"enrolled"})));
+    fs::remove_file(manifest).unwrap();
+    let mut restart_config = fixture_config(&dir, &mock);
+    restart_config.discover_local = true;
+    restart_config.exclude_local_lanes.insert(Lane::Google);
+    let restarted = Proxy::new(restart_config).unwrap();
+    restarted.discover_local_commands_with_opencode(Some(&local)).await;
+    assert!(restarted.state.read().await.pool.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn provenance_codex_early_suppression_evicts_stale_local_and_inherits_persisted_disable() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let bin = dir.join("helper");
+    let rotated = json!({
+        "accessToken": "opaque-b",
+        "expiresAt": exp * 1000,
+        "accountId": "oc-cred-1",
+        "chatgptAccountId": "workspace",
+        "chatgptUserId": "operator",
+    });
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$3\" = status ]; then printf '%s\\n' '{{\"state\":\"enrolled\"}}'; else printf '%s\\n' '{rotated}'; fi\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin.clone());
+    let manifest = config.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    // Step 1: discover local opaque bearer A before the enrollment exists, then disable it durably.
+    let local_a = json!({"openai":{"type":"oauth","access":"opaque-a","refresh":"refresh-a","expires":exp * 1000}});
+    let proxy = Proxy::new(config).unwrap();
+    proxy.discover_local_commands_with_opencode(Some(&local_a)).await;
+    let local_id = {
+        let state = proxy.state.read().await;
+        assert_eq!(state.pool.accounts.len(), 1);
+        state.pool.accounts.keys().next().unwrap().clone()
+    };
+    let stale_fp = proxy.state.read().await.pool.accounts[&local_id].source_fingerprint.clone().unwrap();
+    management::change(
+        &proxy,
+        &mut proxy.state.write().await.pool,
+        &local_id,
+        management::Changes { disabled: Some(true), ..Default::default() },
+    )
+    .unwrap();
+    assert!(proxy.state.read().await.pool.accounts[&local_id].disabled);
+
+    // Step 2: enrollment appears with opaque bearer B while the same local source now reports bearer B.
+    config::write_private(&manifest, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let local_b = json!({"openai":{"type":"oauth","access":"opaque-b","refresh":"refresh-b","expires":exp * 1000}});
+    proxy.discover_local_commands_with_opencode(Some(&local_b)).await;
+    {
+        let state = proxy.state.read().await;
+        assert_eq!(state.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+        assert!(state.pool.accounts["enrolled"].disabled, "enrollment must inherit disabled state from stale local row");
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(proxy.config.state_dir.join("suppressed-credentials.json")).unwrap()).unwrap();
+    assert!(saved["suppressed"].as_array().unwrap().contains(&json!({"fingerprint":stale_fp,"enrollment":"enrolled"})));
+
+    // Step 3: fresh restart where only the persisted disable override on the local row exists (before local row is in pool).
+    let dir2 = Scratch::new();
+    let mut cfg2 = fixture_config(&dir2, &mock);
+    cfg2.discover_local = true;
+    cfg2.exclude_local_lanes.insert(Lane::Google);
+    cfg2.provenance_oauth_bin = Some(bin);
+    let manifest2 = cfg2.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    let proxy2 = Proxy::new(cfg2).unwrap();
+    proxy2.discover_local_commands_with_opencode(Some(&local_b)).await;
+    let local_id2 = proxy2.state.read().await.pool.accounts.keys().next().unwrap().clone();
+    management::change(
+        &proxy2,
+        &mut proxy2.state.write().await.pool,
+        &local_id2,
+        management::Changes { disabled: Some(true), ..Default::default() },
+    )
+    .unwrap();
+    config::write_private(&manifest2, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let mut restart_cfg2 = fixture_config(&dir2, &mock);
+    restart_cfg2.discover_local = true;
+    restart_cfg2.exclude_local_lanes.insert(Lane::Google);
+    restart_cfg2.provenance_oauth_bin = proxy2.config.provenance_oauth_bin.clone();
+    let restarted2 = Proxy::new(restart_cfg2).unwrap();
+    restarted2.discover_local_commands_with_opencode(Some(&local_b)).await;
+    {
+        let state = restarted2.state.read().await;
+        assert_eq!(state.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+        assert!(state.pool.accounts["enrolled"].disabled, "enrollment must inherit persisted disable override on restart");
+    }
+
+    // Step 4: explicit disabled:false on cached enrollment is preserved when late disabled local row arrives;
+    // and when no explicit override exists on cached enrollment, inheriting disabled bumps revision.
+    let dir3 = Scratch::new();
+    let mut cfg3 = fixture_config(&dir3, &mock);
+    cfg3.discover_local = true;
+    cfg3.exclude_local_lanes.insert(Lane::Google);
+    let fail_bin = dir3.join("fail-helper");
+    fs::write(&fail_bin, "#!/bin/sh\n[ \"$3\" = status ] || exit 1\nprintf '%s\\n' '{\"state\":\"enrolled\"}'\n").unwrap();
+    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    cfg3.provenance_oauth_bin = Some(fail_bin);
+    let manifest3 = cfg3.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    config::write_private(&manifest3, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    let proxy3 = Proxy::new(cfg3).unwrap();
+    proxy3.discover_local_commands_with_opencode(Some(&local_b)).await;
+    let local_id3 = proxy3.state.read().await.pool.accounts.keys().next().unwrap().clone();
+    management::change(
+        &proxy3,
+        &mut proxy3.state.write().await.pool,
+        &local_id3,
+        management::Changes { disabled: Some(true), ..Default::default() },
+    )
+    .unwrap();
+    proxy3.state.write().await.pool.accounts.remove(&local_id3);
+    let cached3 = pool::provenance_openai_account(
+        "enrolled",
+        manifest3.clone(),
+        "opaque-b".into(),
+        (exp * 1000) as u64,
+        Some("workspace".into()),
+        Some("operator".into()),
+    )
+    .unwrap();
+    pool::add_provenance_openai(&mut proxy3.state.write().await.pool, &proxy3.config, cached3);
+    management::change(
+        &proxy3,
+        &mut proxy3.state.write().await.pool,
+        "enrolled",
+        management::Changes { disabled: Some(false), ..Default::default() },
+    )
+    .unwrap();
+    proxy3.discover_local_commands_with_opencode(Some(&local_b)).await;
+    assert!(
+        !proxy3.state.read().await.pool.accounts["enrolled"].disabled,
+        "explicit disabled:false on cached enrollment must not be overridden"
+    );
+
+    // Step 5: failed account-overrides.json write during early suppression still keeps new enrollment disabled in memory.
+    let dir4 = Scratch::new();
+    let mut cfg4 = fixture_config(&dir4, &mock);
+    cfg4.discover_local = true;
+    cfg4.exclude_local_lanes.insert(Lane::Google);
+    cfg4.provenance_oauth_bin = proxy2.config.provenance_oauth_bin.clone();
+    let manifest4 = cfg4.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
+    let proxy4 = Proxy::new(cfg4).unwrap();
+    proxy4.discover_local_commands_with_opencode(Some(&local_a)).await;
+    let local_id4 = proxy4.state.read().await.pool.accounts.keys().next().unwrap().clone();
+    management::change(
+        &proxy4,
+        &mut proxy4.state.write().await.pool,
+        &local_id4,
+        management::Changes { disabled: Some(true), ..Default::default() },
+    )
+    .unwrap();
+    config::write_private(&manifest4, br#"{"target":{"provider":"openai","profile":"opencode","enrollment":"enrolled"}}"#, true).unwrap();
+    // Make state_dir read-only so account-overrides.json commit fails while early suppression runs.
+    fs::set_permissions(&proxy4.config.state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    proxy4.discover_local_commands_with_opencode(Some(&local_b)).await;
+    fs::set_permissions(&proxy4.config.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        let state4 = proxy4.state.read().await;
+        assert_eq!(state4.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+        assert!(state4.pool.accounts["enrolled"].disabled, "failed override write must still keep new enrollment disabled in memory");
+    }
+    management::change(
+        &proxy4,
+        &mut proxy4.state.write().await.pool,
+        "enrolled",
+        management::Changes { disabled: Some(true), ..Default::default() },
+    )
+    .unwrap();
+    let mut restart_cfg4 = fixture_config(&dir4, &mock);
+    restart_cfg4.discover_local = true;
+    restart_cfg4.exclude_local_lanes.insert(Lane::Google);
+    restart_cfg4.provenance_oauth_bin = proxy2.config.provenance_oauth_bin.clone();
+    let restarted4 = Proxy::new(restart_cfg4).unwrap();
+    restarted4.discover_local_commands_with_opencode(None).await;
+    assert!(
+        restarted4.state.read().await.pool.accounts["enrolled"].disabled,
+        "explicit disabled:true after failed write must flush to disk and survive restart"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_suppression_file_is_not_overwritten_by_late_duplicate() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let config = fixture_config(&dir, &mock);
+    let path = config.state_dir.join("suppressed-credentials.json");
+    let corrupt = b"invalid JSON";
+    config::write_private(&path, corrupt, true).unwrap();
+    let mut pool = Pool::load(&config).unwrap();
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp_millis();
+    let local = json!({"openai":{"type":"oauth","access":"shared-bearer","refresh":"local-refresh","expires":exp}});
+    let next =
+        pool::provenance_openai_account("enrolled", dir.join("manifest.json"), "shared-bearer".into(), exp as u64, None, None).unwrap();
+    pool::add_provenance_openai(&mut pool, &config, next);
+    pool::add_opencode(&mut pool, &local, &BTreeSet::new());
+    assert_eq!(pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+    assert_eq!(fs::read(path).unwrap(), corrupt);
+    let mut restarted = Pool::load(&config).unwrap();
+    pool::add_opencode(&mut restarted, &local, &BTreeSet::new());
+    assert!(restarted.suppression_unavailable());
+    assert!(restarted.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn failed_suppression_write_blocks_admission_and_retries_on_discovery() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    let path = config.state_dir.join("suppressed-credentials.json");
+    config::write_private(&path, br#"{"version":1,"suppressed":[]}"#, true).unwrap();
+    config::write_private(&config.auth_dir.join("duplicate.json"), br#"{"type":"codex","access_token":"shared-bearer"}"#, true).unwrap();
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    let config = &proxy.config;
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp_millis();
+    let local = json!({"openai":{"type":"oauth","access":"shared-bearer","refresh":"local-refresh","expires":exp}});
+    let unrelated = json!({"openai":{"type":"oauth","access":"different-bearer","refresh":"other-refresh","expires":exp}});
+    let manifest = dir.join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    let next = pool::provenance_openai_account("enrolled", manifest, "shared-bearer".into(), exp as u64, None, None).unwrap();
+    fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    pool::add_provenance_openai(&mut proxy.state.write().await.pool, config, next);
+    proxy.discover_local_commands_with_opencode(Some(&local)).await;
+    {
+        let mut state = proxy.state.write().await;
+        assert!(state.pool.suppression_unavailable());
+        pool::add_opencode(&mut state.pool, &unrelated, &BTreeSet::new());
+        assert_eq!(state.pool.accounts.keys().collect::<Vec<_>>(), ["enrolled"]);
+    }
+    assert!(Pool::load(config).unwrap().suppression_unavailable(), "the stale file must fail closed on restart");
+    let server = serve(proxy.clone().app()).await;
+    let response = Http::new(&server)
+        .management("POST", "/v8/management/credentials?name=reupload.json", Some(json!({"type":"codex","access_token":"new-codex"})))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    fs::set_permissions(&config.state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    proxy.discover_local_commands_locked().await;
+    assert!(!proxy.state.read().await.pool.suppression_unavailable());
+    let mut restarted = Pool::load(config).unwrap();
+    assert!(!restarted.suppression_unavailable());
+    pool::add_opencode(&mut restarted, &local, &BTreeSet::new());
+    assert!(restarted.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn unavailable_suppression_records_block_only_unmanaged_codex_oauth() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    config.discover_local = true;
+    config.exclude_local_lanes.insert(Lane::Google);
+    config::write_private(&dir.join(".codex/auth.json"), br#"{"tokens":{"access_token":"local-codex"}}"#, true).unwrap();
+    config::write_private(&config.auth_dir.join("managed.json"), br#"{"type":"codex","access_token":"managed-codex"}"#, true).unwrap();
+    config::write_private(&config.auth_dir.join("claude.json"), br#"{"type":"claude","access_token":"retained-claude"}"#, true).unwrap();
+    assert_eq!(Pool::load(&config).unwrap().accounts.len(), 3);
+    let suppression = config.state_dir.join("suppressed-credentials.json");
+    let invalid_record = |fingerprint: &str, enrollment: &str| {
+        json!({"version":1,"suppressed":[{"fingerprint":"0".repeat(64),"enrollment":"valid"},{"fingerprint":fingerprint,"enrollment":enrollment}]})
+            .to_string()
+    };
+    for raw in [
+        "invalid JSON".into(),
+        r#"{"version":2,"suppressed":[]}"#.into(),
+        invalid_record("", "enrolled"),
+        invalid_record("abc", "enrolled"),
+        invalid_record(&"A".repeat(64), "enrolled"),
+        invalid_record(&"g".repeat(64), "enrolled"),
+        invalid_record(&"a".repeat(64), "  "),
+    ] {
+        config::write_private(&suppression, raw.as_bytes(), true).unwrap();
+        let pool = Pool::load(&config).unwrap();
+        assert!(pool.suppression_unavailable());
+        assert_eq!(pool.accounts.keys().collect::<Vec<_>>(), ["claude.json"]);
+    }
+    fs::remove_file(&suppression).unwrap();
+    fs::create_dir(&suppression).unwrap();
+
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    let manifest = dir.join("manifest.json");
+    fs::write(&manifest, "{}").unwrap();
+    let expires = (Utc::now() + TimeDelta::hours(2)).timestamp_millis() as u64;
+    let next = pool::provenance_openai_account("enrolled", manifest, "provenance-bearer".into(), expires, None, None).unwrap();
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        assert!(pool.suppression_unavailable());
+        assert_eq!(pool.accounts.keys().collect::<Vec<_>>(), ["claude.json"]);
+        pool::add_provenance_openai(pool, &proxy.config, next);
+        assert!(pool.accounts.contains_key("enrolled"));
+    }
+    let server = serve(proxy.clone().app()).await;
+    let response = Http::new(&server)
+        .management("POST", "/v8/management/credentials?name=reupload.json", Some(json!({"type":"codex","access_token":"new-codex"})))
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!proxy.config.auth_dir.join("reupload.json").exists());
+}
+
+#[tokio::test]
+async fn provenance_codex_helper_finishes_after_request_is_aborted() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    let bin = dir.join("helper");
+    let manifest = dir.join("manifest.json");
+    let started = manifest.with_extension("started");
+    let done = manifest.with_extension("done");
+    fs::write(&bin, "#!/bin/sh\ntrap 'exit 1' TERM\n: > \"${2%.json}.started\"\nsleep 1\n: > \"${2%.json}.done\"\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    config.provenance_oauth_bin = Some(bin);
+    let proxy = Proxy::new(config).unwrap();
+    let request = tokio::spawn(async move { proxy.fetch_provenance_openai_access(&manifest, None).await });
+    let wait_for = |path: PathBuf| async move {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait_for(started).await;
+    assert!(!done.exists());
+    request.abort();
+    assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+    wait_for(done).await;
+}
+
+#[tokio::test]
+async fn provenance_codex_reconciles_only_exact_unsigned_bearers_and_persists_soft_preference() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let config = fixture_config(&dir, &mock);
+    let at = Utc::now();
+    let exp = (at + TimeDelta::hours(2)).timestamp();
+    let credential = |workspace, user| json!({"type":"codex","label":"Same label","access_token":codex_jwt(workspace,user,exp - 1)});
+    let uploaded = config.auth_dir.join("uploaded.json");
+    config::write_private(&uploaded, credential("workspace", "operator").to_string().as_bytes(), true).unwrap();
+    let mut pool = Pool::load(&config).unwrap();
+    for (name, local, workspace, user) in [
+        ("local-codex.json", true, "workspace", "operator"),
+        ("other-user.json", true, "workspace", "other"),
+        ("other-workspace.json", false, "other", "operator"),
+        ("missing-user.json", true, "workspace", ""),
+        ("unverified.json", true, "", ""),
+    ] {
+        pool.insert(pool::parse_credentials(name, &credential(workspace, user), local).unwrap());
+    }
+    pool.insert(
+        pool::parse_credentials("forged.json", &json!({"type":"codex","access_token":codex_jwt("workspace","operator",exp)}), false)
+            .unwrap(),
+    );
+    let metadata_only = json!({"type":"codex","account_id":"workspace","access_token":"opaque-upload"});
+    pool.insert(pool::parse_credentials("metadata.json", &metadata_only, false).unwrap());
+    let opaque = pool::provenance_openai_account(
+        "opaque",
+        dir.join("opaque.json"),
+        "opaque-enrolled".into(),
+        (exp * 1000).try_into().unwrap(),
+        Some("workspace".into()),
+        None,
+    )
+    .unwrap();
+    assert!(!pool::codex_same_verified_identity(&pool.accounts["metadata.json"], &opaque));
+    let collision = "opaque.json";
+    let unrelated = json!({"type":"codex","access_token":"unrelated"});
+    pool.insert(pool::parse_credentials(collision, &unrelated, false).unwrap());
+    let collision_account =
+        pool::provenance_openai_account(collision, dir.join("opaque.json"), opaque.access, (exp * 1000).try_into().unwrap(), None, None)
+            .unwrap();
+    pool::add_provenance_openai(&mut pool, &config, collision_account);
+    assert!(pool.accounts[collision].provenance_manifest.is_none());
+    management::override_account(&mut pool, Some(Lane::Codex), Some("uploaded.json")).unwrap();
+    pool.accounts.get_mut("uploaded.json").unwrap().success = 7;
+    pool.accounts.get_mut("local-codex.json").unwrap().failure = 4;
+    let id = "openai-caniko2";
+    let enroll = |pool: &mut Pool| {
+        let next = pool::provenance_openai_account(
+            id,
+            dir.join("manifest.json"),
+            codex_jwt("workspace", "operator", exp - 1),
+            (exp * 1000) as u64,
+            None,
+            None,
+        )
+        .unwrap();
+        pool::add_provenance_openai(pool, &config, next);
+    };
+    enroll(&mut pool);
+    assert!(!pool.accounts.contains_key("uploaded.json"));
+    assert!(!pool.accounts.contains_key("local-codex.json"));
+    for account in ["other-user.json", "other-workspace.json", "missing-user.json", "unverified.json", "metadata.json", "forged.json"] {
+        assert!(pool.accounts.contains_key(account), "lost distinct account: {account}");
+    }
+    assert_eq!((pool.accounts[id].success, pool.accounts[id].failure), (7, 4));
+    assert!(uploaded.is_file());
+    assert_eq!(pool.preferred(Lane::Codex), Some(id));
+    let path = config.state_dir.join("routing-overrides.json");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(), json!({"version":1,"preferred":{"codex":id}}));
+
+    let mut reloaded = Pool::load(&config).unwrap();
+    assert_eq!(reloaded.overrides.get(&Lane::Codex).map(String::as_str), Some(id));
+    assert!(reloaded.preferred(Lane::Codex).is_none());
+    enroll(&mut reloaded);
+    reloaded.insert(pool::parse_credentials("backup.json", &credential("other", "operator"), true).unwrap());
+    assert_eq!(reloaded.preview(Lane::Codex).as_deref(), Some(id));
+    reloaded.accounts.get_mut(id).unwrap().cooldown = Some(pool::Cooldown { until: at + TimeDelta::hours(1), verified_reset: false });
+    assert_eq!(reloaded.preview(Lane::Codex).as_deref(), Some("backup.json"));
+    reloaded.accounts.get_mut(id).unwrap().cooldown = None;
+    reloaded.accounts.get_mut(id).unwrap().disabled = true;
+    assert_eq!(reloaded.preview(Lane::Codex).as_deref(), Some("backup.json"));
+}
+
+#[tokio::test]
+async fn provenance_codex_rejects_duplicate_live_upload() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let config = fixture_config(&dir, &mock);
+    let auth_dir = config.auth_dir.clone();
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let id = "enrolled";
+    let bearer = codex_jwt("workspace", "operator", exp);
+    let next = pool::provenance_openai_account(id, dir.join("manifest.json"), bearer.clone(), (exp * 1000) as u64, None, None).unwrap();
+    pool::add_provenance_openai(&mut proxy.state.write().await.pool, &proxy.config, next);
+    let server = serve(proxy.clone().app()).await;
+    let response = Http::new(&server)
+        .management("POST", "/v8/management/credentials?name=duplicate.json", Some(json!({"type":"codex","access_token":bearer})))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(!auth_dir.join("duplicate.json").exists());
+    let response = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/credentials?name=forged.json",
+            Some(json!({"type":"codex","access_token":codex_jwt("workspace","operator",exp + 1)})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(proxy.state.read().await.pool.accounts.len(), 2);
+    assert!(auth_dir.join("forged.json").is_file());
+}
+
+#[tokio::test]
+async fn provenance_codex_inherits_disabled_managed_account_across_reload() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let config = fixture_config(&dir, &mock);
+    let exp = (Utc::now() + TimeDelta::hours(2)).timestamp();
+    let id = "enrolled";
+    let credential = json!({"type":"codex","disabled":true,"access_token":codex_jwt("workspace","operator",exp)});
+    let path = config.auth_dir.join("disabled.json");
+    config::write_private(&path, credential.to_string().as_bytes(), true).unwrap();
+    let enroll = |pool: &mut Pool| {
+        let next = pool::provenance_openai_account(
+            id,
+            dir.join("manifest.json"),
+            codex_jwt("workspace", "operator", exp),
+            (exp * 1000) as u64,
+            None,
+            None,
+        )
+        .unwrap();
+        pool::add_provenance_openai(pool, &config, next);
+        assert!(pool.accounts[id].disabled);
+        assert!(pool.preview(Lane::Codex).is_none());
+    };
+    let mut pool = Pool::load(&config).unwrap();
+    assert!(pool.accounts["disabled.json"].disabled);
+    enroll(&mut pool);
+    assert!(!pool.accounts.contains_key("disabled.json"));
+    fs::remove_file(path).unwrap();
+    enroll(&mut Pool::load(&config).unwrap());
+}
+
+#[tokio::test]
+async fn hub_pool_override_clear_is_lane_scoped_and_reports_actual_use() {
+    use contracts::providers::{OperationStatus, ProviderCommand, ProviderOperation, RoutingCommand};
+
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let proxy = Arc::new(Proxy::new(fixture_config(&dir, &mock)).unwrap());
+    let now = Utc::now();
+    let go_hub_id;
+    {
+        let mut state = proxy.state.write().await;
+        for (lane, id) in [(Lane::Codex, "codex.json"), (Lane::Go, "go.json")] {
+            state.pool.insert(pool::parse_credentials(id, &json!({"type":lane.name(),"access_token":id}), false).unwrap());
+            management::override_account(&mut state.pool, Some(lane), Some(id)).unwrap();
+        }
+        state.pool.accounts.get_mut("codex.json").unwrap().last_used = Some(now);
+        go_hub_id = state.pool.hub_id(&state.pool.accounts["go.json"]);
+    }
+    let command = ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane: "codex".into() });
+    let receipt = hub_sync::execute(
+        proxy.clone(),
+        &ProviderOperation {
+            id: Uuid::new_v4(),
+            provider_id: "opencode".into(),
+            actor: "test".into(),
+            idempotency_key: "test".into(),
+            command_kind: command.kind_name().into(),
+            command,
+            target_account_id: None,
+            target_host: None,
+            target_user: None,
+            expected_revision: None,
+            status: OperationStatus::Dispatched,
+            receipt: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["lane"], "codex");
+    assert!(receipt["applied_account_id"].is_null());
+    assert_eq!(receipt["applied_preferred_by_lane"], json!({"opencode-go":go_hub_id}));
+    let reloaded = Pool::load(&proxy.config).unwrap();
+    assert_eq!(reloaded.overrides, BTreeMap::from([(Lane::Go, "go.json".into())]));
+    let observation = hub_sync::observations(&proxy, &proxy.source_host, &proxy.source_user)
+        .await
+        .into_iter()
+        .find(|batch| batch.provider_id == "opencode")
+        .unwrap();
+    let codex = observation.accounts.iter().find(|a| a.lane.as_deref() == Some("codex")).unwrap();
+    let policy = observation.routing_status.unwrap().policy;
+    assert_eq!(policy.last_used_by_lane["codex"], codex.id);
+    assert_eq!(policy.last_used_at_by_lane["codex"], now);
+    assert_eq!(policy.last_used_account_id.as_deref(), Some(codex.id.as_str()));
+    assert_eq!(policy.applied_preferred_by_lane["opencode-go"], go_hub_id);
 }
 
 #[tokio::test]
@@ -11152,6 +12608,7 @@ async fn codex_oauth_refresh_rotates_and_persists_auth_file() {
             "weight": 3,
             "note": "keep-me",
             "access_token": old_jwt,
+            "id_token": codex_jwt("acct-same", "user-same", future_exp),
             "refresh_token": "refresh-old-fixture",
             "account_id": "acct-same"
         }))
@@ -11162,6 +12619,7 @@ async fn codex_oauth_refresh_rotates_and_persists_auth_file() {
     .unwrap();
     let mut cfg = fixture_config(&dir, &mock);
     cfg.discover_local = false;
+    cfg.provenance_oauth_bin = Some(dir.join("missing-helper"));
     let mut proxy = Proxy::new(cfg).unwrap();
     proxy.set_mock_endpoints(mock.0.clone());
     let proxy = Arc::new(proxy);
@@ -11182,11 +12640,22 @@ async fn codex_oauth_refresh_rotates_and_persists_auth_file() {
     assert_eq!(saved["access_token"], new_jwt);
     assert_eq!(saved["refresh_token"], "refresh-rotated-fixture");
     assert_eq!(saved["account_id"], "acct-same");
+    assert_eq!(saved["id_token"], codex_jwt("acct-same", "user-same", future_exp));
 
     // Reloading the proxy from disk must load the rotated grant cleanly.
     let reloaded = Pool::reload_file(&proxy.config, &renewed).unwrap();
     assert_eq!(reloaded.access, new_jwt);
     assert_eq!(reloaded.refresh.as_deref(), Some("refresh-rotated-fixture"));
+    assert_eq!(reloaded.source_fingerprint, renewed.source_fingerprint);
+
+    let next =
+        pool::provenance_openai_account("enrolled", dir.join("manifest.json"), new_jwt, (future_exp * 1000) as u64, None, None).unwrap();
+    let mut state = proxy.state.write().await;
+    pool::add_provenance_openai(&mut state.pool, &proxy.config, next);
+    assert!(state.pool.accounts.contains_key("enrolled"));
+    assert!(!state.pool.accounts.contains_key("openai-primary.json"));
+    assert!(auth_path.is_file());
+    assert!(Pool::load(&proxy.config).unwrap().accounts.is_empty());
 }
 
 #[tokio::test]
@@ -11272,7 +12741,7 @@ fn opencode_v2_auth_export_parses_and_deduplicates_against_managed_codex_account
             "active": true,
             "value": {
                 "type": "oauth",
-                "access": codex_jwt("acct-shared", "user-shared", (Utc::now() + TimeDelta::days(1)).timestamp()),
+                "access": managed_jwt,
                 "refresh": "refresh-older-in-opencode",
                 "expires": future_ms,
                 "methodID": "chatgpt-browser",

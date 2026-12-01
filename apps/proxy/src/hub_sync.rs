@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     sync::Arc,
     time::Duration,
@@ -136,6 +136,7 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                 ReadProxyLogs,
                 SetRoutePolicy,
                 SetPoolOverride,
+                ClearLaneOverride,
                 MoveConversation,
                 ReadClientWiring,
                 ApplyClientWiring,
@@ -168,6 +169,7 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                         id: a.hub_id_for(host, user),
                         provider_id: family.into(),
                         source_account_id: a.id.clone(),
+                        lane: Some(a.lane.name().to_owned()),
                         display_name: crate::error_classify::safe_label(a),
                         email: None,
                         masked_email: a.email.as_deref().map(mask_email),
@@ -211,6 +213,21 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
             let models: BTreeSet<_> = pool.accounts.values().filter(|a| a.lane.family() == family).flat_map(|a| a.models.iter()).collect();
             let mut policy = pool.policy.clone();
             policy.preferred_account_id = accounts.iter().find(|a| a.is_preferred).map(|a| a.id.clone());
+            policy.applied_preferred_by_lane =
+                accounts.iter().filter(|a| a.is_preferred).filter_map(|a| Some((a.lane.clone()?, a.id.clone()))).collect();
+            policy.last_used_account_id = accounts.iter().filter_map(|a| Some((a.last_used_at?, &a.id))).max().map(|(_, id)| id.clone());
+            let (last_used_by_lane, last_used_at_by_lane) = family_lanes(family)
+                .filter_map(|lane| {
+                    let (at, id) = accounts
+                        .iter()
+                        .filter(|a| a.lane.as_deref() == Some(lane.name()))
+                        .filter_map(|a| Some((a.last_used_at?, &a.id)))
+                        .max()?;
+                    Some(((lane.name().to_owned(), id.clone()), (lane.name().to_owned(), at)))
+                })
+                .unzip();
+            policy.last_used_by_lane = last_used_by_lane;
+            policy.last_used_at_by_lane = last_used_at_by_lane;
             let (health, status_message) = if enabled > 0 && unavailable == enabled {
                 (ProviderHealth::Degraded, Some(format!("All {enabled} enabled accounts are unavailable.")))
             } else if errors > 0 {
@@ -299,6 +316,14 @@ fn scope(pool: &Pool, family: &str, id: &str) -> Result<Lane, Failure> {
         .ok_or(Failure(axum::http::StatusCode::NOT_FOUND, "account not found for provider"))
 }
 
+fn family_lanes(family: &str) -> impl Iterator<Item = Lane> {
+    [Lane::Claude, Lane::Codex, Lane::Google, Lane::Go].into_iter().filter(move |lane| lane.family() == family)
+}
+
+fn applied_preferences(pool: &Pool, family: &str) -> BTreeMap<String, String> {
+    family_lanes(family).filter_map(|lane| Some((lane.name().to_owned(), pool.hub_id(pool.find(pool.preferred(lane)?)?)))).collect()
+}
+
 pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result<serde_json::Value, Failure> {
     use axum::http::StatusCode;
     let family = op.provider_id.as_str();
@@ -331,15 +356,44 @@ pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result
                     }
                     management::update_policy(pool, policy.clone())?;
                 }
-                ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id }) => {
-                    if let Some(id) = account_id {
-                        let lane = scope(pool, family, id)?;
-                        management::override_account(pool, Some(lane), Some(id))?;
-                    } else {
-                        for lane in [Lane::Claude, Lane::Codex, Lane::Google, Lane::Go].into_iter().filter(|lane| lane.family() == family) {
-                            management::override_account(pool, Some(lane), None)?;
-                        }
+                ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id, lane }) => {
+                    if account_id.is_none() && lane.is_some() {
+                        return Err(Failure(StatusCode::BAD_REQUEST, "use clear_lane_override to clear a lane"));
                     }
+                    let mut lane = lane
+                        .as_deref()
+                        .map(|name| {
+                            Lane::parse(name)
+                                .filter(|lane| lane.family() == family)
+                                .ok_or(Failure(StatusCode::BAD_REQUEST, "lane does not belong to provider"))
+                        })
+                        .transpose()?;
+                    let applied = if let Some(id) = account_id {
+                        let target = scope(pool, family, id)?;
+                        if lane.is_some_and(|lane| lane != target) {
+                            return Err(Failure(StatusCode::BAD_REQUEST, "account does not belong to lane"));
+                        }
+                        lane = Some(target);
+                        management::override_account(pool, lane, Some(id))?;
+                        pool.find(id).map(|account| pool.hub_id(account))
+                    } else {
+                        management::clear_overrides(pool, &family_lanes(family).collect::<Vec<_>>(), false)?;
+                        None
+                    };
+                    let mut receipt = json!({"ok": true, "applied": true, "applied_account_id": applied,
+                        "applied_preferred_by_lane": applied_preferences(pool, family)});
+                    if let Some(lane) = lane {
+                        receipt["lane"] = json!(lane.name());
+                    }
+                    return Ok(receipt);
+                }
+                ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+                    let lane = Lane::parse(lane)
+                        .filter(|lane| lane.family() == family)
+                        .ok_or(Failure(StatusCode::BAD_REQUEST, "lane does not belong to provider"))?;
+                    management::override_account(pool, Some(lane), None)?;
+                    return Ok(json!({"ok": true, "applied": true, "lane": lane.name(), "applied_account_id": null,
+                        "applied_preferred_by_lane": applied_preferences(pool, family)}));
                 }
                 ProviderCommand::Routing(RoutingCommand::MoveConversation { session_id, target_account_id, include_subagents }) => {
                     scope(pool, family, target_account_id)?;

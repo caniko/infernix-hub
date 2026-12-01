@@ -168,7 +168,7 @@ impl FullFixtureModelProvider {
             ProviderCommand::Credential(c) => self.apply_credential(&mut state.snapshot, intent, c, at)?,
             ProviderCommand::KeyGroup(c) => self.apply_group(&mut state.snapshot, c, at)?,
             ProviderCommand::Model(c) => self.apply_model(&mut state.snapshot, c, at)?,
-            ProviderCommand::Routing(c) => apply_routing(&mut state, intent, c, at)?,
+            ProviderCommand::Routing(c) => apply_routing(&mut state, &self.descriptor.family, intent, c, at)?,
             ProviderCommand::Probe(c) => apply_probe(&mut state, intent, c, at)?,
         };
         state.receipts.insert(intent.operation_id, (digest, receipt.clone()));
@@ -656,13 +656,29 @@ fn apply_account(snapshot: &mut ObservationBatch, command: AccountCommand, at: D
     complete(json!({"fixture": true, "applied": true}))
 }
 
-fn apply_routing(state: &mut State, intent: &ProviderIntent, command: RoutingCommand, at: DateTime<Utc>) -> PortResult<ProviderDispatch> {
+fn apply_routing(
+    state: &mut State,
+    family: &str,
+    intent: &ProviderIntent,
+    command: RoutingCommand,
+    at: DateTime<Utc>,
+) -> PortResult<ProviderDispatch> {
     let revision = state.snapshot.routing_status.as_ref().expect("fixture routing").revision;
     if intent.expected_revision.is_some_and(|expected| expected != revision) {
         return Err(reject(409, "fixture routing revision changed"));
     }
     let allowed_account = match &command {
-        RoutingCommand::SetPoolOverride { account_id } => account_id.as_deref(),
+        RoutingCommand::SetPoolOverride { account_id, lane } => {
+            if let Some(lane) = lane {
+                if account_id.is_none() {
+                    return Err(reject(400, "use clear_lane_override to clear a lane"));
+                }
+                if !canonical_routing_lane(lane).is_some_and(|lane| lane_belongs_to_provider(family, lane)) {
+                    return Err(reject(400, "lane does not belong to provider"));
+                }
+            }
+            account_id.as_deref()
+        }
         RoutingCommand::SetRoutePolicy { policy } => policy.preferred_account_id.as_deref(),
         RoutingCommand::MoveConversation { target_account_id, .. } => Some(target_account_id.as_str()),
         _ => None,
@@ -698,9 +714,30 @@ fn apply_routing(state: &mut State, intent: &ProviderIntent, command: RoutingCom
             routing.policy = policy;
             "Fixture routing policy updated"
         }
-        RoutingCommand::SetPoolOverride { account_id } => {
+        RoutingCommand::SetPoolOverride { account_id, lane } => {
+            if let (Some(lane), Some(id)) = (lane.as_deref().and_then(canonical_routing_lane), &account_id) {
+                routing.policy.applied_preferred_by_lane.insert(lane.into(), id.clone());
+            } else if account_id.is_none() {
+                routing.policy.applied_preferred_by_lane.clear();
+            }
             routing.policy.preferred_account_id = account_id;
             "Fixture preferred account updated"
+        }
+        RoutingCommand::ClearLaneOverride { lane } => {
+            let lane = canonical_routing_lane(&lane)
+                .filter(|lane| lane_belongs_to_provider(family, lane))
+                .ok_or_else(|| reject(400, "lane does not belong to provider"))?;
+            let removed = routing.policy.applied_preferred_by_lane.remove(lane);
+            for account in state.snapshot.accounts.iter_mut().filter(|a| a.lane.as_deref() == Some(lane)) {
+                account.is_preferred = false;
+                if routing.policy.preferred_account_id.as_ref() == Some(&account.id) {
+                    routing.policy.preferred_account_id = routing.policy.applied_preferred_by_lane.values().next().cloned();
+                }
+            }
+            if removed.is_some() && routing.policy.preferred_account_id == removed {
+                routing.policy.preferred_account_id = routing.policy.applied_preferred_by_lane.values().next().cloned();
+            }
+            "Fixture lane preference cleared"
         }
         RoutingCommand::MoveConversation { session_id, target_account_id, include_subagents } => {
             if include_subagents {
@@ -730,7 +767,8 @@ fn apply_routing(state: &mut State, intent: &ProviderIntent, command: RoutingCom
     };
     if preference_changed {
         for account in &mut state.snapshot.accounts {
-            account.is_preferred = routing.policy.preferred_account_id.as_ref() == Some(&account.id);
+            account.is_preferred = routing.policy.preferred_account_id.as_ref() == Some(&account.id)
+                || routing.policy.applied_preferred_by_lane.values().any(|id| id == &account.id);
         }
     }
     runtime.updated_at = at;

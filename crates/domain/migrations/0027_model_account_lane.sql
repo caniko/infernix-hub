@@ -1,0 +1,1 @@
+ALTER TABLE model_accounts ADD COLUMN IF NOT EXISTS lane TEXT;

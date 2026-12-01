@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs,
     io::ErrorKind,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -36,6 +36,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, RwLock};
 use uuid::Uuid;
+
+#[derive(PartialEq, Eq)]
+enum EnrollmentLiveness {
+    Enrolled,
+    Removed,
+    Unknown,
+}
 
 pub struct Proxy {
     config: Config,
@@ -309,55 +316,121 @@ impl Proxy {
     }
 
     async fn authorize_codex(&self, token: &str) -> bool {
-        let Some((signed, signature)) = token.rsplit_once('.').filter(|_| token.len() <= 32_768) else {
+        let Some((account, user)) = self.verify_codex_jwt_identity(token).await else {
             return false;
         };
-        let Some((header, payload)) = signed.split_once('.') else {
+        if !pool::jwt_claims(token)["exp"].as_i64().is_some_and(|exp| exp > Utc::now().timestamp()) {
             return false;
+        }
+        let matches_login = |a: &Account| {
+            !a.disabled
+                && !a.api_key
+                && a.lane == Lane::Codex
+                && a.chatgpt_id.as_ref() == Some(&account)
+                && a.chatgpt_user.as_ref() == Some(&user)
         };
-        let Some((header, claims)) = decode_jwt_segment(header).zip(decode_jwt_segment(payload)) else {
-            return false;
-        };
-        let Some(kid) = pool::text(&header, &["kid"]).filter(|id| id.len() <= 256) else {
-            return false;
-        };
+        let candidates: Vec<_> = self
+            .state
+            .read()
+            .await
+            .pool
+            .accounts
+            .values()
+            .filter(|a| matches_login(a))
+            .map(|a| (a.id.clone(), a.provenance_manifest.clone()))
+            .collect();
+        let mut allowed = false;
+        for (id, manifest) in candidates {
+            if let Some(path) = &manifest {
+                match self.provenance_enrollment_liveness(path).await {
+                    EnrollmentLiveness::Enrolled => {}
+                    EnrollmentLiveness::Removed => {
+                        self.evict_provenance_openai(&id, path).await;
+                        continue;
+                    }
+                    EnrollmentLiveness::Unknown => continue,
+                }
+            }
+            allowed |=
+                self.state.read().await.pool.accounts.get(&id).is_some_and(|a| a.provenance_manifest == manifest && matches_login(a));
+        }
+        allowed
+    }
+
+    async fn evict_provenance_openai(&self, id: &str, manifest: &Path) {
+        let mut state = self.state.write().await;
+        if state.pool.accounts.get(id).is_some_and(|a| a.provenance_manifest.as_deref() == Some(manifest)) {
+            state.pool.accounts.remove(id);
+            state.pool.revision += 1;
+            self.notify_hub_sync();
+        }
+    }
+
+    pub(crate) async fn verify_codex_jwt_identity(&self, token: &str) -> Option<(String, String)> {
+        let (signed, signature) = token.rsplit_once('.').filter(|_| token.len() <= 32_768)?;
+        let (header, payload) = signed.split_once('.')?;
+        let (header, claims) = decode_jwt_segment(header).zip(decode_jwt_segment(payload))?;
+        let kid = pool::text(&header, &["kid"]).filter(|id| id.len() <= 256)?;
         const AUDIENCE: &str = "https://api.openai.com/v1";
         let aud = &claims["aud"];
         let login = &claims["https://api.openai.com/auth"];
-        let Some((account, user)) = pool::text(login, &["chatgpt_account_id"]).zip(pool::text(login, &["chatgpt_user_id"])) else {
-            return false;
-        };
+        let account = pool::text(login, &["chatgpt_account_id"])?;
+        let user = pool::text(login, &["chatgpt_user_id"])?;
         if header["alg"] != "RS256"
             || claims["iss"] != "https://auth.openai.com"
-            || !claims["exp"].as_i64().is_some_and(|exp| exp > Utc::now().timestamp())
             || !(aud == AUDIENCE || aud.as_array().is_some_and(|aud| aud.iter().any(|a| a == AUDIENCE)))
-            || !self.state.read().await.pool.accounts.values().any(|a| {
-                !a.disabled
-                    && !a.api_key
-                    && a.lane == Lane::Codex
-                    && a.chatgpt_id.as_deref() == Some(account)
-                    && a.chatgpt_user.as_deref() == Some(user)
-            })
         {
-            return false;
+            return None;
         }
-        let Ok(signature) = URL_SAFE_NO_PAD.decode(signature) else {
-            return false;
-        };
+        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
         let mut keys = self.codex_keys.lock().await;
         let fresh = keys.fetched.is_some_and(|at| at.elapsed() < Duration::from_secs(3600));
         if (!fresh || jwk(&keys.jwks, kid).is_none()) && keys.attempted.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
             keys.attempted = Some(Instant::now());
-            if let Ok(jwks) = provider_json(self.http.get("https://auth.openai.com/.well-known/jwks.json")).await {
+            let url = self
+                .management_mock
+                .as_ref()
+                .and_then(|base| base.join("/test/openai-jwks").ok())
+                .map_or_else(|| "https://auth.openai.com/.well-known/jwks.json".to_owned(), |url| url.to_string());
+            if let Ok(jwks) = provider_json(self.http.get(url)).await {
                 keys.jwks = jwks;
                 keys.fetched = Some(Instant::now());
             }
         }
         if keys.fetched.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) {
-            return false;
+            return None;
         }
-        jwk(&keys.jwks, kid)
-            .is_some_and(|key| key.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &signature).is_ok())
+        jwk(&keys.jwks, kid)?.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signed.as_bytes(), &signature).ok()?;
+        Some((account.to_owned(), user.to_owned()))
+    }
+
+    async fn verify_pool_codex_identities(&self, provenance_only: bool) {
+        let pending: Vec<_> = self
+            .state
+            .read()
+            .await
+            .pool
+            .accounts
+            .values()
+            .filter(|a| {
+                a.lane == Lane::Codex
+                    && !a.api_key
+                    && a.verified_codex_identity.is_none()
+                    && (!provenance_only || a.provenance_manifest.is_some())
+            })
+            .map(|a| (a.id.clone(), a.access.clone()))
+            .collect();
+        let verified = futures_util::future::join_all(pending.into_iter().map(|(id, access)| async move {
+            let identity = self.verify_codex_jwt_identity(&access).await?;
+            Some((id, access, identity))
+        }))
+        .await;
+        let mut state = self.state.write().await;
+        for (id, access, identity) in verified.into_iter().flatten() {
+            if let Some(account) = state.pool.accounts.get_mut(&id).filter(|a| a.access == access && a.lane == Lane::Codex && !a.api_key) {
+                account.verified_codex_identity = Some(identity);
+            }
+        }
     }
 
     pub async fn discover_local_commands(&self) {
@@ -391,56 +464,78 @@ impl Proxy {
         if !self.config.discover_local {
             return;
         }
-        use std::process::Stdio;
-        use tokio::{process::Command, time::timeout};
+        let raw = read_local_opencode_auth().await;
+        self.discover_local_commands_with_opencode(raw.as_ref()).await;
+    }
 
-        if let Some(raw) = read_local_opencode_auth().await {
-            pool::add_opencode(&mut self.state.write().await.pool, &raw, &self.config.exclude_local_lanes);
+    async fn discover_local_commands_with_opencode(&self, raw: Option<&Value>) {
+        let mut candidates = raw.map_or_else(Vec::new, |raw| pool::parse_opencode_candidates(raw, &self.config.exclude_local_lanes));
+        {
+            let _guard = self.oauth_refresh.lock().await;
+            let manifests = if self.config.exclude_local_lanes.contains(&Lane::Codex) {
+                Vec::new()
+            } else {
+                pool::provenance_openai_manifests(&self.config, &self.source_user)
+            };
+            let cached: Vec<_> = self
+                .state
+                .read()
+                .await
+                .pool
+                .accounts
+                .values()
+                .filter(|a| a.lane == Lane::Codex)
+                .filter_map(|a| Some((a.id.clone(), a.provenance_manifest.clone()?)))
+                .collect();
+            let loaded = futures_util::future::join_all(manifests.into_iter().map(|(enrollment, path)| async move {
+                let access = self.fetch_provenance_openai_access(&path, None).await?;
+                let mut next = access.into_account(&enrollment, path)?;
+                next.verified_codex_identity = self.verify_codex_jwt_identity(&next.access).await;
+                Some(next)
+            }))
+            .await;
+            if !cached.is_empty() || loaded.iter().any(Option::is_some) {
+                self.verify_pool_codex_identities(false).await;
+            }
+            futures_util::future::join_all(
+                candidates.iter_mut().flat_map(|row| &mut row.accounts).filter(|a| a.lane == Lane::Codex && !a.api_key).map(
+                    |a| async move {
+                        a.verified_codex_identity = self.verify_codex_jwt_identity(&a.access).await;
+                    },
+                ),
+            )
+            .await;
+            {
+                let mut state = self.state.write().await;
+                let revision = state.pool.revision;
+                pool::reconcile_codex_against_provenance(&mut state.pool, &self.config);
+                let accepted: Vec<&Account> =
+                    loaded.iter().flatten().filter(|next| pool::accepts_provenance_update(&state.pool, next)).collect();
+                pool::add_opencode_candidates_with_provenance(&mut state.pool, candidates, &accepted);
+                for next in loaded.iter().flatten() {
+                    pool::add_provenance_openai(&mut state.pool, &self.config, next.clone());
+                }
+                if state.pool.revision != revision {
+                    self.notify_hub_sync();
+                }
+            }
+            for (id, path) in cached {
+                if !loaded.iter().flatten().any(|a| a.id == id && a.provenance_manifest.as_ref() == Some(&path))
+                    && self.provenance_enrollment_liveness(&path).await == EnrollmentLiveness::Removed
+                {
+                    self.evict_provenance_openai(&id, &path).await;
+                }
+            }
         }
-
         if self.config.exclude_local_lanes.contains(&Lane::Google) {
             return;
         }
         let manifests = pool::provenance_google_manifests(&self.config, &self.source_user);
-        if manifests.is_empty() {
-            return;
-        }
-        let candidates: Vec<std::path::PathBuf> = match &self.config.provenance_oauth_bin {
-            Some(bin) => vec![bin.clone()],
-            None => vec!["provenance-oauth".into(), "/run/current-system/sw/bin/provenance-oauth".into()],
-        };
-        let env_vars: Vec<(&'static str, std::ffi::OsString)> = ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "XDG_STATE_HOME"]
-            .into_iter()
-            .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
-            .collect();
-        let loaded = futures_util::future::join_all(manifests.into_iter().map(|(label, path)| {
-            let candidates = &candidates;
-            let env_vars = &env_vars;
-            async move {
-                for bin in candidates {
-                    let read = Command::new(bin)
-                        .arg("--config")
-                        .arg(&path)
-                        .arg("agy-token")
-                        .env_clear()
-                        .envs(env_vars.iter().map(|(k, v)| (*k, v)))
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .kill_on_drop(true)
-                        .output();
-                    match timeout(Duration::from_secs(5), read).await {
-                        Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 2 * 1024 * 1024 => {
-                            if let Ok(raw) = serde_json::from_slice::<Value>(&output.stdout) {
-                                return Some((label, raw));
-                            }
-                            return None;
-                        }
-                        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        _ => return None,
-                    }
-                }
-                None
-            }
+        let loaded = futures_util::future::join_all(manifests.into_iter().map(|(label, path)| async move {
+            Some((
+                label,
+                Self::provenance_oauth(self.config.provenance_oauth_bin.as_deref(), &path, &["agy-token"], Duration::from_secs(5)).await?,
+            ))
         }))
         .await;
         let mut state = self.state.write().await;
@@ -646,6 +741,95 @@ impl Proxy {
         self.token_account_for(a, force, TokenPurpose::Routing).await
     }
 
+    async fn provenance_oauth<T: serde::de::DeserializeOwned>(
+        configured_bin: Option<&Path>,
+        path: &Path,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Option<T> {
+        use std::process::Stdio;
+        use tokio::io::AsyncReadExt;
+
+        let limit = if args == ["status"] { 64 * 1024 } else { 2 * 1024 * 1024 };
+        let candidates: &[&Path] = match configured_bin {
+            Some(bin) => &[bin],
+            None => &[Path::new("provenance-oauth"), Path::new("/run/current-system/sw/bin/provenance-oauth")],
+        };
+        for bin in candidates {
+            let mut child = match tokio::process::Command::new(bin)
+                .arg("--config")
+                .arg(path)
+                .args(args)
+                .env_clear()
+                .envs(
+                    ["PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "XDG_STATE_HOME"]
+                        .into_iter()
+                        .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+                )
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let result = tokio::time::timeout(timeout, async {
+                let mut stdout = Vec::new();
+                child.stdout.take()?.take((limit + 1) as u64).read_to_end(&mut stdout).await.ok()?;
+                (stdout.len() <= limit && child.wait().await.ok()?.success()).then_some(stdout)
+            })
+            .await;
+            if let Ok(Some(stdout)) = result {
+                return serde_json::from_slice(&stdout).ok();
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        }
+        None
+    }
+
+    async fn provenance_enrollment_liveness(&self, manifest: &Path) -> EnrollmentLiveness {
+        use EnrollmentLiveness::*;
+        match tokio::fs::try_exists(manifest).await {
+            Ok(false) => return Removed,
+            Err(_) => return Unknown,
+            Ok(true) => {}
+        }
+        let status =
+            Self::provenance_oauth::<Value>(self.config.provenance_oauth_bin.as_deref(), manifest, &["status"], Duration::from_secs(5))
+                .await;
+        match status.as_ref().and_then(|value| value.get("state")).and_then(Value::as_str) {
+            Some("enrolled") => Enrolled,
+            Some("removed" | "reauthorization-required") => Removed,
+            _ => Unknown,
+        }
+    }
+
+    async fn fetch_provenance_openai_access(
+        &self,
+        manifest: &Path,
+        rejected_access_sha256: Option<&str>,
+    ) -> Option<ProvenanceOpenAiAccess> {
+        let bin = self.config.provenance_oauth_bin.clone();
+        let manifest = manifest.to_owned();
+        let rejected = rejected_access_sha256.map(str::to_owned);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // A dropped request must not interrupt the helper's locked refresh exchange.
+        tokio::spawn(async move {
+            let args: &[&str] = if let Some(hash) = rejected.as_deref() {
+                &["access", "--proxy", "--refresh-if-access-sha256", hash]
+            } else {
+                &["access", "--proxy"]
+            };
+            let _ = send.send(Self::provenance_oauth(bin.as_deref(), &manifest, args, Duration::from_secs(15)).await);
+        });
+        receive.await.ok().flatten()
+    }
+
     async fn token_account_for(&self, a: &Account, force: bool, purpose: TokenPurpose) -> Result<Account, Box<AccountError>> {
         let auth_error = |message| {
             let kind = if force { AccountErrorKind::Other } else { AccountErrorKind::AuthExpired };
@@ -659,6 +843,25 @@ impl Proxy {
         if a.api_key || a.lane == Lane::Go {
             return if force { Err(auth_error("credential renewal is unavailable for this provider")) } else { Ok(a.clone()) };
         }
+        let expired = |message| Box::new(local_error(AccountErrorKind::AuthExpired, AccountErrorSource::OAuthRefresh, message));
+        if a.lane == Lane::Codex
+            && let Some(manifest) = &a.provenance_manifest
+        {
+            match self.provenance_enrollment_liveness(manifest).await {
+                EnrollmentLiveness::Enrolled => {}
+                EnrollmentLiveness::Removed => {
+                    self.evict_provenance_openai(&a.id, manifest).await;
+                    return Err(expired("provenance OpenAI enrollment was removed"));
+                }
+                EnrollmentLiveness::Unknown => {
+                    return Err(Box::new(local_error(
+                        AccountErrorKind::UpstreamUnavailable,
+                        AccountErrorSource::OAuthRefresh,
+                        "could not verify provenance OpenAI enrollment",
+                    )));
+                }
+            }
+        }
         let valid = |a: &Account| !a.access.is_empty() && a.expires.is_none_or(|expires| expires > Utc::now() + TimeDelta::seconds(30));
         if !force && valid(a) {
             return Ok(a.clone());
@@ -670,11 +873,59 @@ impl Proxy {
             .await
             .pool
             .find(&a.id)
-            .filter(|c| c.same_credential(a) && purpose.allows(c))
+            .filter(|c| {
+                purpose.allows(c)
+                    && if a.provenance_manifest.is_some() || c.provenance_manifest.is_some() {
+                        a.provenance_manifest == c.provenance_manifest
+                            && a.lane == Lane::Codex
+                            && c.lane == Lane::Codex
+                            && a.accepts_provenance_openai(c)
+                    } else {
+                        c.same_credential(a)
+                    }
+            })
             .cloned()
             .ok_or_else(superseded)?;
         if (!force || current.access != a.access) && valid(&current) {
             return Ok(current);
+        }
+        if current.lane == Lane::Codex
+            && let Some(manifest) = &current.provenance_manifest
+        {
+            let rejected = force.then(|| hex::encode(Sha256::digest(a.access.as_bytes())));
+            let access = self.fetch_provenance_openai_access(manifest, rejected.as_deref()).await.ok_or_else(|| {
+                let kind = if force { AccountErrorKind::UpstreamUnavailable } else { AccountErrorKind::AuthExpired };
+                Box::new(local_error(kind, AccountErrorSource::OAuthRefresh, "provenance OpenAI access unavailable"))
+            })?;
+            if force && access.access_token == a.access {
+                return Err(expired("provenance OpenAI returned the rejected access token"));
+            }
+            let mut next = access
+                .into_account(&current.id, manifest.clone())
+                .filter(|next| current.accepts_provenance_openai(next))
+                .ok_or_else(|| expired("provenance OpenAI identity could not be verified"))?;
+            let unchanged = next.access == current.access;
+            if !valid(&next) {
+                return Err(expired("provenance OpenAI returned an expiring access token"));
+            }
+            next.verified_codex_identity = self.verify_codex_jwt_identity(&next.access).await;
+            let mut state = self.state.write().await;
+            let entry = state
+                .pool
+                .accounts
+                .get_mut(&current.id)
+                .filter(|entry| {
+                    purpose.allows(entry) && entry.provenance_manifest == current.provenance_manifest && entry.same_secret(&current)
+                })
+                .ok_or_else(superseded)?;
+            if !unchanged && entry.error_generation == current.error_generation {
+                if entry.clear_account_error() || entry.probe_failed {
+                    self.notify_hub_sync();
+                }
+                entry.probe_failed = false;
+            }
+            entry.update_provenance_openai(next);
+            return state.pool.refresh_account_settings(&current.id).cloned().ok_or_else(superseded);
         }
         if matches!(a.lane, Lane::Claude | Lane::Codex) {
             let usable = |next: &Account| {
@@ -912,10 +1163,20 @@ impl Proxy {
                 return Err(Box::new(error));
             }
         };
-        if let Err(err) = self.persist_codex_auth_file(current, &access, &next_refresh, id_token.as_deref(), expires, chatgpt_id.as_deref())
-        {
-            tracing::error!(account = %safe_label(current), error = %err, "failed to persist rotated OpenAI OAuth token to auth_dir");
-        }
+        let saved_fingerprint = match self.persist_codex_auth_file(
+            current,
+            &access,
+            &next_refresh,
+            id_token.as_deref(),
+            expires,
+            chatgpt_id.as_deref(),
+        ) {
+            Ok(fingerprint) => fingerprint,
+            Err(err) => {
+                tracing::error!(account = %safe_label(current), error = %err, "failed to persist rotated OpenAI OAuth token to auth_dir");
+                None
+            }
+        };
         let mut state = self.state.write().await;
         let next =
             state.pool.accounts.get_mut(&current.id).filter(|n| n.same_secret(current) && purpose.allows(n)).ok_or_else(superseded)?;
@@ -945,7 +1206,7 @@ impl Proxy {
         if plan.is_some() {
             next.observed_plan = plan;
         }
-        next.source_fingerprint = Some(next.compute_source_fingerprint(id_token.as_deref()));
+        next.source_fingerprint = saved_fingerprint.or_else(|| Some(next.compute_source_fingerprint(id_token.as_deref())));
         state.pool.refresh_account_settings(&current.id).cloned().ok_or_else(superseded)
     }
 
@@ -957,7 +1218,7 @@ impl Proxy {
         id_token: Option<&str>,
         expires: Option<DateTime<Utc>>,
         chatgpt_id: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         ensure!(!current.local && pool::filename(&current.name), "cannot persist non-file credential");
         let path = self.config.auth_dir.join(&current.name);
         let original = config::read_text(&path)?.unwrap_or_default();
@@ -996,7 +1257,13 @@ impl Proxy {
             saved.insert("expires_at".into(), serde_json::json!(expires.to_rfc3339()));
         }
         saved.insert("last_refresh".into(), serde_json::json!(Utc::now().to_rfc3339()));
-        config::write_private(&path, &serde_json::to_vec_pretty(&Value::Object(saved))?, true)
+        let saved = Value::Object(saved);
+        let fingerprint = pool::parse_credentials(&current.name, &saved, false)?
+            .into_iter()
+            .find(|a| a.id == current.id)
+            .and_then(|a| a.source_fingerprint);
+        config::write_private(&path, &serde_json::to_vec_pretty(&saved)?, true)?;
+        Ok(fingerprint)
     }
 
     async fn schedule_usage_refresh(self: &Arc<Self>, id: String) {
@@ -1425,6 +1692,30 @@ fn quota_evidence(window: &QuotaWindow) -> bool {
     window.used_percent.is_some() || window.status == QuotaStatus::Rejected
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvenanceOpenAiAccess {
+    access_token: String,
+    expires_at: u64,
+    #[serde(default, rename = "chatgptAccountId")]
+    chatgpt_account_id: Option<String>,
+    #[serde(default, rename = "chatgptUserId")]
+    chatgpt_user_id: Option<String>,
+}
+
+impl ProvenanceOpenAiAccess {
+    fn into_account(self, enrollment: &str, manifest: PathBuf) -> Option<Account> {
+        pool::provenance_openai_account(
+            enrollment,
+            manifest,
+            self.access_token,
+            self.expires_at,
+            self.chatgpt_account_id,
+            self.chatgpt_user_id,
+        )
+    }
+}
+
 fn codex_reload_matches(enrolled: &Account, next: &Account) -> bool {
     let basic = enrolled.chatgpt_user.as_ref().is_none_or(|user| next.chatgpt_user.as_ref() == Some(user))
         && enrolled.chatgpt_id.as_ref().is_none_or(|id| next.chatgpt_id.as_ref() == Some(id));
@@ -1489,6 +1780,10 @@ fn merge_probe_windows(account: &mut Account, windows: Vec<QuotaWindow>, google_
 }
 
 async fn read_local_opencode_auth() -> Option<Value> {
+    // Unit tests use fixture accounts and must never export the host's credentials.
+    if cfg!(test) {
+        return None;
+    }
     use std::process::Stdio;
     let read = tokio::process::Command::new("opencode")
         .args(["auth", "export", "--standalone"])
