@@ -618,18 +618,27 @@ pub(crate) async fn forward_authorized(
         }
         let live_deadline = |account: &Account| account.quota_limited_until(now, model);
         let supported = |account: &Account| accounts.supports(pool, account) && !account.quarantined(now);
+        let retained_deadline = |account: &Account| {
+            retained
+                .iter()
+                .find(|quota| quota.account.id == account.id && account.same_credential(&quota.account))
+                .and_then(|quota| quota.until)
+        };
+        // A non-quota failure (such as first_byte_timeout or 5xx) on an eligible account must not
+        // report pool-wide 429 just because peer accounts have active quota cooldowns.
+        if pool
+            .accounts
+            .values()
+            .filter(|account| supported(account))
+            .any(|account| live_deadline(account).is_none() && retained_deadline(account).is_none())
+        {
+            return None;
+        }
         let reset = pool
             .accounts
             .values()
             .filter(|account| supported(account))
-            .filter_map(|account| {
-                live_deadline(account).or_else(|| {
-                    retained
-                        .iter()
-                        .find(|quota| quota.account.id == account.id && account.same_credential(&quota.account))
-                        .and_then(|quota| quota.until)
-                })
-            })
+            .filter_map(|account| live_deadline(account).or_else(|| retained_deadline(account)))
             .chain(exhausted.then(|| pool.quota_recovery(&accounts, now)).flatten())
             .min()?;
         let verified_reset = pool.verified_google_reset_at_for(&accounts, now);
@@ -679,15 +688,20 @@ pub(crate) async fn forward_authorized(
             None => pick_or_quota(&exchange, &tried, &mut retained_quota).await,
         };
         let Some((mut account, in_flight)) = account else {
-            if let Some(quota) = quota.or_else(|| last_decoded_quota_reset.map(PoolQuota::unverified)) {
+            if let Some(quota) = quota.or_else(|| unavailable.as_ref().and(last_decoded_quota_reset).map(PoolQuota::unverified)) {
                 return exchange.rate_limited(quota, Usage::default(), None).await;
             }
             if let Some(response) = unavailable {
                 exchange.finish(Some(StatusCode::SERVICE_UNAVAILABLE), "unavailable", Usage::default(), None, None).await;
                 return response;
             }
-            exchange.finish(Some(last_error), "unavailable", Usage::default(), None, None).await;
-            return lane_error(lane, last_error, "no eligible upstream account");
+            let (outcome, message) = match last_error {
+                StatusCode::GATEWAY_TIMEOUT => ("first_byte_timeout", "upstream first byte timed out"),
+                StatusCode::BAD_GATEWAY => ("upstream_error", "upstream request failed"),
+                _ => ("unavailable", "no eligible upstream account"),
+            };
+            exchange.finish(Some(last_error), outcome, Usage::default(), None, None).await;
+            return lane_error(lane, last_error, message);
         };
         if !tried.is_empty() {
             proxy.log("warn", &format!("{} request {} failed over to {}", lane.name(), exchange.id, safe_label(&account))).await;

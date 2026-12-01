@@ -1512,7 +1512,7 @@ fn default_cooldown_secs() -> u64 {
     120
 }
 fn default_first_byte_secs() -> u64 {
-    45
+    120
 }
 
 impl Default for RoutingPolicy {

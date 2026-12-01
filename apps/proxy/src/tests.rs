@@ -6397,6 +6397,85 @@ async fn google_terminal_429_retains_an_expired_earlier_attempt_reset() {
 }
 
 #[tokio::test]
+async fn google_first_byte_timeout_with_peer_cooldown_returns_504_not_429() {
+    let mock = serve(Router::new().route(
+        "/v1internal:generateContent",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            "too late"
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.policy.first_byte_timeout_secs = 1;
+        state.pool.policy.switch_on_server_error = true;
+        state.pool.accounts.get_mut("google-b.json").unwrap().scoped_cooldowns.insert(
+            "gemini".into(),
+            pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true },
+        );
+    }
+    let server = serve(proxy.clone().app()).await;
+    let response = Http::new(&server)
+        .request("POST", "/v1internal:generateContent")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-4-neon-high"}))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["code"], 504);
+    assert_eq!(body["error"]["status"], "DEADLINE_EXCEEDED");
+    let state = proxy.state.read().await;
+    let exchange = state.activity.back().unwrap();
+    assert_eq!(exchange.status_code, Some(504));
+    assert_eq!(exchange.outcome, "first_byte_timeout");
+    assert_eq!(exchange.attempts.len(), 1);
+    assert_eq!(exchange.attempts[0].outcome, "first_byte_timeout");
+    assert!(state.pool.accounts["google-a.json"].eligible(Utc::now(), "gemini-4-neon-high"));
+}
+
+#[tokio::test]
+async fn google_server_error_with_peer_cooldown_returns_503_not_429() {
+    let mock = serve(Router::new().route(
+        "/v1internal:generateContent",
+        post(|| async { (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error":{"code":503,"message":"backend overloaded"}}))) }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.policy.switch_on_server_error = true;
+        state.pool.accounts.get_mut("google-b.json").unwrap().scoped_cooldowns.insert(
+            "gemini".into(),
+            pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true },
+        );
+    }
+    let server = serve(proxy.clone().app()).await;
+    let response = Http::new(&server)
+        .request("POST", "/v1internal:generateContent")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-4-neon-high"}))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
+    let state = proxy.state.read().await;
+    let exchange = state.activity.back().unwrap();
+    assert_eq!(exchange.status_code, Some(503));
+    assert_ne!(exchange.outcome, "rate_limited");
+    assert_eq!(exchange.attempts.len(), 1);
+}
+
+#[tokio::test]
 async fn google_terminal_429_retries_an_alternate_that_recovers_during_the_body_read() {
     let release = Arc::new(Notify::new());
     let mock = serve(Router::new().route(
@@ -8480,7 +8559,7 @@ async fn google_refresh_does_not_install_tokens_into_replaced_refresh_only_crede
 }
 
 #[tokio::test]
-async fn google_exhausted_failover_uses_quota_but_nonretryable_errors_keep_upstream_status() {
+async fn google_upstream_errors_and_auth_backoff_do_not_become_pool_quota_denials() {
     let mock = serve(
         Router::new()
             .route(
@@ -8517,8 +8596,9 @@ async fn google_exhausted_failover_uses_quota_but_nonretryable_errors_keep_upstr
     assert_eq!(google.text().await.unwrap(), "upstream gateway failure");
     proxy.state.write().await.pool.policy.switch_on_server_error = true;
     let google = http.request("POST", "/v1internal:generateContent").bearer_auth("inference-fixture").send().await.unwrap();
-    assert_eq!(google.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(google.json::<Value>().await.unwrap()["error"]["status"], "RESOURCE_EXHAUSTED");
+    assert_eq!(google.status(), StatusCode::BAD_GATEWAY);
+    assert!(!google.headers().contains_key(router::POOL_QUOTA_HEADER));
+    assert_eq!(google.text().await.unwrap(), "upstream gateway failure");
     let claude = || http.request("POST", "/v1/messages").bearer_auth("inference-fixture").json(&json!({"model":"claude-fixture"}));
     assert_eq!(claude().send().await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = claude().send().await.unwrap();
