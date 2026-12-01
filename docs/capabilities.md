@@ -125,7 +125,7 @@ Registered today:
 | Name | Adapter | Notes |
 | --- | --- | --- |
 | `fixture` | in-process fixture publisher | simulates a platform; also aliases seeded account transports in fixture mode |
-| `postiz` | `live/postiz.rs` | built from public docs; Postiz is not deployed |
+| `postiz` | `live/postiz.rs` | mocked HTTP and fixture DB; no live contract verification |
 | `disabled` | no-op | `HUB_PUBLISHER=disabled` |
 | `n8n:<platform>` | `live/n8n.rs` | one channel per platform workflow, when `N8N_PUBLISH_PLATFORMS` is set |
 | pack channels | pack-provided `Publisher` | e.g. `plinth` from the `canix-hub` pack |
@@ -327,17 +327,55 @@ MOSS workflows have never been run by the hub. Engine evidence remains 0.37.0.
 
 ### Postiz
 
-Adapter `live/postiz.rs`, built from public docs: `POST /posts` with
-`type: "now"`, media via `POST /upload`. No idempotency key or custom-field
-filter is documented, and there is no reply endpoint, so `lookup` returns
-`Unsupported` and accepted or ambiguous posts are resolved by an operator
-(`POST /v1/intents/{id}/resolve`). The documented upload/post payloads carry no
-media alt text, so `submit` refuses media with alt text instead of publishing
-without it.
+Hub owns approvals, scheduling and release dispatch. The Postiz adapter only
+submits immediate posts (`POST /posts`, `type: "now"`). It uses `POST /upload`
+for images and videos and forwards non-blank alt text in each post media
+entry's `alt` field. Before any upload or post, the incognito guard rejects
+private identity markers in content, alt text and nested platform settings.
+
+The typed adapter reads `GET /integrations`, `GET /posts`, `GET /find-slot/{id}`
+and `GET /media/{id}/status`. The worker uses `GET /posts` to reconcile accepted
+intents with a recorded `postId`. It batches reads and polls every 30 seconds
+by default (`HUB_POSTIZ_RECONCILE_INTERVAL_SECS`, minimum 5). Published posts
+keep their `releaseURL`; queued and draft posts stay accepted. Postiz `ERROR`
+or `FAILED` can mean publication could not be confirmed, so Hub records
+`outcome_unknown`, not a retryable `failed` intent. If Postiz does not later
+confirm publication, check the platform and record the result with
+`POST /v1/intents/{id}/resolve` before retrying. An ambiguous submit without a
+`postId` also needs operator resolution. Postiz provides no reply endpoint.
+
+For the `postiz` transport, set the Hub account `id` to the Postiz integration
+ID returned by `/integrations`, not the display `handle`. Submission and slot
+collision checks use that same ID.
+
+Keep the Postiz dashboard and local `/uploads` behind the VPN. Local storage
+works for direct uploads such as YouTube Shorts (Wave 1). Instagram Reels and
+TikTok (Wave 2) fetch the media by URL, so configure an externally fetchable
+media store (`STORAGE_PROVIDER=cloudflare` for R2, or S3). Expose the media
+URLs to those providers, not the dashboard.
+
+Postiz 2.26.0's `cloudflare.storage.ts` passes `ACL: 'public-read'`. Verify an
+MP4 upload and anonymous HTTPS fetch against the target R2/S3 bucket before
+enabling Wave 2 pull-fetch providers (Instagram Reels and TikTok).
+
+Hub serves `GET /v1/publisher/postiz/integrations`, `POST /v1/publisher/postiz/sync`,
+`GET /v1/publisher/postiz/posts`, and
+`GET /v1/publisher/postiz/integrations/{integration_id}/find-slot` to Operators
+only. Sync stores
+channels and posts in PostgreSQL (`0028_postiz_data.sql`). Slot discovery checks
+Hub intents and synced Postiz posts within 30 minutes of the suggested time;
+it does not reserve anything. Live mode syncs every 300 seconds by default
+(`HUB_POSTIZ_SYNC_INTERVAL_SECS`, minimum 30). Fixture mode offers the same
+reads and manual sync without a live service. MCP exposes read-only
+`hub_postiz_integrations`, `hub_postiz_posts`, and `hub_postiz_find_slot`.
+
+Mock HTTP and fixture PostgreSQL tests cover the integration. A deployed Postiz
+instance is still needed to verify the live contract, including alt text.
 
 ## Fixture coverage
 
-`dev` and every test run in fixture mode. That exercises the hub end to end:
+`dev` and the database journeys use fixtures, with loopback HTTP for the
+Postiz adapter tests. That exercises the hub end to end:
 briefs, Paperclip issues and approvals, the Windmill
 procedure and publication clock, ComfyUI generation and asset import, the
 pipeline submission/status/cancel paths including the crash-window adoption,
