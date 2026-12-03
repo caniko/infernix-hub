@@ -85,6 +85,43 @@
         proxyCfg.accountDefaults;
       })
     else null;
+  activeHour = types.nullOr (types.ints.between 0 23);
+  rollingScope = types.enum ["default" "gemini" "gemini-argon" "3p"];
+  setting = type: default: description: lib.mkOption {inherit type default description;};
+  routingConfigFile =
+    if proxyCfg.routingPolicy == null && proxyCfg.rollingStarter == null
+    then null
+    else
+      pkgs.writeText "fleetix-agent-proxy-routing.json" (builtins.toJSON (
+        {version = 1;}
+        // lib.optionalAttrs (proxyCfg.routingPolicy != null) {
+          routing_policy = with proxyCfg.routingPolicy; {
+            inherit strategy;
+            api_key_order = apiKeyOrder;
+            session_affinity_secs = sessionAffinitySecs;
+            preferred_account_id = preferredAccountId;
+            failover_cooldown_secs = failoverCooldownSecs;
+            switch_on_server_error = switchOnServerError;
+            near_reset_wait_secs = nearResetWaitSecs;
+            first_byte_timeout_secs = firstByteTimeoutSecs;
+          };
+        }
+        // lib.optionalAttrs (proxyCfg.rollingStarter != null) {
+          rolling_starter = with proxyCfg.rollingStarter; {
+            inherit enabled mode lanes scopes;
+            provider_id = providerId;
+            model_id = modelId;
+            stagger_mins = staggerMins;
+            active_hours_start = activeHoursStart;
+            active_hours_end = activeHoursEnd;
+            scope_models = scopeModels;
+            opportunistic_grace_mins = opportunisticGraceMins;
+            failure_backoff_mins = failureBackoffMins;
+            touch_higher_tiers = touchHigherTiers;
+            max_live_touch_body_bytes = maxLiveTouchBodyBytes;
+          };
+        }
+      ));
   workerCfg = proxyCfg.workerListener;
   googleWorkerCfg = proxyCfg.googleWorkerListener;
   # The socket's leading %t is the only intentional systemd specifier.
@@ -425,6 +462,40 @@ in {
         default = null;
         description = "Optional external JSON account defaults file, instead of inline account defaults.";
       };
+      routingPolicy =
+        setting (types.nullOr (types.submodule {
+          options = {
+            strategy = setting (types.enum ["tier_ascending" "capacity_balanced" "soonest_reset" "fill_first" "round_robin" "weighted_round_robin"]) "tier_ascending" "Account selection strategy.";
+            apiKeyOrder = setting (types.enum ["keys_last" "keys_first" "subscriptions_only"]) "keys_last" "Where to rank API-key accounts.";
+            sessionAffinitySecs = setting (types.ints.between 0 604800) 1800 "Session affinity lifetime in seconds.";
+            preferredAccountId = setting (types.nullOr types.str) null "Optional preferred account.";
+            failoverCooldownSecs = setting (types.ints.between 0 604800) 120 "Fallback quota cooldown in seconds.";
+            switchOnServerError = setting types.bool true "Try another account on a pre-output upstream server error.";
+            nearResetWaitSecs = setting types.ints.unsigned 15 "Maximum time to wait for an imminent reset; zero disables waiting.";
+            firstByteTimeoutSecs = setting (types.ints.between 1 600) 120 "Maximum seconds to wait for the first upstream byte.";
+          };
+        }))
+        null "Startup routing policy. A saved runtime policy takes precedence until reset.";
+      rollingStarter =
+        setting (types.nullOr (types.submodule {
+          options = {
+            enabled = lib.mkEnableOption "rolling window starter requests";
+            providerId = setting (types.nullOr (types.enum ["claude" "codex" "antigravity" "opencode" "google"])) null "Optional provider to restrict the starter to.";
+            modelId = setting (types.nullOr types.str) null "Optional default starter model.";
+            mode = setting (types.enum ["opportunistic" "live_only" "synthetic"]) "opportunistic" "How to start rolling windows.";
+            staggerMins = setting types.ints.unsigned 0 "Minimum minutes between synthetic starts.";
+            activeHoursStart = setting activeHour null "Local hour to begin scheduled starts.";
+            activeHoursEnd = setting activeHour null "Local hour to stop scheduled starts.";
+            lanes = setting (types.listOf (types.enum ["claude" "codex" "antigravity" "google"])) [] "Lanes to include; empty means all supported lanes.";
+            scopes = setting (types.listOf rollingScope) [] "Scopes to include; empty means all supported scopes.";
+            scopeModels = setting (types.attrsOf types.str) {} "Starter model overrides keyed by quota scope.";
+            opportunisticGraceMins = setting types.ints.unsigned 15 "Minutes to wait for live traffic before a synthetic start.";
+            failureBackoffMins = setting types.ints.unsigned 30 "Minutes to wait before retrying a failed start.";
+            touchHigherTiers = setting types.bool true "Allow starter requests to touch higher tiers.";
+            maxLiveTouchBodyBytes = setting types.ints.unsigned 65536 "Largest live request body eligible for a starter touch.";
+          };
+        }))
+        null "Startup rolling-window starter configuration. A saved runtime configuration takes precedence until reset.";
     };
     collector = {
       enable = lib.mkEnableOption "User-session AI provider usage collector timer";
@@ -465,6 +536,10 @@ in {
         {
           assertion = lib.all (entry: entry.tierMultiplier == null || entry.tierMultiplier > 0) (lib.attrValues proxyCfg.accountDefaults);
           message = "Fleetix Agent Proxy accountDefaults tierMultiplier values must be positive.";
+        }
+        {
+          assertion = proxyCfg.rollingStarter == null || ((proxyCfg.rollingStarter.activeHoursStart == null) == (proxyCfg.rollingStarter.activeHoursEnd == null));
+          message = "Fleetix Agent Proxy rollingStarter activeHoursStart and activeHoursEnd must both be set or both be unset.";
         }
         {
           assertion = isCanonicalSocketPath workerCfg.unixSocket;
@@ -540,6 +615,7 @@ in {
                   ++ lib.optionals (proxyCfg.clientKeyFile != null) ["--client-key-file" proxyCfg.clientKeyFile]
                   ++ lib.optionals (proxyCfg.usageKeyFile != null) ["--usage-key-file" proxyCfg.usageKeyFile]
                   ++ lib.optionals (effectiveAccountDefaultsFile != null) ["--account-defaults-file" effectiveAccountDefaultsFile]
+                  ++ lib.optionals (routingConfigFile != null) ["--routing-config-file" routingConfigFile]
                   ++ lib.optional proxyCfg.discoverLocal "--discover-local"
                   ++ lib.optionals (proxyCfg.registerT3Code && !useDeclarativeT3Registration) [
                     "--register-t3code"

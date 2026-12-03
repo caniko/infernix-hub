@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
+use contracts::providers::{RollingWindowStarterConfig, RoutingPolicy};
 use reqwest::Url;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Map, Value};
@@ -24,6 +25,7 @@ pub struct Config {
     pub t3code_home: PathBuf,
     pub state_dir: PathBuf,
     pub account_defaults_file: Option<PathBuf>,
+    pub routing_config_file: Option<PathBuf>,
     pub auth_dir: PathBuf,
     pub discover_local: bool,
     pub exclude_local_lanes: BTreeSet<Lane>,
@@ -70,6 +72,7 @@ impl Config {
             account_defaults_file: None,
             auth_dir,
             discover_local,
+            routing_config_file: None,
             exclude_local_lanes: BTreeSet::new(),
             provenance_oauth_dir: env::var_os("PROXY_PROVENANCE_OAUTH_DIR")
                 .filter(|p| !p.is_empty())
@@ -86,6 +89,39 @@ impl Config {
             url: format!("http://{bind}"),
         })
     }
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct StartupRouting {
+    version: u32,
+    pub routing_policy: Option<RoutingPolicy>,
+    pub rolling_starter: Option<RollingWindowStarterConfig>,
+}
+
+impl StartupRouting {
+    pub(crate) fn load(path: Option<&Path>) -> Result<Self> {
+        let Some(path) = path else { return Ok(Self::default()) };
+        let raw = read_text(path)?.with_context(|| format!("routing config not found: {}", path.display()))?;
+        let file: Self = serde_json::from_str(&raw).with_context(|| format!("invalid routing config: {}", path.display()))?;
+        ensure!(file.version == 1, "unsupported routing config version: {}", file.version);
+        Ok(file)
+    }
+}
+
+pub(crate) fn load_runtime<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    read_text_strict(path)?
+        .map(|raw| serde_json::from_str(&raw).with_context(|| format!("invalid runtime config: {}", path.display())))
+        .transpose()
+}
+
+pub(crate) fn validate_policy(policy: &RoutingPolicy) -> Result<()> {
+    ensure!(
+        (1..=600).contains(&policy.first_byte_timeout_secs)
+            && policy.session_affinity_secs <= 604800
+            && policy.failover_cooldown_secs <= 604800,
+        "routing timeout outside supported range"
+    );
+    Ok(())
 }
 
 pub fn home() -> Result<PathBuf> {
@@ -128,6 +164,17 @@ pub fn read_text(path: &Path) -> Result<Option<String>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
+}
+
+/// Like `read_text`, but returns `Ok(None)` only when the directory entry itself
+/// is absent; a dangling symlink is reported as a read error rather than absence.
+pub fn read_text_strict(path: &Path) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+        Ok(_) => {}
+    }
+    fs::read_to_string(path).map(Some).with_context(|| format!("read {}", path.display()))
 }
 
 pub fn secret_file(path: &Path) -> Result<String> {

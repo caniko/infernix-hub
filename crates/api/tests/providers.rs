@@ -645,14 +645,21 @@ async fn fixture_providers_and_activity_over_http() {
     .execute(&db)
     .await
     .unwrap();
+    let lease_router_id: Option<String> = domain::sqlx::query_scalar(
+        "select coalesce((select router_id from provider_routing_state where provider_id = 'claude'), (select router_id from model_provider_instances where id = 'claude'))",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
     let op_id = Uuid::new_v4();
     domain::sqlx::query(
         "insert into model_operations
-            (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, status, target_host, target_user)
-         values ($1, 'claude', 'operator', 'lease-test-op', 'sha-test', 'quota',
-                 '{\"facet\":\"quota\",\"payload\":{\"op\":\"refresh_quota\",\"account_id\":null}}'::jsonb, 'pending', 'host-a', 'alice')",
+            (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, status, target_host, target_user, router_id)
+         values ($1, 'claude', 'operator', 'lease-test-op', 'sha-test', 'quota.refresh',
+                 '{\"facet\":\"quota\",\"payload\":{\"op\":\"refresh_quota\",\"account_id\":null}}'::jsonb, 'pending', 'host-a', 'alice', $2)",
     )
     .bind(op_id)
+    .bind(&lease_router_id)
     .execute(&db)
     .await
     .unwrap();
@@ -660,7 +667,7 @@ async fn fixture_providers_and_activity_over_http() {
     let forbidden_claim = http
         .post(format!("http://{addr}/v1/providers/operations/claim"))
         .bearer_auth(&collector_b)
-        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"limit":5}))
+        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"router_id":lease_router_id,"limit":5}))
         .send()
         .await
         .unwrap();
@@ -669,7 +676,7 @@ async fn fixture_providers_and_activity_over_http() {
     let claimed_1: Vec<Value> = http
         .post(format!("http://{addr}/v1/providers/operations/claim"))
         .bearer_auth(&collector_a)
-        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"limit":5}))
+        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"router_id":lease_router_id,"limit":5}))
         .send()
         .await
         .unwrap()
@@ -683,7 +690,7 @@ async fn fixture_providers_and_activity_over_http() {
     let claimed_2: Vec<Value> = http
         .post(format!("http://{addr}/v1/providers/operations/claim"))
         .bearer_auth(&collector_a)
-        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"limit":5}))
+        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"router_id":lease_router_id,"limit":5}))
         .send()
         .await
         .unwrap()
@@ -809,22 +816,29 @@ async fn fixture_providers_and_activity_over_http() {
     );
 
     // Verify duplicate receipt retries are idempotent and do not re-apply routing revision bumps.
+    let (rev_before, claude_router_id): (i64, Option<String>) =
+        domain::sqlx::query_as("select revision, router_id from provider_routing_state where provider_id = 'claude'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
     let route_op_id = Uuid::new_v4();
     domain::sqlx::query(
         "insert into model_operations
-            (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, status, target_host, target_user)
-         values ($1, 'claude', 'operator', 'idemp-receipt-op', 'sha-idemp', 'routing',
+            (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, status, target_host, target_user, expected_revision, router_id)
+         values ($1, 'claude', 'operator', 'idemp-receipt-op', 'sha-idemp', 'routing.set_pool_override',
                  '{\"facet\":\"routing\",\"payload\":{\"op\":\"set_pool_override\",\"account_id\":null}}'::jsonb,
-                 'pending', 'host-a', 'alice')",
+                 'pending', 'host-a', 'alice', $2, $3)",
     )
     .bind(route_op_id)
+    .bind(rev_before)
+    .bind(&claude_router_id)
     .execute(&db)
     .await
     .unwrap();
     let claimed_route: Vec<Value> = http
         .post(format!("http://{addr}/v1/providers/operations/claim"))
         .bearer_auth(&collector_a)
-        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"limit":5}))
+        .json(&json!({"host":"host-a","unix_user":"alice","provider_ids":["claude"],"router_id":claude_router_id,"limit":5}))
         .send()
         .await
         .unwrap()
@@ -835,14 +849,10 @@ async fn fixture_providers_and_activity_over_http() {
         .unwrap();
     assert_eq!(claimed_route.len(), 1);
     assert_eq!(claimed_route[0]["id"], route_op_id.to_string());
-    let rev_before: i64 = domain::sqlx::query_scalar("select revision from provider_routing_state where provider_id = 'claude'")
-        .fetch_one(&db)
-        .await
-        .unwrap();
     for _ in 0..2 {
         http.post(format!("http://{addr}/v1/providers/operations/{route_op_id}/receipt"))
             .bearer_auth(&collector_a)
-            .json(&json!({"status":"succeeded","receipt":{"applied":true}}))
+            .json(&json!({"status":"succeeded","receipt":{"applied":true,"revision":rev_before + 1}}))
             .send()
             .await
             .unwrap()
@@ -1174,12 +1184,24 @@ async fn assert_capacity_over_http(
     assert!((second_ratio().await.unwrap() - 1.0).abs() < 1e-9);
 
     sqlx::query(
-        "insert into model_quota_samples
-            (provider_id, account_id, window_key, label, used_percent, observation_state, observed_at)
-         values ('claude', $1, '3p-weekly', 'Weekly', 50, 'measured', $3),
-                ('claude', $1, '3p-5h', 'Session', 50, 'measured', $3),
-                ('claude', $2, '3p-weekly', 'Weekly', 100, 'measured', $3),
-                ('claude', $2, '3p-5h', 'Session', 0, 'measured', $3)",
+        "with inserted as (
+             insert into model_quota_samples
+                 (provider_id, account_id, window_key, label, used_percent, observation_state, observed_at)
+              values ('claude', $1, '3p-weekly', 'Weekly', 50, 'measured', $3),
+                     ('claude', $1, '3p-5h', 'Session', 50, 'measured', $3),
+                     ('claude', $2, '3p-weekly', 'Weekly', 100, 'measured', $3),
+                     ('claude', $2, '3p-5h', 'Session', 0, 'measured', $3)
+              returning *
+         )
+         insert into model_quota_latest
+             (sample_id, provider_id, account_id, window_key, scope_model_key, label, kind, unit,
+              used_percent, remaining_percent, cadence, scope_model, status, observation_state, observed_at, stale)
+         select id, provider_id, account_id, window_key, '', label, kind, unit,
+                used_percent, 100.0 - used_percent, cadence, scope_model, status, observation_state, observed_at, stale
+         from inserted
+         on conflict (provider_id, account_id, window_key, scope_model_key) do update set
+             sample_id = excluded.sample_id, used_percent = excluded.used_percent,
+             remaining_percent = excluded.remaining_percent, observed_at = excluded.observed_at",
     )
     .bind(first)
     .bind(second)
@@ -1194,6 +1216,12 @@ async fn assert_capacity_over_http(
     assert_eq!(session.total_capacity_units, Some(21.0));
     assert_eq!(session.weighted_remaining_percent, Some(remaining));
     assert_eq!(session.weighted_used_percent, Some(100.0 - remaining));
+    let session_fc = session.forecast.as_ref().expect("R57.6: 3p-5h pool forecast");
+    assert!(
+        (session_fc.points[0].remaining_percent - remaining).abs() < 1e-6,
+        "R57.6: session pool forecast start ({:.4}%) must match effective pool snapshot ({remaining:.4}%)",
+        session_fc.points[0].remaining_percent
+    );
 }
 
 async fn assert_quota_plot_history(db: &domain::sqlx::PgPool, request: reqwest::RequestBuilder) {
@@ -1232,6 +1260,25 @@ async fn assert_quota_plot_history(db: &domain::sqlx::PgPool, request: reqwest::
     )
     .bind(latest)
     .fetch_one(db)
+    .await
+    .unwrap();
+    // Mirror `insert_quota_sample` into `model_quota_latest` (including the future +3600s `pro`
+    // sample) so `quota_report` exercises reading `model_quota_latest` AND excluding future rows.
+    domain::sqlx::query(
+        "insert into model_quota_latest
+             (sample_id, provider_id, account_id, window_key, scope_model_key, label, kind, unit,
+              used_percent, remaining_percent, cadence, scope_model, status, observation_state, observed_at, stale)
+         select distinct on (provider_id, account_id, window_key, coalesce(nullif(scope_model, ''), ''))
+                id, provider_id, account_id, window_key, coalesce(nullif(scope_model, ''), ''), label, kind, unit,
+                used_percent, 100.0 - used_percent, cadence, nullif(scope_model, ''), status, observation_state, observed_at, stale
+         from model_quota_samples
+         where provider_id = 'claude' and account_id = 'claude:subscription-2' and window_key = 'plot-test'
+         order by provider_id, account_id, window_key, coalesce(nullif(scope_model, ''), ''), observed_at desc, id desc
+         on conflict (provider_id, account_id, window_key, scope_model_key) do update set
+             sample_id = excluded.sample_id, used_percent = excluded.used_percent,
+             remaining_percent = excluded.remaining_percent, observed_at = excluded.observed_at",
+    )
+    .execute(db)
     .await
     .unwrap();
     let report =
@@ -1337,6 +1384,7 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
         provider_label: "Live AG".into(),
         provider_family: "antigravity".into(),
         router_id: Some("fleetix-proxy".into()),
+        replace_router_owner: false,
         source_host: "atlas".into(),
         source_user: "can".into(),
         source_publisher: Some("fleetix-agent-proxy".into()),
@@ -1351,6 +1399,7 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
             provider_id: "live-ag".into(),
             source_account_id: "real".into(),
             lane: None,
+            lane_observed: false,
             display_name: "Real".into(),
             email: None,
             masked_email: None,
@@ -1368,6 +1417,7 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
             last_error_observed: false,
             is_active: true,
             is_preferred: false,
+            is_preferred_observed: false,
             is_next_pick: false,
             enrollment_state: contracts::providers::EnrollmentState::Verified,
             host: Some("atlas".into()),
@@ -1458,6 +1508,250 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
     let latest_after_clear: i64 = domain::sqlx::query_scalar("select count(*) from model_quota_latest").fetch_one(&hub.db).await.unwrap();
     assert_eq!(latest_after_clear, 0);
 
+    hub.db.close().await;
+    domain::sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[tokio::test]
+async fn astra_a154_pushed_sparse_observation_never_certifies_defaults() {
+    use chrono::Utc;
+    use contracts::providers::{ObservedPolicyField, RoutingView};
+    use domain::sqlx;
+
+    let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+    let mut url = reqwest::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{name}"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut settings = Settings::fixture(url.as_str(), &addr.to_string());
+    let assets = std::env::temp_dir().join(&name);
+    settings.asset_dir = assets.clone();
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let (state, _) = bootstrap::build(&settings).await.unwrap();
+    let token = Uuid::new_v4().to_string();
+    domain::system::issue_token(&state.hub.db, "operator", contracts::Role::Operator, Some(token.clone())).await.unwrap();
+    let hub = state.hub.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    // A154: push raw sparse HTTP JSON omitting most policy & rolling_starter keys while setting
+    // provenance_version=1, revision_observed=true, rolling_starter_observed=true.
+    let raw_batch = json!({
+        "provider_id": "sparse-prov",
+        "provider_label": "Sparse Provider",
+        "provider_family": "claude",
+        "source_host": "atlas",
+        "source_user": "can",
+        "source_publisher": "fleetix-agent-proxy",
+        "collected_at": Utc::now(),
+        "router_id": "router-sparse",
+        "capabilities": ["set_route_policy", "configure_rolling_starter"],
+        "accounts": [],
+        "routing_status": {
+            "provider_id": "sparse-prov",
+            "router_id": "router-sparse",
+            "revision": 7,
+            "provenance_version": 1,
+            "revision_observed": true,
+            "rolling_starter_observed": true,
+            "preferences_observed": false,
+            "clients": [],
+            "lockouts": [],
+            "recent_logs": [],
+            "policy": { "strategy": "fill_first" },
+            "rolling_starter": { "enabled": true }
+        }
+    });
+    let resp = http
+        .post(format!("http://{addr}/v1/providers/sparse-prov/observations"))
+        .bearer_auth(&token)
+        .json(&raw_batch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let view: RoutingView = http
+        .get(format!("http://{addr}/v1/providers/sparse-prov/routing"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view.revision, 7);
+    assert_eq!(view.policy_revision, None, "A154: sparse pushed policy must NOT certify policy_revision");
+    assert_eq!(view.rolling_starter_revision, None, "A154: sparse pushed starter must NOT certify rolling_starter_revision");
+    assert!(!view.policy_verified(), "A154: sparse pushed policy must NOT be policy_verified");
+    assert!(!view.rolling_starter_verified(), "A154: sparse pushed starter must NOT be rolling_starter_verified");
+    assert_eq!(
+        view.observed_policy_fields,
+        Some(std::collections::BTreeSet::from([ObservedPolicyField::Strategy])),
+        "A154: only wire-present strategy field may be marked observed"
+    );
+
+    server.abort();
+    hub.db.close().await;
+    domain::sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+    let _ = std::fs::remove_dir_all(assets);
+}
+
+#[tokio::test]
+async fn astra_a260_http_receipt_distinguishes_explicit_null_and_omission() {
+    use chrono::Utc;
+    use contracts::providers::{OperationStatus, ProviderOperation, RoutingView};
+    use domain::sqlx;
+
+    let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed API test");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+    let mut url = reqwest::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{name}"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut settings = Settings::fixture(url.as_str(), &addr.to_string());
+    let assets = std::env::temp_dir().join(&name);
+    settings.asset_dir = assets.clone();
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let (state, _) = bootstrap::build(&settings).await.unwrap();
+    let token = Uuid::new_v4().to_string();
+    domain::system::issue_token(&state.hub.db, "operator", contracts::Role::Operator, Some(token.clone())).await.unwrap();
+    let hub = state.hub.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    // Seed an untracked headerless provider so an omitted receipt applies the command fallback
+    // and advances local CAS, while an explicit `"receipt": null` must be rejected with 400.
+    let seed = json!({
+        "provider_id": "hdr-prov",
+        "provider_label": "Headerless Provider",
+        "provider_family": "claude",
+        "source_host": "atlas",
+        "source_user": "can",
+        "source_publisher": "fleetix-agent-proxy",
+        "collected_at": Utc::now(),
+        "router_id": "router-hdr-a260",
+        "capabilities": ["set_pool_override"],
+        "accounts": [{
+            "provider_id": "hdr-prov", "id": "hdr-prov:a", "source_account_id": "a",
+            "display_name": "a", "lane": "claude", "enabled": true, "is_preferred": false
+        }],
+        "routing_status": {
+            "provider_id": "hdr-prov",
+            "router_id": "router-hdr-a260",
+            "revision": 0,
+            "provenance_version": 1,
+            "revision_observed": false,
+            "rolling_starter_observed": true,
+            "preferences_observed": true,
+            "clients": [],
+            "lockouts": [],
+            "recent_logs": [],
+            "policy": { "strategy": "fill_first", "preferred_account_id": null, "applied_preferred_by_lane": {} },
+            "rolling_starter": {}
+        }
+    });
+    assert_eq!(
+        http.post(format!("http://{addr}/v1/providers/hdr-prov/observations"))
+            .bearer_auth(&token)
+            .json(&seed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    let op: ProviderOperation = http
+        .post(format!("http://{addr}/v1/providers/hdr-prov/operations"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "idempotency_key": Uuid::new_v4().to_string(),
+            "target_router_id": "router-hdr-a260",
+            "command": { "facet": "routing", "payload": { "op": "set_pool_override", "account_id": "hdr-prov:a", "lane": "claude" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(op.status, OperationStatus::Pending);
+
+    // 1. Explicit `"receipt": null` MUST be rejected with 422 (`invalid_receipt`) and leave local CAS & override unchanged.
+    let null_resp = http
+        .post(format!("http://{addr}/v1/providers/operations/{}/receipt", op.id))
+        .bearer_auth(&token)
+        .json(&json!({ "status": "succeeded", "receipt": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(null_resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY, "A260: explicit receipt:null must return 422");
+    let null_body: Value = null_resp.json().await.unwrap();
+    assert_eq!(null_body["code"], "invalid_receipt");
+    let view_after_null: RoutingView = http
+        .get(format!("http://{addr}/v1/providers/hdr-prov/routing"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view_after_null.revision, 0, "A260: rejected explicit receipt:null must not advance local CAS");
+    assert!(view_after_null.policy.applied_preferred_by_lane.is_empty());
+
+    // 2. Omitted `"receipt"` key MUST succeed and apply the command fallback & advance local CAS.
+    let omitted_op: ProviderOperation = http
+        .post(format!("http://{addr}/v1/providers/operations/{}/receipt", op.id))
+        .bearer_auth(&token)
+        .json(&json!({ "status": "succeeded" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(omitted_op.status, OperationStatus::Succeeded);
+    let view_after_omitted: RoutingView = http
+        .get(format!("http://{addr}/v1/providers/hdr-prov/routing"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view_after_omitted.revision, 1, "A260: omitted receipt on headerless router must advance local CAS");
+    assert_eq!(view_after_omitted.policy.applied_preferred_by_lane.get("claude").map(String::as_str), Some("hdr-prov:a"));
+
+    server.abort();
     hub.db.close().await;
     domain::sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
     let _ = std::fs::remove_dir_all(assets);

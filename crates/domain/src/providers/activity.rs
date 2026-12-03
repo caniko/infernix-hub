@@ -1778,6 +1778,7 @@ pub async fn replay_eval(
             target_account_id: account_id.clone(),
             target_host: None,
             target_user: None,
+            target_router_id: None,
             command: ProviderCommand::Probe(ProbeCommand::ReplayTextEval {
                 case_id: case.id,
                 account_id: account_id.clone(),

@@ -4,6 +4,7 @@ mod error_classify;
 pub mod hub_sync;
 mod management;
 mod pool;
+mod rolling;
 mod router;
 pub mod verify;
 pub mod worker;
@@ -14,7 +15,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -34,7 +35,7 @@ pub use pool::Lane;
 use pool::{Account, Pool, enforces_quota, quota_window_active};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use uuid::Uuid;
 
 #[derive(PartialEq, Eq)]
@@ -52,7 +53,11 @@ pub struct Proxy {
     pub(crate) source_user: String,
     state: Arc<RwLock<ProxyState>>,
     http: reqwest::Client,
-    oauth_refresh: Mutex<()>,
+    credential_changes: RwLock<()>,
+    oauth_refresh: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    quota_probes: Mutex<HashMap<ProbeKey, Arc<InFlightProbe>>>,
+    #[cfg(test)]
+    stale_probe_waited: Notify,
     local_discovery: Mutex<Option<Instant>>,
     local_discovery_generation: AtomicU64,
     quota_actions: Mutex<()>,
@@ -68,6 +73,29 @@ pub struct Proxy {
 pub(crate) enum QuotaRefreshOutcome {
     Updated,
     Suppressed,
+}
+
+type QuotaProbeResult = Result<QuotaRefreshOutcome, Box<AccountError>>;
+type ProbeKey = (String, Option<reqwest::Url>);
+
+struct InFlightProbe {
+    account: Account,
+    started_at: Instant,
+    result: watch::Receiver<Option<QuotaProbeResult>>,
+}
+
+#[derive(serde::Serialize)]
+struct RecentUpstreamError {
+    timestamp: DateTime<Utc>,
+    account_id: String,
+    lane: &'static str,
+    scope: Option<String>,
+    status: Option<u16>,
+    reason: &'static str,
+    parsed_delay_secs: Option<u64>,
+    parsed_reset_at: Option<DateTime<Utc>>,
+    chosen_until: Option<DateTime<Utc>>,
+    verified_reset: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,12 +119,20 @@ struct VerifiedGoogleToken {
     email: String,
 }
 
+struct UsageRefresh {
+    started: Instant,
+    running: bool,
+    follow_up: bool,
+    touched: Option<(Instant, Account)>,
+}
+
 struct ProxyState {
     pool: Pool,
-    usage_refreshes: HashMap<String, Option<Instant>>,
+    usage_refreshes: HashMap<ProbeKey, UsageRefresh>,
     probe_generation: u64,
     activity: VecDeque<ActivityExchangeIn>,
     logs: VecDeque<ProxyLogEntry>,
+    recent_errors: VecDeque<RecentUpstreamError>,
     captures: Captures,
 }
 
@@ -176,9 +212,14 @@ impl Proxy {
                 probe_generation: 0,
                 activity: VecDeque::new(),
                 logs: VecDeque::new(),
+                recent_errors: VecDeque::new(),
                 captures: Captures::default(),
             })),
-            oauth_refresh: Mutex::new(()),
+            credential_changes: RwLock::new(()),
+            oauth_refresh: Mutex::new(HashMap::new()),
+            quota_probes: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            stale_probe_waited: Notify::new(),
             local_discovery: Mutex::new(None),
             local_discovery_generation: AtomicU64::new(0),
             quota_actions: Mutex::new(()),
@@ -471,7 +512,7 @@ impl Proxy {
     async fn discover_local_commands_with_opencode(&self, raw: Option<&Value>) {
         let mut candidates = raw.map_or_else(Vec::new, |raw| pool::parse_opencode_candidates(raw, &self.config.exclude_local_lanes));
         {
-            let _guard = self.oauth_refresh.lock().await;
+            let _guard = self.credential_changes.write().await;
             let manifests = if self.config.exclude_local_lanes.contains(&Lane::Codex) {
                 Vec::new()
             } else {
@@ -628,6 +669,7 @@ impl Proxy {
                     state.pool.refresh_account_settings(&account.id);
                 }
                 if project_changed {
+                    state.pool.rolling_touches.forget(&account.id);
                     state.pool.restore_discovered_cooldowns(Utc::now());
                     state.pool.revision += 1;
                 }
@@ -741,6 +783,25 @@ impl Proxy {
         self.token_account_for(a, force, TokenPurpose::Routing).await
     }
 
+    async fn oauth_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.oauth_refresh.lock().await;
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    async fn record_recent_error(&self, error: RecentUpstreamError) {
+        let mut state = self.state.write().await;
+        if state.recent_errors.len() == 50 {
+            state.recent_errors.pop_back();
+        }
+        state.recent_errors.push_front(error);
+    }
+
     async fn provenance_oauth<T: serde::de::DeserializeOwned>(
         configured_bin: Option<&Path>,
         path: &Path,
@@ -830,7 +891,21 @@ impl Proxy {
         receive.await.ok().flatten()
     }
 
+    pub(crate) async fn token_holding_credential_read(&self, a: &Account, force: bool) -> Result<String, Box<AccountError>> {
+        self.token_account_for_inner(a, force, TokenPurpose::Routing, false).await.map(|a| a.access)
+    }
+
     async fn token_account_for(&self, a: &Account, force: bool, purpose: TokenPurpose) -> Result<Account, Box<AccountError>> {
+        self.token_account_for_inner(a, force, purpose, true).await
+    }
+
+    async fn token_account_for_inner(
+        &self,
+        a: &Account,
+        force: bool,
+        purpose: TokenPurpose,
+        acquire_credential_read: bool,
+    ) -> Result<Account, Box<AccountError>> {
         let auth_error = |message| {
             let kind = if force { AccountErrorKind::Other } else { AccountErrorKind::AuthExpired };
             Box::new(local_error(kind, AccountErrorSource::OAuthRefresh, message))
@@ -866,7 +941,9 @@ impl Proxy {
         if !force && valid(a) {
             return Ok(a.clone());
         }
-        let _guard = self.oauth_refresh.lock().await;
+        let _changes = if acquire_credential_read { Some(self.credential_changes.read().await) } else { None };
+        let lock = self.oauth_lock(&a.id).await;
+        let _guard = lock.lock().await;
         let current = self
             .state
             .read()
@@ -1267,22 +1344,88 @@ impl Proxy {
     }
 
     async fn schedule_usage_refresh(self: &Arc<Self>, id: String) {
+        self.schedule_usage_refresh_on_origin(id, None).await;
+    }
+
+    async fn schedule_usage_refresh_on_origin(self: &Arc<Self>, id: String, origin_override: Option<reqwest::Url>) {
+        self.queue_usage_refresh((id, origin_override), None).await;
+    }
+
+    async fn schedule_touched_usage_refresh(self: &Arc<Self>, account: Account, origin_override: Option<reqwest::Url>) {
+        self.queue_usage_refresh((account.id.clone(), origin_override), Some(account)).await;
+    }
+
+    async fn queue_usage_refresh(self: &Arc<Self>, key: ProbeKey, touched_account: Option<Account>) {
+        let id = &key.0;
         const INTERVAL: Duration = Duration::from_secs(15);
-        let started = Instant::now();
-        let account = {
-            let mut state = self.state.write().await;
-            state.usage_refreshes.retain(|_, last| last.is_none_or(|at| started.saturating_duration_since(at) < INTERVAL));
-            if state.usage_refreshes.contains_key(&id) {
+        let now = Instant::now();
+        let fresh_after = touched_account.is_some();
+        let touched = touched_account.map(|account| (now, account));
+        let mut state = self.state.write().await;
+        state.usage_refreshes.retain(|_, refresh| refresh.running || now.saturating_duration_since(refresh.started) < INTERVAL);
+        if !state
+            .pool
+            .accounts
+            .get(id)
+            .is_some_and(|a| !a.disabled && a.can_probe_quota() && touched.as_ref().is_none_or(|(_, expected)| a.same_credential(expected)))
+        {
+            return;
+        }
+        let earliest = if let Some(refresh) = state.usage_refreshes.get_mut(&key) {
+            if refresh.running {
+                refresh.follow_up |= fresh_after;
+                if let Some(touched) = touched {
+                    refresh.touched = Some(touched);
+                }
                 return;
             }
-            let Some(account) = state.pool.accounts.get(&id).filter(|a| !a.disabled && !a.api_key).cloned() else { return };
-            state.usage_refreshes.insert(id.clone(), None);
-            account
+            if !fresh_after {
+                return;
+            }
+            refresh.running = true;
+            refresh.touched = touched;
+            refresh.started + INTERVAL
+        } else {
+            state.usage_refreshes.insert(key.clone(), UsageRefresh { started: now, running: true, follow_up: false, touched });
+            now
         };
+        drop(state);
         let proxy = self.clone();
         tokio::spawn(async move {
-            let _ = proxy.refresh_usage(&account).await;
-            proxy.state.write().await.usage_refreshes.insert(id, Some(started));
+            let mut earliest = earliest;
+            loop {
+                if earliest > Instant::now() {
+                    tokio::time::sleep_until(earliest.into()).await;
+                }
+                let started = Instant::now();
+                let (account, min_started) = {
+                    let mut state = proxy.state.write().await;
+                    let refresh = state.usage_refreshes.get_mut(&key).unwrap();
+                    refresh.started = started;
+                    refresh.follow_up = false;
+                    let touched = refresh.touched.take();
+                    let min_started = touched.as_ref().map(|(at, _)| *at);
+                    let account = state
+                        .pool
+                        .accounts
+                        .get(&key.0)
+                        .filter(|a| {
+                            !a.disabled && a.can_probe_quota() && touched.as_ref().is_none_or(|(_, expected)| a.same_credential(expected))
+                        })
+                        .cloned();
+                    (account, min_started)
+                };
+                if let Some(account) = account {
+                    let _ = proxy.refresh_usage_since(&account, min_started, key.1.as_ref()).await;
+                }
+                let mut state = proxy.state.write().await;
+                let refresh = state.usage_refreshes.get_mut(&key).unwrap();
+                if !refresh.follow_up {
+                    refresh.running = false;
+                    break;
+                }
+                earliest = started + INTERVAL;
+            }
         });
     }
 
@@ -1341,13 +1484,31 @@ impl Proxy {
         None
     }
 
+    async fn refresh_google_project(&self, account: &Account, worker_base: Option<&reqwest::Url>) -> Option<Account> {
+        let _changes = self.credential_changes.read().await;
+        let lock = self.oauth_lock(&account.id).await;
+        let _guard = lock.lock().await;
+        let project = self.google_project_id(worker_base.or(account.base.as_ref()), &account.access).await?;
+        if project.is_empty() || account.project.as_deref() == Some(project.as_str()) {
+            return None;
+        }
+        let mut state = self.state.write().await;
+        let current = state.pool.accounts.get_mut(&account.id).filter(|a| !a.disabled && a.same_secret(account))?;
+        current.set_google_project(Some(project));
+        state.pool.rolling_touches.forget(&account.id);
+        state.pool.restore_discovered_cooldowns(Utc::now());
+        self.notify_hub_sync();
+        state.pool.accounts.get(&account.id).cloned()
+    }
+
     async fn google_quota_windows(
         &self,
         account: &mut Account,
         project: &mut Option<String>,
+        origin_override: Option<&reqwest::Url>,
     ) -> Result<(Vec<QuotaWindow>, bool), Box<AccountError>> {
         use integrations::providers::antigravity;
-        let hosts = self.antigravity_hosts(account.base.as_ref());
+        let hosts = self.antigravity_hosts(origin_override.or(account.base.as_ref()));
         let request = |url, access: &str, project: Option<&str>| {
             let body = project.map_or_else(|| serde_json::json!({}), |id| serde_json::json!({"project":id}));
             self.http
@@ -1388,7 +1549,7 @@ impl Proxy {
                             windows.extend(parse(&raw, at));
                         }
                         Err(err)
-                            if err.http_status == Some(401)
+                            if matches!(err.http_status, Some(401 | 403))
                                 && err.kind == AccountErrorKind::AuthExpired
                                 && !renewed
                                 && account.refresh.is_some() =>
@@ -1424,18 +1585,12 @@ impl Proxy {
                 renewed = true;
                 let fresh = match self.token_account_for(account, true, TokenPurpose::QuotaProbe).await {
                     Ok(fresh) if fresh.access != account.access => fresh,
-                    Err(error) if error.kind.is_blocking() => return Err(error),
-                    Err(error) => {
-                        if failure.as_ref().is_none_or(|past| !past.kind.is_blocking()) {
-                            failure = Some(error);
-                        }
-                        break;
-                    }
+                    Err(error) => return Err(error),
                     Ok(_) => return Err(unchanged_quota_credential()),
                 };
                 *account = fresh;
                 if project.is_none()
-                    && let Some(discovered) = self.google_project_id(account.base.as_ref(), &account.access).await
+                    && let Some(discovered) = self.google_project_id(origin_override.or(account.base.as_ref()), &account.access).await
                 {
                     // Do not mix results from before and after discovering the project.
                     *project = Some(discovered);
@@ -1450,8 +1605,73 @@ impl Proxy {
             .unwrap_or_else(|| probe_error("provider returned no quota evidence")))
     }
 
-    async fn refresh_usage(&self, account: &Account) -> Result<QuotaRefreshOutcome, Box<AccountError>> {
+    async fn refresh_usage(self: &Arc<Self>, account: &Account) -> QuotaProbeResult {
+        self.refresh_usage_since(account, None, None).await
+    }
+
+    async fn refresh_usage_after(self: &Arc<Self>, account: &Account, min_started: Instant) -> QuotaProbeResult {
+        self.refresh_usage_since(account, Some(min_started), None).await
+    }
+
+    async fn refresh_usage_since(
+        self: &Arc<Self>,
+        account: &Account,
+        min_started: Option<Instant>,
+        origin_override: Option<&reqwest::Url>,
+    ) -> QuotaProbeResult {
+        let key = (account.id.clone(), origin_override.cloned());
+        loop {
+            let (mut result, qualifying) = {
+                let mut probes = self.quota_probes.lock().await;
+                if let Some(probe) = probes.get(&key).filter(|p| p.account.same_credential(account) && p.result.has_changed().is_ok()) {
+                    let ok = min_started.is_none_or(|min| probe.started_at >= min);
+                    (probe.result.clone(), ok)
+                } else {
+                    let current = self
+                        .state
+                        .read()
+                        .await
+                        .pool
+                        .accounts
+                        .get(&account.id)
+                        .filter(|a| a.can_probe_quota() && a.same_credential(account))
+                        .cloned()
+                        .ok_or_else(|| probe_error("credential changed before quota refresh"))?;
+                    let (sender, receiver) = watch::channel(None);
+                    let probe = Arc::new(InFlightProbe { account: current, started_at: Instant::now(), result: receiver.clone() });
+                    probes.insert(key.clone(), probe.clone());
+                    let proxy = self.clone();
+                    let key = key.clone();
+                    tokio::spawn(async move {
+                        let result = proxy.run_quota_probe(&probe.account, key.1.as_ref()).await;
+                        let mut probes = proxy.quota_probes.lock().await;
+                        if probes.get(&key).is_some_and(|entry| Arc::ptr_eq(entry, &probe)) {
+                            probes.remove(&key);
+                        }
+                        sender.send_replace(Some(result));
+                    });
+                    (receiver, true)
+                }
+            };
+            #[cfg(test)]
+            if !qualifying {
+                self.stale_probe_waited.notify_one();
+            }
+            let outcome = result
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| probe_error("quota probe task stopped"))?
+                .clone()
+                .ok_or_else(|| probe_error("quota probe result unavailable"))?;
+            if qualifying {
+                return outcome;
+            }
+        }
+    }
+
+    async fn run_quota_probe(&self, account: &Account, origin_override: Option<&reqwest::Url>) -> QuotaProbeResult {
         use integrations::providers::{claude, opencode};
+        let probe_requested_at = Utc::now();
         let mut account = {
             let mut state = self.state.write().await;
             // Allocate from one sequence so removing and re-enrolling an ID cannot reuse an in-flight generation.
@@ -1560,11 +1780,15 @@ impl Proxy {
                     // A project discovered by this probe is not yet part of the enrolled route.
                     probed_project = match &account.project {
                         Some(project) => Some(project.clone()),
-                        None => self.google_project_id(account.base.as_ref(), &account.access).await,
+                        None => self.google_project_id(origin_override.or(account.base.as_ref()), &account.access).await,
                     };
-                    let (windows, summary) = self.google_quota_windows(&mut account, &mut probed_project).await?;
+                    let (windows, summary) = self.google_quota_windows(&mut account, &mut probed_project, origin_override).await?;
                     google_summary = summary;
-                    let email = if account.email.is_none() { self.google_token_email(&account.access).await } else { None };
+                    let email = if origin_override.is_none() && account.email.is_none() {
+                        self.google_token_email(&account.access).await
+                    } else {
+                        None
+                    };
                     Ok((None, email, windows, vec![], None))
                 }
             }
@@ -1585,11 +1809,13 @@ impl Proxy {
         let had_policy_error = current.quota_probe_policy_error.take().is_some();
         let project_changed = probed_project.is_some() && current.set_google_project(probed_project);
         if project_changed {
+            state.pool.rolling_touches.forget(&account.id);
             state.pool.restore_discovered_cooldowns(Utc::now());
         }
         let current = state.pool.accounts.get_mut(&account.id).ok_or_else(|| probe_error("quota refresh was superseded"))?;
         let changed;
         let mut unsupported_logged = None;
+        let mut reconciled = false;
         let result = match result {
             Ok((plan, email, windows, grants, next)) => {
                 if plan.is_some() {
@@ -1600,6 +1826,7 @@ impl Proxy {
                 }
                 let now = Utc::now();
                 merge_probe_windows(current, windows, google_summary, now);
+                reconciled = reconcile_probe_cooldowns(current, probe_requested_at, now);
                 current.grants = grants;
                 current.next_grant = next;
                 current.observed = Some(now);
@@ -1659,10 +1886,15 @@ impl Proxy {
         };
         let probe_state_changed = was_probe_failed != current.probe_failed;
         state.pool.refresh_account_settings(&account.id);
+        if state.pool.rolling_starter.enabled
+            && let Some(current) = state.pool.accounts.get(&account.id)
+        {
+            state.pool.rolling_touches.observe(current, Utc::now());
+        }
         state.pool.revision += i64::from(project_changed);
         drop(state);
         self.persist_cooldown_state().await;
-        if project_changed || changed || probe_state_changed {
+        if project_changed || changed || probe_state_changed || reconciled {
             self.notify_hub_sync();
         }
         if let Some(error) = unsupported_logged {
@@ -1731,29 +1963,111 @@ fn codex_reload_matches(enrolled: &Account, next: &Account) -> bool {
     true
 }
 
-fn google_quota_scope(w: &QuotaWindow) -> Option<&str> {
-    ["gemini-argon", "gemini", "3p"]
+fn google_quota_scope(w: &QuotaWindow) -> Option<String> {
+    if let Some(scope) = ["gemini-argon", "gemini", "3p"]
         .into_iter()
         .find(|scope| w.window_key.strip_prefix(scope).is_some_and(|suffix| suffix.starts_with('-')))
-        .or(w.scope_model.as_deref())
+    {
+        return Some(scope.to_owned());
+    }
+    pool::window_effective_scope(w).map(pool::google_bucket)
+}
+
+/// R62.7: distinguish bucket-wide Google windows (`3p-5h`, `gemini-weekly`, wildcard scopes) from
+/// concrete model-scoped windows (`o3-mini`, `o4-mini`) during probe merging so a healthy partial
+/// probe for one concrete model never drops a still-active exhausted window for another model.
+fn google_merge_scope(w: &QuotaWindow) -> Option<(String, bool)> {
+    if let Some(scope) = ["gemini-argon", "gemini", "3p"]
+        .into_iter()
+        .find(|scope| w.window_key.strip_prefix(scope).is_some_and(|suffix| suffix.starts_with('-')))
+    {
+        return Some((scope.to_owned(), true));
+    }
+    let raw = pool::window_effective_scope(w)?;
+    let low = raw.to_ascii_lowercase();
+    if pool::is_concrete_model_scope(&low) { Some((low, false)) } else { Some((pool::google_bucket(&low), true)) }
 }
 
 fn is_weekly_window(w: &QuotaWindow) -> bool {
     w.kind == contracts::providers::QuotaWindowKind::Weekly || w.window_key.ends_with("-weekly")
 }
 
+fn reconcile_probe_cooldowns(account: &mut Account, requested: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let healthy = |scope: Option<&str>| {
+        let mut measured = false;
+        for w in &account.windows {
+            if scope.is_some() && google_quota_scope(w).as_deref() != scope {
+                continue;
+            }
+            if quota_window_active(account.lane, w, now) && enforces_quota(w) {
+                return false;
+            }
+            measured |= !w.stale
+                && (if scope.is_some() {
+                    !is_weekly_window(w)
+                } else {
+                    pool::inference_quota_window(w) && w.kind != contracts::providers::QuotaWindowKind::Custom && w.scope_model.is_none()
+                })
+                && w.observation_state == QuotaObservationState::Measured
+                && w.observed_at.is_some_and(|at| at >= requested)
+                && quota_window_active(account.lane, w, now);
+        }
+        measured
+    };
+    if account.lane == Lane::Google {
+        let mut reconciled = false;
+        for scope in ["gemini", "gemini-argon", "3p"] {
+            if let Some(&cooldown) = account.scoped_cooldowns.get(scope)
+                && healthy(Some(scope))
+            {
+                let (next, changed) = cooldown.reconcile_quota(requested, now);
+                if changed {
+                    reconciled = true;
+                    match next {
+                        Some(remaining) => {
+                            account.scoped_cooldowns.insert(scope.into(), remaining);
+                        }
+                        None => {
+                            account.scoped_cooldowns.remove(scope);
+                        }
+                    }
+                }
+            }
+        }
+        reconciled
+    } else if let Some(cooldown) = account.cooldown
+        && healthy(None)
+    {
+        let (next, changed) = cooldown.reconcile_quota(requested, now);
+        if changed {
+            account.cooldown = next;
+        }
+        changed
+    } else {
+        false
+    }
+}
+
 fn merge_probe_windows(account: &mut Account, windows: Vec<QuotaWindow>, google_summary: bool, now: DateTime<Utc>) {
     let google = account.lane == Lane::Google;
     let codex_recovered = account.lane == Lane::Codex && !windows.iter().any(|w| w.status == QuotaStatus::Rejected);
     let measured = |healthy_only: bool| {
-        windows
-            .iter()
-            .filter(|w| quota_evidence(w) && (!healthy_only || !enforces_quota(w)))
-            .filter_map(|w| google_quota_scope(w).map(|scope| (scope.to_owned(), is_weekly_window(w))))
-            .collect::<BTreeSet<_>>()
+        let mut buckets = BTreeSet::new();
+        let mut concrete = BTreeSet::new();
+        for w in windows.iter().filter(|w| quota_evidence(w) && (!healthy_only || !enforces_quota(w))) {
+            if let Some((scope, bucket_wide)) = google_merge_scope(w) {
+                let key = (scope, is_weekly_window(w));
+                if bucket_wide {
+                    buckets.insert(key);
+                } else {
+                    concrete.insert(key);
+                }
+            }
+        }
+        (buckets, concrete)
     };
-    let covered = if google_summary { measured(false) } else { BTreeSet::new() };
-    let healthy = if google { measured(true) } else { BTreeSet::new() };
+    let (covered_buckets, covered_concrete) = if google_summary { measured(false) } else { (BTreeSet::new(), BTreeSet::new()) };
+    let (healthy_buckets, healthy_concrete) = if google { measured(true) } else { (BTreeSet::new(), BTreeSet::new()) };
     let mut merged: BTreeMap<_, _> = windows.into_iter().map(|w| (w.window_key.clone(), w)).collect();
     let mut fallback = if google && !google_summary { merged.keys().cloned().collect() } else { BTreeSet::new() };
     for old in std::mem::take(&mut account.windows) {
@@ -1761,10 +2075,15 @@ fn merge_probe_windows(account: &mut Account, windows: Vec<QuotaWindow>, google_
             continue;
         }
         let from_fallback = account.google_fallback_keys.contains(&old.window_key);
-        let scope_cadence = google_quota_scope(&old).map(|scope| (scope.to_owned(), is_weekly_window(&old)));
+        let old_weekly = is_weekly_window(&old);
+        let old_bucket = google_quota_scope(&old).map(|scope| (scope, old_weekly));
+        let old_concrete = google_merge_scope(&old).and_then(|(scope, wide)| (!wide).then_some((scope, old_weekly)));
+        let matches_set = |buckets: &BTreeSet<(String, bool)>, concrete: &BTreeSet<(String, bool)>| {
+            old_bucket.as_ref().is_some_and(|key| buckets.contains(key)) || old_concrete.as_ref().is_some_and(|key| concrete.contains(key))
+        };
         if quota_window_active(account.lane, &old, now)
-            && !(from_fallback && scope_cadence.as_ref().is_some_and(|key| covered.contains(key)))
-            && !(old.resets_at.is_none() && google && scope_cadence.as_ref().is_some_and(|key| healthy.contains(key)))
+            && !(from_fallback && matches_set(&covered_buckets, &covered_concrete))
+            && !(old.resets_at.is_none() && google && matches_set(&healthy_buckets, &healthy_concrete))
             && merged.get(&old.window_key).is_none_or(|new| quota_evidence(&old) && !quota_evidence(new))
         {
             if from_fallback {

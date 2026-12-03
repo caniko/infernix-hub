@@ -44,4 +44,8 @@ impl ModelProvider for PushModelProvider {
     fn facets(&self) -> ProviderFacets<'_> {
         self.command_facets()
     }
+
+    fn queues_for_collector(&self) -> bool {
+        true
+    }
 }

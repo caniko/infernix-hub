@@ -515,6 +515,7 @@ async fn act(action: Action, client: &HubClient, desktop: &mut Desktop, state: &
                         target_account_id: None,
                         target_host: None,
                         target_user: None,
+                        target_router_id: None,
                         command: ProviderCommand::Quota(QuotaCommand::RefreshQuota { account_id: None }),
                     };
                     let _ = tokio::time::timeout(ACK_TIMEOUT, client.submit_provider_operation(&p.descriptor.id, &body)).await;
@@ -552,6 +553,7 @@ async fn act(action: Action, client: &HubClient, desktop: &mut Desktop, state: &
                 target_account_id: account_id,
                 target_host,
                 target_user,
+                target_router_id: None,
                 command,
             };
             let _ = tokio::time::timeout(ACK_TIMEOUT, client.submit_provider_operation(&provider_id, &body)).await;

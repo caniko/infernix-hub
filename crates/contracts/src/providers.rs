@@ -42,6 +42,8 @@ pub enum ProviderCapability {
     RefreshGrants,
     ClaimResetGrant,
     StartRollingWindow,
+    ConfigureRollingStarter,
+    TriggerRollingStart,
     // Accounts facet
     SelectLocalAccount,
     SelectPersistentAccount,
@@ -572,6 +574,136 @@ pub struct QuotaWindow {
     pub error_reason: Option<String>,
 }
 
+/// Trim the exact 5 ASCII whitespace characters (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\x0c'`)
+/// matching PostgreSQL `btrim(x, E' \t\n\r\f')` identically across all DB locales.
+pub fn trim_quota_scope(value: &str) -> &str {
+    value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000c}'))
+}
+
+/// Collision-free storage/deduplication scope discriminator for a quota window or sample.
+/// - Explicit non-empty `scope_model` values keep their literal name unless they begin with `'~'`,
+///   in which case a leading `'~'` is prepended (`"~foo"` -> `"~~foo"`).
+/// - Legacy `ModelScoped` windows with no `scope_model` and a non-empty label use `"~L:<label>"`,
+///   which is strictly disjoint from every escaped explicit `scope_model` and from `""`.
+/// - Truly unscoped windows return `""`.
+pub fn quota_scope_key(scope_model: Option<&str>, kind: QuotaWindowKind, label: &str) -> String {
+    if let Some(model) = scope_model.map(trim_quota_scope).filter(|s| !s.is_empty()) {
+        if model.starts_with('~') {
+            return format!("~{model}");
+        }
+        return model.to_owned();
+    }
+    if kind == QuotaWindowKind::ModelScoped {
+        let label = trim_quota_scope(label);
+        if !label.is_empty() {
+            return format!("~L:{label}");
+        }
+    }
+    String::new()
+}
+
+/// Stable storage/deduplication scope discriminator for a quota window.
+pub fn quota_window_scope_key(window: &QuotaWindow) -> String {
+    quota_scope_key(window.scope_model.as_deref(), window.kind, &window.label)
+}
+
+/// Strict antisymmetric total-order ranking across every field of `QuotaWindow`
+/// so duplicate rows for the same `(window_key, scope_key)` always select the
+/// same winner regardless of wire row order.
+pub fn quota_window_rank_cmp(a: &QuotaWindow, b: &QuotaWindow) -> std::cmp::Ordering {
+    let status_rank = |s: QuotaStatus| match s {
+        QuotaStatus::Rejected => 3u8,
+        QuotaStatus::Warning => 2,
+        QuotaStatus::Allowed => 1,
+        QuotaStatus::Unknown => 0,
+    };
+    let cadence_rank = |c: ResetCadence| match c {
+        ResetCadence::RollingOnUse => 2u8,
+        ResetCadence::Fixed => 1,
+        ResetCadence::Unknown => 0,
+    };
+    let kind_rank = |k: QuotaWindowKind| match k {
+        QuotaWindowKind::ModelScoped => 6u8,
+        QuotaWindowKind::Session => 5,
+        QuotaWindowKind::Daily => 4,
+        QuotaWindowKind::Weekly => 3,
+        QuotaWindowKind::Monthly => 2,
+        QuotaWindowKind::Spend => 1,
+        QuotaWindowKind::Custom => 0,
+    };
+    let unit_rank = |u: QuotaUnit| match u {
+        QuotaUnit::Percent => 4u8,
+        QuotaUnit::Credits => 3,
+        QuotaUnit::Currency => 2,
+        QuotaUnit::Requests => 1,
+        QuotaUnit::Tokens => 0,
+    };
+    let obs_rank = |o: QuotaObservationState| match o {
+        QuotaObservationState::Measured => 5u8,
+        QuotaObservationState::StaleLastGood => 4,
+        QuotaObservationState::ProbeFailed => 3,
+        QuotaObservationState::Unavailable => 2,
+        QuotaObservationState::Unsupported => 1,
+        QuotaObservationState::NeverObserved => 0,
+    };
+    let opt_f64_cmp = |x: Option<f64>, y: Option<f64>| match (x, y) {
+        (Some(a), Some(b)) => a.total_cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    (a.observed_at, !a.stale, a.remaining_percent.is_some(), a.used_percent.is_some(), status_rank(a.status), a.resets_at)
+        .cmp(&(b.observed_at, !b.stale, b.remaining_percent.is_some(), b.used_percent.is_some(), status_rank(b.status), b.resets_at))
+        .then_with(|| opt_f64_cmp(a.used_percent, b.used_percent))
+        .then_with(|| opt_f64_cmp(b.remaining_percent, a.remaining_percent))
+        .then_with(|| {
+            (
+                cadence_rank(a.cadence),
+                kind_rank(a.kind),
+                unit_rank(a.unit),
+                obs_rank(a.observation_state),
+                a.window_duration_mins,
+                a.label.as_str(),
+                a.error_reason.as_deref(),
+            )
+                .cmp(&(
+                    cadence_rank(b.cadence),
+                    kind_rank(b.kind),
+                    unit_rank(b.unit),
+                    obs_rank(b.observation_state),
+                    b.window_duration_mins,
+                    b.label.as_str(),
+                    b.error_reason.as_deref(),
+                ))
+        })
+        .then_with(|| opt_f64_cmp(a.used_amount, b.used_amount))
+        .then_with(|| opt_f64_cmp(a.limit_amount, b.limit_amount))
+        .then_with(|| {
+            (a.currency.as_deref(), a.scope_model.as_deref(), a.window_key.as_str()).cmp(&(
+                b.currency.as_deref(),
+                b.scope_model.as_deref(),
+                b.window_key.as_str(),
+            ))
+        })
+}
+
+/// Merge quota windows from compatible rows deterministically and order-independently.
+pub fn merge_quota_windows(existing: &mut Vec<QuotaWindow>, incoming: Vec<QuotaWindow>) {
+    let mut by_key: BTreeMap<(String, String), QuotaWindow> = BTreeMap::new();
+    for window in existing.drain(..).chain(incoming) {
+        let key = (window.window_key.clone(), quota_window_scope_key(&window));
+        by_key
+            .entry(key)
+            .and_modify(|cur| {
+                if quota_window_rank_cmp(&window, cur) == std::cmp::Ordering::Greater {
+                    *cur = window.clone();
+                }
+            })
+            .or_insert(window);
+    }
+    *existing = by_key.into_values().collect();
+}
+
 fn window_horizon(key: &str) -> Option<(&str, u32)> {
     // Match whole keys or delimiter-separated suffixes, including multi-token horizons.
     for (token, minutes) in [
@@ -640,10 +772,15 @@ pub fn window_binds(longer: &QuotaWindow, shorter: &QuotaWindow) -> bool {
         && raw_remaining_pct(longer).is_some()
         && matches!((infer_window_duration_mins(longer), infer_window_duration_mins(shorter)), (Some(l), Some(s)) if l > s)
         && window_scope_family(&longer.window_key) == window_scope_family(&shorter.window_key)
-        && longer
-            .scope_model
-            .as_deref()
-            .is_none_or(|model| shorter.scope_model.as_deref().is_some_and(|other| model.eq_ignore_ascii_case(other)))
+        && {
+            let longer_scope = quota_window_scope_key(longer);
+            if longer_scope.is_empty() {
+                longer.kind != QuotaWindowKind::ModelScoped
+            } else {
+                let shorter_scope = quota_window_scope_key(shorter);
+                !shorter_scope.is_empty() && longer_scope.eq_ignore_ascii_case(&shorter_scope)
+            }
+        }
 }
 
 /// Whether a compatible longer quota still constrains the shorter quota at `now`.
@@ -688,8 +825,18 @@ pub struct ResetGrant {
     pub unavailable_reason: Option<String>,
 }
 
-/// Opt-in rolling-window starter configuration and status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RollingTouchMode {
+    #[default]
+    Opportunistic,
+    LiveOnly,
+    Synthetic,
+}
+
+/// Opt-in rolling-window starter configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RollingWindowStarterConfig {
     pub enabled: bool,
     #[serde(default)]
@@ -699,11 +846,40 @@ pub struct RollingWindowStarterConfig {
     #[serde(default)]
     pub stagger_mins: u32,
     /// Optional local active-hours start (0..=23).
-    #[serde(default)]
+    #[serde(alias = "active_start_hour_local")]
     pub active_hours_start: Option<u8>,
     /// Optional local active-hours end (0..=23).
-    #[serde(default)]
+    #[serde(alias = "active_end_hour_local")]
     pub active_hours_end: Option<u8>,
+    pub mode: RollingTouchMode,
+    pub lanes: Vec<String>,
+    pub scopes: Vec<String>,
+    pub scope_models: BTreeMap<String, String>,
+    pub opportunistic_grace_mins: u32,
+    pub failure_backoff_mins: u32,
+    pub touch_higher_tiers: bool,
+    pub max_live_touch_body_bytes: usize,
+}
+
+impl Default for RollingWindowStarterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_id: None,
+            model_id: None,
+            stagger_mins: 0,
+            active_hours_start: None,
+            active_hours_end: None,
+            mode: RollingTouchMode::default(),
+            lanes: Vec::new(),
+            scopes: Vec::new(),
+            scope_models: BTreeMap::new(),
+            opportunistic_grace_mins: 15,
+            failure_backoff_mins: 30,
+            touch_higher_tiers: true,
+            max_live_touch_body_bytes: 65_536,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -717,16 +893,38 @@ pub struct RollingWindowStatus {
     pub last_started_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scopes: BTreeMap<String, RollingScopeStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RollingScopeStatus {
+    pub enabled: bool,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub first_untouched_seen_at: Option<DateTime<Utc>>,
+    pub touch_in_flight: bool,
+    pub last_started_at: Option<DateTime<Utc>>,
+    pub backoff_until: Option<DateTime<Utc>>,
+}
+
+fn deserialize_present_opt_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Logical account belonging to a model provider (subscription login or key binding).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelAccount {
     pub id: String,
     pub provider_id: String,
     pub source_account_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
+    /// When true, `lane == None` is an explicit transition to null-lane, not a legacy omission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lane_observed: bool,
     pub display_name: String,
     #[serde(default)]
     pub email: Option<String>,
@@ -765,6 +963,10 @@ pub struct ModelAccount {
     /// Explicit operator preference override.
     #[serde(default)]
     pub is_preferred: bool,
+    /// When true, `is_preferred == false` was explicitly observed (not deserialized from omission).
+    /// Serialized explicitly when false so wire round-trips preserve unobserved omission (R45.2).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub is_preferred_observed: bool,
     /// Scheduler's computed next pick.
     #[serde(default)]
     pub is_next_pick: bool,
@@ -793,6 +995,130 @@ pub struct ModelAccount {
     pub reset_grant: Option<ResetGrant>,
     #[serde(default)]
     pub rolling_starter: Option<RollingWindowStatus>,
+}
+
+#[derive(Deserialize)]
+struct ModelAccountWire {
+    id: String,
+    provider_id: String,
+    source_account_id: String,
+    #[serde(default, deserialize_with = "deserialize_present_opt_string")]
+    lane: Option<Option<String>>,
+    #[serde(default)]
+    lane_observed: bool,
+    display_name: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    masked_email: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    plan: Option<String>,
+    #[serde(default)]
+    tier_multiplier: Option<f64>,
+    #[serde(default)]
+    observed_capacity_ratio: Option<f64>,
+    #[serde(default)]
+    status: AccountStatus,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    priority: i32,
+    #[serde(default = "default_weight")]
+    weight: u32,
+    #[serde(default)]
+    cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    status_message: Option<String>,
+    #[serde(default)]
+    last_error: Option<AccountError>,
+    #[serde(default)]
+    last_error_observed: bool,
+    #[serde(default)]
+    is_active: bool,
+    #[serde(default)]
+    is_preferred: Option<bool>,
+    #[serde(default)]
+    is_preferred_observed: Option<bool>,
+    #[serde(default)]
+    is_next_pick: bool,
+    #[serde(default)]
+    enrollment_state: EnrollmentState,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    unix_user: Option<String>,
+    #[serde(default)]
+    credential_fingerprint: Option<String>,
+    #[serde(default)]
+    last_used_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    last_observed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    capabilities: ProviderCapabilities,
+    #[serde(default)]
+    success_count: u64,
+    #[serde(default)]
+    failure_count: u64,
+    #[serde(default)]
+    windows: Vec<QuotaWindow>,
+    #[serde(default)]
+    reset_grant: Option<ResetGrant>,
+    #[serde(default)]
+    rolling_starter: Option<RollingWindowStatus>,
+}
+
+impl<'de> Deserialize<'de> for ModelAccount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let w = ModelAccountWire::deserialize(deserializer)?;
+        let lane_present = w.lane.is_some();
+        let lane = w.lane.flatten();
+        Ok(Self {
+            id: w.id,
+            provider_id: w.provider_id,
+            source_account_id: w.source_account_id,
+            lane_observed: w.lane_observed || lane_present,
+            lane,
+            display_name: w.display_name,
+            email: w.email,
+            masked_email: w.masked_email,
+            note: w.note,
+            plan: w.plan,
+            tier_multiplier: w.tier_multiplier,
+            observed_capacity_ratio: w.observed_capacity_ratio,
+            status: w.status,
+            enabled: w.enabled,
+            priority: w.priority,
+            weight: w.weight,
+            cooldown_until: w.cooldown_until,
+            status_message: w.status_message,
+            last_error: w.last_error,
+            last_error_observed: w.last_error_observed,
+            is_active: w.is_active,
+            is_preferred: w.is_preferred.unwrap_or(false),
+            is_preferred_observed: match w.is_preferred_observed {
+                Some(obs) => obs || w.is_preferred == Some(true),
+                None => w.is_preferred.is_some(),
+            },
+            is_next_pick: w.is_next_pick,
+            enrollment_state: w.enrollment_state,
+            host: w.host,
+            unix_user: w.unix_user,
+            credential_fingerprint: w.credential_fingerprint,
+            last_used_at: w.last_used_at,
+            last_observed_at: w.last_observed_at,
+            capabilities: w.capabilities,
+            success_count: w.success_count,
+            failure_count: w.failure_count,
+            windows: w.windows,
+            reset_grant: w.reset_grant,
+            rolling_starter: w.rolling_starter,
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -880,10 +1206,21 @@ pub struct QuotaForecast {
     pub account_id: Option<String>,
     #[serde(default)]
     pub scope_model: Option<String>,
+    /// Collision-free scope discriminator (`quota_scope_key`) distinguishing legacy label-scoped
+    /// series whose `scope_model` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_key: Option<String>,
     /// Percentage points drained per hour (estimated over `lookback_hours`).
     pub drain_pct_per_hour: f64,
     pub projected_exhaustion_at: Option<DateTime<Utc>>,
     pub resets_before_exhaustion: bool,
+    /// Future reset timestamp for which `projected_remaining_at_reset` was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_reset_at: Option<DateTime<Utc>>,
+    /// Exact analytical remaining percentage immediately before `projected_reset_at` (accounting
+    /// for member bottoming-out, staggered resets, and binding longer caps even beyond `horizon_hours`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_remaining_at_reset: Option<f64>,
     pub lookback_hours: u32,
     pub horizon_hours: u32,
     pub points: Vec<ForecastPoint>,
@@ -1034,11 +1371,27 @@ pub struct OAuthLoginState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum QuotaCommand {
-    RefreshQuota { account_id: Option<String> },
-    RefreshGrants { account_id: Option<String> },
-    ClaimResetGrant { account_id: String, grant_id: String },
-    ConfigureRollingStarter { config: RollingWindowStarterConfig },
-    TriggerRollingStart { account_id: String, model_id: Option<String> },
+    RefreshQuota {
+        account_id: Option<String>,
+    },
+    RefreshGrants {
+        account_id: Option<String>,
+    },
+    ClaimResetGrant {
+        account_id: String,
+        grant_id: String,
+    },
+    ConfigureRollingStarter {
+        config: RollingWindowStarterConfig,
+    },
+    ResetRollingStarter,
+    TriggerRollingStart {
+        account_id: String,
+        model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    SweepRollingStarts,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1137,6 +1490,7 @@ pub enum RoutingCommand {
     SetRoutePolicy {
         policy: RoutingPolicy,
     },
+    ResetRoutePolicy,
     SetPoolOverride {
         account_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1180,6 +1534,21 @@ pub fn lane_belongs_to_provider(provider_id: &str, canonical_lane: &str) -> bool
         "opencode" => matches!(canonical_lane, "codex" | "opencode-go"),
         _ => canonical_routing_lane(provider_id) == Some(canonical_lane),
     }
+}
+
+pub fn provider_family_lanes(family: &str) -> &'static [&'static str] {
+    match family {
+        "opencode" => &["codex", "opencode-go"],
+        "codex" | "openai" | "openai_compat" => &["codex"],
+        "opencode-go" | "go" => &["opencode-go"],
+        "claude" | "anthropic" => &["claude"],
+        "antigravity" | "google" | "gemini" => &["antigravity"],
+        _ => &[],
+    }
+}
+
+pub fn family_has_multiple_lanes(family: &str) -> bool {
+    provider_family_lanes(family).len() > 1
 }
 
 #[test]
@@ -1242,8 +1611,11 @@ impl ProviderCommand {
             Self::Quota(QuotaCommand::RefreshQuota { .. }) => ProviderCapability::RefreshQuota,
             Self::Quota(QuotaCommand::RefreshGrants { .. }) => ProviderCapability::RefreshGrants,
             Self::Quota(QuotaCommand::ClaimResetGrant { .. }) => ProviderCapability::ClaimResetGrant,
-            Self::Quota(QuotaCommand::ConfigureRollingStarter { .. } | QuotaCommand::TriggerRollingStart { .. }) => {
-                ProviderCapability::StartRollingWindow
+            Self::Quota(QuotaCommand::ConfigureRollingStarter { .. } | QuotaCommand::ResetRollingStarter) => {
+                ProviderCapability::ConfigureRollingStarter
+            }
+            Self::Quota(QuotaCommand::TriggerRollingStart { .. } | QuotaCommand::SweepRollingStarts) => {
+                ProviderCapability::TriggerRollingStart
             }
             Self::Account(AccountCommand::SelectLocalAccount { .. }) => ProviderCapability::SelectLocalAccount,
             Self::Account(AccountCommand::SelectPersistentAccount { .. }) => ProviderCapability::SelectPersistentAccount,
@@ -1270,7 +1642,7 @@ impl ProviderCommand {
             Self::Model(ModelCommand::SetAliases { .. }) => ProviderCapability::SetModelAliases,
             Self::Routing(RoutingCommand::ControlProxy { .. }) => ProviderCapability::ControlProxy,
             Self::Routing(RoutingCommand::UpdateProxyConfig { .. }) => ProviderCapability::ConfigureProxy,
-            Self::Routing(RoutingCommand::SetRoutePolicy { .. }) => ProviderCapability::SetRoutePolicy,
+            Self::Routing(RoutingCommand::SetRoutePolicy { .. } | RoutingCommand::ResetRoutePolicy) => ProviderCapability::SetRoutePolicy,
             Self::Routing(RoutingCommand::SetPoolOverride { .. }) => ProviderCapability::SetPoolOverride,
             Self::Routing(RoutingCommand::ClearLaneOverride { .. }) => ProviderCapability::ClearLaneOverride,
             Self::Routing(RoutingCommand::MoveConversation { .. }) => ProviderCapability::MoveConversation,
@@ -1292,7 +1664,9 @@ impl ProviderCommand {
             Self::Quota(QuotaCommand::RefreshGrants { .. }) => "quota.refresh_grants",
             Self::Quota(QuotaCommand::ClaimResetGrant { .. }) => "quota.claim_reset_grant",
             Self::Quota(QuotaCommand::ConfigureRollingStarter { .. }) => "quota.configure_rolling_starter",
+            Self::Quota(QuotaCommand::ResetRollingStarter) => "quota.reset_rolling_starter",
             Self::Quota(QuotaCommand::TriggerRollingStart { .. }) => "quota.trigger_rolling_start",
+            Self::Quota(QuotaCommand::SweepRollingStarts) => "quota.sweep_rolling_starts",
             Self::Account(AccountCommand::SelectLocalAccount { .. }) => "account.select_local",
             Self::Account(AccountCommand::SelectPersistentAccount { .. }) => "account.select_persistent",
             Self::Account(AccountCommand::SetEnabled { .. }) => "account.set_enabled",
@@ -1319,6 +1693,7 @@ impl ProviderCommand {
             Self::Routing(RoutingCommand::ControlProxy { .. }) => "routing.control_proxy",
             Self::Routing(RoutingCommand::UpdateProxyConfig { .. }) => "routing.update_proxy_config",
             Self::Routing(RoutingCommand::SetRoutePolicy { .. }) => "routing.set_route_policy",
+            Self::Routing(RoutingCommand::ResetRoutePolicy) => "routing.reset_route_policy",
             Self::Routing(RoutingCommand::SetPoolOverride { .. }) => "routing.set_pool_override",
             Self::Routing(RoutingCommand::ClearLaneOverride { .. }) => "routing.clear_lane_override",
             Self::Routing(RoutingCommand::MoveConversation { .. }) => "routing.move_conversation",
@@ -1353,6 +1728,8 @@ pub struct SubmitOperationIn {
     pub idempotency_key: String,
     #[serde(default)]
     pub expected_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_router_id: Option<String>,
     #[serde(default)]
     pub target_account_id: Option<String>,
     #[serde(default)]
@@ -1373,6 +1750,8 @@ pub struct ProviderOperation {
     pub target_account_id: Option<String>,
     pub target_host: Option<String>,
     pub target_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_router_id: Option<String>,
     pub expected_revision: Option<i64>,
     pub status: OperationStatus,
     pub receipt: Option<Value>,
@@ -1387,6 +1766,8 @@ pub struct ClaimOperationsIn {
     pub unix_user: String,
     #[serde(default)]
     pub provider_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_id: Option<String>,
     #[serde(default = "default_claim_limit")]
     pub limit: u32,
 }
@@ -1395,12 +1776,22 @@ fn default_claim_limit() -> u32 {
     10
 }
 
+fn deserialize_present_json_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OperationReceiptIn {
     pub status: OperationStatus,
-    #[serde(default)]
+    /// Preserves field presence on the wire: an omitted `"receipt"` deserializes as `None`, while
+    /// an explicit `"receipt": null` deserializes as `Some(Value::Null)` so domain validation can
+    /// reject non-object receipts cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_present_json_value")]
     pub receipt: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -1426,6 +1817,10 @@ pub struct ObservationBatch {
     pub status_message: Option<String>,
     #[serde(default)]
     pub router_id: Option<String>,
+    /// Explicit operator handoff marker allowing a batch to transfer authoritative router ownership
+    /// away from a different live router (A153). Routine polls leave this false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_router_owner: bool,
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
     #[serde(default)]
@@ -1575,6 +1970,8 @@ pub struct RoutingPolicy {
     pub applied_preferred_by_lane: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_used_by_lane: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1583,7 +1980,7 @@ pub struct RoutingPolicy {
     pub failover_cooldown_secs: u64,
     #[serde(default = "default_true")]
     pub switch_on_server_error: bool,
-    #[serde(default)]
+    #[serde(default = "default_near_reset_wait_secs")]
     pub near_reset_wait_secs: u64,
     #[serde(default = "default_first_byte_secs")]
     pub first_byte_timeout_secs: u64,
@@ -1598,6 +1995,26 @@ fn default_cooldown_secs() -> u64 {
 fn default_first_byte_secs() -> u64 {
     120
 }
+fn default_near_reset_wait_secs() -> u64 {
+    15
+}
+
+impl RoutingPolicy {
+    /// Return only the writable routing configuration fields, stripping observed
+    /// telemetry and per-lane preference projections.
+    pub fn writable(&self) -> Self {
+        Self {
+            requested_preferred_account_id: None,
+            requested_preferred_by_lane: BTreeMap::new(),
+            applied_preferred_by_lane: BTreeMap::new(),
+            last_used_account_id: None,
+            last_used_at: None,
+            last_used_by_lane: BTreeMap::new(),
+            last_used_at_by_lane: BTreeMap::new(),
+            ..self.clone()
+        }
+    }
+}
 
 impl Default for RoutingPolicy {
     fn default() -> Self {
@@ -1610,11 +2027,12 @@ impl Default for RoutingPolicy {
             requested_preferred_by_lane: BTreeMap::new(),
             applied_preferred_by_lane: BTreeMap::new(),
             last_used_account_id: None,
+            last_used_at: None,
             last_used_by_lane: BTreeMap::new(),
             last_used_at_by_lane: BTreeMap::new(),
             failover_cooldown_secs: default_cooldown_secs(),
             switch_on_server_error: default_true(),
-            near_reset_wait_secs: 0,
+            near_reset_wait_secs: default_near_reset_wait_secs(),
             first_byte_timeout_secs: default_first_byte_secs(),
         }
     }
@@ -1676,17 +2094,153 @@ pub struct ProxyLogEntry {
     pub message: String,
 }
 
+/// Provenance schema version emitted by collectors that faithfully report
+/// `preferences_observed`, `observed_policy_fields`, `rolling_starter_observed`,
+/// and `revision_observed`. Pre-upgrade collectors omit this field (`0`) (A119).
+pub const ROUTING_PROVENANCE_VERSION: u8 = 1;
+
+/// Individual writable `RoutingPolicy` fields that a partial collector or masked
+/// receipt actually observed on the wire (A88, A131, A135, A137, A146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedPolicyField {
+    Strategy,
+    SessionAffinitySecs,
+    ApiKeyOrder,
+    PreferredAccountId,
+    FailoverCooldownSecs,
+    SwitchOnServerError,
+    NearResetWaitSecs,
+    FirstByteTimeoutSecs,
+}
+
+impl ObservedPolicyField {
+    pub const ALL: [Self; 8] = [
+        Self::Strategy,
+        Self::SessionAffinitySecs,
+        Self::ApiKeyOrder,
+        Self::PreferredAccountId,
+        Self::FailoverCooldownSecs,
+        Self::SwitchOnServerError,
+        Self::NearResetWaitSecs,
+        Self::FirstByteTimeoutSecs,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Strategy => "strategy",
+            Self::SessionAffinitySecs => "session_affinity_secs",
+            Self::ApiKeyOrder => "api_key_order",
+            Self::PreferredAccountId => "preferred_account_id",
+            Self::FailoverCooldownSecs => "failover_cooldown_secs",
+            Self::SwitchOnServerError => "switch_on_server_error",
+            Self::NearResetWaitSecs => "near_reset_wait_secs",
+            Self::FirstByteTimeoutSecs => "first_byte_timeout_secs",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "strategy" => Some(Self::Strategy),
+            "session_affinity_secs" => Some(Self::SessionAffinitySecs),
+            "api_key_order" => Some(Self::ApiKeyOrder),
+            "preferred_account_id" => Some(Self::PreferredAccountId),
+            "failover_cooldown_secs" => Some(Self::FailoverCooldownSecs),
+            "switch_on_server_error" => Some(Self::SwitchOnServerError),
+            "near_reset_wait_secs" => Some(Self::NearResetWaitSecs),
+            "first_byte_timeout_secs" => Some(Self::FirstByteTimeoutSecs),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingView {
     pub provider_id: String,
     pub router_id: Option<String>,
     pub revision: i64,
+    /// Effective router CAS revision expected by guarded writes (`None` on legacy payloads, where
+    /// `cas_revision()` falls back to `revision`). Distinct from `revision` so a lagging sibling's
+    /// snapshot certifications stay accurate while clients still read the exact CAS token (R44.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cas_revision: Option<i64>,
     pub runtime: Option<ProxyRuntimeStatus>,
     pub policy: RoutingPolicy,
     pub clients: Vec<ClientWiringStatus>,
     pub lockouts: Vec<ProxyLockout>,
     pub recent_logs: Vec<ProxyLogEntry>,
     pub rolling_starter: RollingWindowStarterConfig,
+    /// Provenance protocol version (`ROUTING_PROVENANCE_VERSION` for upgraded collectors;
+    /// `0` when omitted by pre-upgrade publishers) (A119).
+    #[serde(default)]
+    pub provenance_version: u8,
+    /// When false, `revision` is a local/placeholder counter (e.g. headerless v0 proxy)
+    /// rather than an authoritative upstream router revision (A122).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub revision_observed: bool,
+    /// Upstream revision at which a full `policy` snapshot was last verified (`None` if
+    /// only partial fields or legacy unverified data exist) (A120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<i64>,
+    /// Upstream revision at which `rolling_starter` was last verified (`None` if unobserved
+    /// or legacy unverified data) (A120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_starter_revision: Option<i64>,
+    /// Upstream revision at which live per-account/lane preferences were last verified (A114).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences_revision: Option<i64>,
+    /// When false, this routing observation did not observe live per-account/lane
+    /// preferences (e.g. legacy inventory-only fallback without `/usage/windows`),
+    /// so ingestion updates strategy/runtime without overwriting existing preferences.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub preferences_observed: bool,
+    /// When `None`, the full `/routing/policy` payload was observed. When `Some(fields)`,
+    /// only those specific legacy `RoutingPolicy` fields were observed, so ingestion
+    /// merges only those fields and preserves all unread policy settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_policy_fields: Option<BTreeSet<ObservedPolicyField>>,
+    /// Writable policy fields that were explicitly configured on the router but could not be
+    /// resolved to a valid Hub identity (e.g. a deleted preferred credential) (A155).
+    /// Unlike merely unsampled fields, these actively invalidate prior full policy verification
+    /// at the same revision.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unresolvable_policy_fields: BTreeSet<ObservedPolicyField>,
+    /// When false, this routing observation did not read `/usage/rolling-starter`,
+    /// so ingestion preserves any stored `rolling_starter` configuration.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub rolling_starter_observed: bool,
+}
+
+impl RoutingView {
+    /// Effective router CAS revision token expected by guarded writes.
+    pub fn cas_revision(&self) -> i64 {
+        self.cas_revision.unwrap_or(self.revision)
+    }
+
+    /// True when `self.policy` represents a full, verified snapshot at the effective CAS revision
+    /// and is safe for read-modify-write replacement (A120, A155, R44.4).
+    pub fn policy_verified(&self) -> bool {
+        self.provenance_version >= ROUTING_PROVENANCE_VERSION
+            && self.observed_policy_fields.is_none()
+            && self.unresolvable_policy_fields.is_empty()
+            && if self.revision_observed { self.policy_revision == Some(self.cas_revision()) } else { self.policy_revision.is_some() }
+    }
+
+    /// True when `self.rolling_starter` represents a verified snapshot at the effective CAS revision
+    /// and is safe for read-modify-write replacement (A120, R44.4).
+    pub fn rolling_starter_verified(&self) -> bool {
+        self.provenance_version >= ROUTING_PROVENANCE_VERSION
+            && self.rolling_starter_observed
+            && if self.revision_observed {
+                self.rolling_starter_revision == Some(self.cas_revision())
+            } else {
+                self.rolling_starter_revision.is_some()
+            }
+    }
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 // ── Activity, Traces, Drift, Totals, Thinking & Evals ───────────────────────
@@ -2662,5 +3216,69 @@ mod account_error_tests {
         let row = serde_json::to_value(&account).unwrap();
         assert!(row["last_error"].get("http_status").is_none());
         assert_eq!(serde_json::from_value::<ModelAccount>(row).unwrap().last_error, Some(error));
+    }
+
+    #[test]
+    fn model_account_is_preferred_observed_round_trip() {
+        // Omitted `is_preferred` on wire -> unobserved, and stays unobserved after serialize/deserialize (R45.2).
+        let omitted: ModelAccount = serde_json::from_value(json!({
+            "id": "u", "provider_id": "opencode", "source_account_id": "u", "display_name": "u"
+        }))
+        .unwrap();
+        assert!(!omitted.is_preferred && !omitted.is_preferred_observed);
+        let wire = serde_json::to_value(&omitted).unwrap();
+        assert_eq!(wire.get("is_preferred_observed"), Some(&json!(false)));
+        let round_tripped: ModelAccount = serde_json::from_value(wire).unwrap();
+        assert!(!round_tripped.is_preferred && !round_tripped.is_preferred_observed);
+
+        // Explicit `is_preferred: false` on wire -> observed, omits `is_preferred_observed` on wire, round-trips observed.
+        let explicit_false: ModelAccount = serde_json::from_value(json!({
+            "id": "u", "provider_id": "opencode", "source_account_id": "u", "display_name": "u",
+            "is_preferred": false
+        }))
+        .unwrap();
+        assert!(!explicit_false.is_preferred && explicit_false.is_preferred_observed);
+        let wire_false = serde_json::to_value(&explicit_false).unwrap();
+        assert!(wire_false.get("is_preferred_observed").is_none());
+        let rt_false: ModelAccount = serde_json::from_value(wire_false).unwrap();
+        assert!(!rt_false.is_preferred && rt_false.is_preferred_observed);
+
+        // Explicit `is_preferred: true` -> observed even if wire somehow carries `is_preferred_observed: false`.
+        let explicit_true: ModelAccount = serde_json::from_value(json!({
+            "id": "u", "provider_id": "opencode", "source_account_id": "u", "display_name": "u",
+            "is_preferred": true, "is_preferred_observed": false
+        }))
+        .unwrap();
+        assert!(explicit_true.is_preferred && explicit_true.is_preferred_observed);
+    }
+
+    #[test]
+    fn r54_legacy_model_scoped_longer_window_does_not_bind_unrelated_model() {
+        let legacy_a_weekly: QuotaWindow = serde_json::from_value(json!({
+            "window_key": "seven_day", "label": "Model A", "kind": "model_scoped",
+            "used_percent": 100.0, "remaining_percent": 0.0, "window_duration_mins": 10080,
+            "scope_model": null, "observation_state": "measured"
+        }))
+        .unwrap();
+        let legacy_b_5h: QuotaWindow = serde_json::from_value(json!({
+            "window_key": "five_hour", "label": "Model B", "kind": "model_scoped",
+            "used_percent": 20.0, "remaining_percent": 80.0, "window_duration_mins": 300,
+            "scope_model": null, "observation_state": "measured"
+        }))
+        .unwrap();
+        let legacy_a_5h: QuotaWindow = serde_json::from_value(json!({
+            "window_key": "five_hour", "label": "Model A", "kind": "model_scoped",
+            "used_percent": 20.0, "remaining_percent": 80.0, "window_duration_mins": 300,
+            "scope_model": null, "observation_state": "measured"
+        }))
+        .unwrap();
+        assert!(!window_binds(&legacy_a_weekly, &legacy_b_5h), "R54.11: legacy ModelScoped A must not bind unrelated ModelScoped B");
+        assert!(window_binds(&legacy_a_weekly, &legacy_a_5h), "R54.11: legacy ModelScoped A should still bind ModelScoped A");
+        assert_eq!(
+            effective_remaining_percent(&legacy_b_5h, &[legacy_a_weekly.clone(), legacy_b_5h.clone()]),
+            Some(80.0),
+            "R54.11: B's 5h remaining must stay 80% when only A's weekly is exhausted"
+        );
+        assert_eq!(effective_remaining_percent(&legacy_a_5h, &[legacy_a_weekly, legacy_a_5h.clone()]), Some(0.0));
     }
 }

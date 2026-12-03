@@ -414,7 +414,7 @@ fn AccountInspector(provider: ProviderSummary, account: ModelAccount, mask: bool
                         p { class: "form-help", "No reset credit observation." }
                     }
                 }
-                if account.rolling_starter.is_some() || supports(&provider, Some(&account), StartRollingWindow) {
+                if account.rolling_starter.is_some() || supports(&provider, Some(&account), TriggerRollingStart) {
                     AccountRollingStarter { provider: provider.clone(), account: account.clone() }
                 }
                 div { id: "account-quota-history", class: "stack",
@@ -603,17 +603,25 @@ fn AccountQuotaWindows(provider: ProviderSummary, account: ModelAccount) -> Elem
     }));
     let forecasts = data.read();
     let forecast = |window: &QuotaWindow| {
-        meter_forecast(forecasts.as_ref()?.as_deref()?, Some(&account.id), &window.window_key, window.scope_model.as_deref())
+        meter_forecast(forecasts.as_ref()?.as_deref()?, Some(&account.id), &window.window_key, &quota_window_scope_key(window))
     };
     rsx! {
         if account.windows.is_empty() { p { class: "muted", "No quota reported for this account." } }
         for window in regular_windows(&account) {
-            QuotaLimitBar { key: "{window.window_key}:{window.scope_model:?}", window: window.clone(), forecast: forecast(window) }
+            QuotaLimitBar {
+                key: "{window.window_key:?}:{quota_window_scope_key(window):?}",
+                window: window.clone(),
+                forecast: forecast(window),
+            }
         }
         if account.windows.iter().any(|w| is_extra(w.kind)) {
             details { summary { "Model and spend windows" }
                 for window in account.windows.iter().filter(|w| is_extra(w.kind)) {
-                    QuotaLimitBar { key: "{window.window_key}:{window.scope_model:?}", window: window.clone(), forecast: forecast(window) }
+                    QuotaLimitBar {
+                        key: "{window.window_key:?}:{quota_window_scope_key(window):?}",
+                        window: window.clone(),
+                        forecast: forecast(window),
+                    }
                 }
             }
         }
@@ -625,8 +633,7 @@ fn AccountRollingStarter(provider: ProviderSummary, account: ModelAccount) -> El
     let panel = use_context::<PanelState>();
     let client = use_context::<HubClient>();
     let id = segment(&provider.descriptor.id);
-    let can_start = panel.operator() && supports(&provider, Some(&account), ProviderCapability::StartRollingWindow);
-    let needs_model = provider.descriptor.router_id.is_some() && provider.descriptor.mode == AdapterMode::Live;
+    let can_start = panel.operator() && supports(&provider, Some(&account), ProviderCapability::TriggerRollingStart);
     let mut model = use_signal(|| None::<String>);
     let config = use_resource(use_reactive((&can_start, &id), move |(can_start, id)| {
         let _ = (panel.epoch)();
@@ -641,7 +648,7 @@ fn AccountRollingStarter(provider: ProviderSummary, account: ModelAccount) -> El
     let configured = config.read().as_ref().and_then(Clone::clone);
     let draft = model().or(configured).unwrap_or_default();
     let model_id = optional(&draft);
-    let label = if needs_model { "Model ID" } else { "Model ID (optional)" };
+    let label = "Model ID (optional)";
     rsx! {
         details {
             summary { "Rolling Window Starter"
@@ -664,12 +671,79 @@ fn AccountRollingStarter(provider: ProviderSummary, account: ModelAccount) -> El
                 div { class: "row",
                     Field { label, value: draft, change: move |v| model.set(Some(v)) }
                     OperationButton { provider, account: account.clone(), label: "Start Window", confirm: true,
-                        disabled: !account.enabled || (needs_model && model_id.is_none()),
-                        command: ProviderCommand::Quota(QuotaCommand::TriggerRollingStart { account_id: account.id.clone(), model_id }) }
+                        disabled: !account.enabled,
+                        command: ProviderCommand::Quota(QuotaCommand::TriggerRollingStart { account_id: account.id.clone(), model_id, scope: None }) }
                 }
             }
         }
     }
+}
+
+/// R62.11: derive the selectable window options and active plot window for `AccountQuotaHistory`.
+/// When the account has no live `windows`, build historical options from the loaded report,
+/// preferring a window that actually has plottable in-range measured samples (or plottable future
+/// forecast points) over an unobserved window, and still expose the window selector so the user
+/// can switch between removed historical windows.
+fn resolve_account_history_windows(
+    account: &ModelAccount,
+    current_report: Option<&ProviderQuotaReport>,
+    selected: &str,
+    range_hours: u32,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let mut scopes = BTreeMap::<&str, (&str, BTreeSet<String>)>::new();
+    for w in &account.windows {
+        scopes.entry(&w.window_key).or_insert_with(|| (&w.label, BTreeSet::new())).1.insert(quota_window_scope_key(w));
+    }
+    if !scopes.is_empty() {
+        let windows: BTreeMap<String, String> = scopes
+            .into_iter()
+            .map(|(key, (label, models))| {
+                (key.to_string(), if models.len() > 1 { format!("{key} · model scopes") } else { window_label(label).to_string() })
+            })
+            .collect();
+        let chosen = windows.get_key_value(selected).or_else(|| windows.first_key_value()).map(|(key, _)| key.clone());
+        return (windows, chosen);
+    }
+    let Some(report) = current_report else {
+        return (BTreeMap::new(), None);
+    };
+    let history = TimeBounds { start: report.as_of - TimeDelta::hours(i64::from(range_hours)), end: report.as_of };
+    let mut hist_scopes = BTreeMap::<&str, (&str, BTreeSet<String>)>::new();
+    let mut plottable_sample_windows = BTreeSet::<&str>::new();
+    for s in report.samples.iter().filter(|s| s.account_id == account.id) {
+        hist_scopes.entry(&s.window_key).or_insert_with(|| (&s.label, BTreeSet::new())).1.insert(quota_scope_key(
+            s.scope_model.as_deref(),
+            s.kind,
+            &s.label,
+        ));
+        if history.contains(s.observed_at)
+            && !s.stale
+            && s.observation_state == QuotaObservationState::Measured
+            && quota_values(s.observation_state, s.remaining_percent, s.used_percent).0.is_some()
+        {
+            plottable_sample_windows.insert(&s.window_key);
+        }
+    }
+    let mut plottable_forecast_windows = BTreeSet::<&str>::new();
+    for f in report.forecasts.iter().filter(|f| f.account_id.as_deref() == Some(account.id.as_str())) {
+        hist_scopes.entry(&f.window_key).or_insert_with(|| (&f.window_key, BTreeSet::new()));
+        if f.points.iter().any(|p| p.at > report.as_of && p.remaining_percent.is_finite()) {
+            plottable_forecast_windows.insert(&f.window_key);
+        }
+    }
+    let windows: BTreeMap<String, String> = hist_scopes
+        .into_iter()
+        .map(|(key, (label, models))| {
+            (key.to_string(), if models.len() > 1 { format!("{key} · model scopes") } else { window_label(label).to_string() })
+        })
+        .collect();
+    let chosen = windows
+        .get_key_value(selected)
+        .map(|(key, _)| key.clone())
+        .or_else(|| plottable_sample_windows.first().map(|&k| k.to_string()))
+        .or_else(|| plottable_forecast_windows.first().map(|&k| k.to_string()))
+        .or_else(|| windows.first_key_value().map(|(key, _)| key.clone()));
+    (windows, chosen)
 }
 
 #[component]
@@ -681,20 +755,10 @@ fn AccountQuotaHistory(provider_id: String, account: ModelAccount, lookback_defa
     let mut range = use_signal(|| 24u32);
     let mut show_forecast = use_signal(|| false);
     let mut window = use_signal(String::new);
-    let mut scopes = BTreeMap::<&str, (&str, BTreeSet<Option<&str>>)>::new();
-    for w in &account.windows {
-        scopes.entry(&w.window_key).or_insert_with(|| (&w.label, BTreeSet::new())).1.insert(w.scope_model.as_deref());
-    }
-    let windows: BTreeMap<_, _> = scopes
-        .into_iter()
-        .map(|(key, (label, models))| {
-            (key.to_string(), if models.len() > 1 { format!("{key} · model scopes") } else { window_label(label).to_string() })
-        })
-        .collect();
-    let chosen = window.cloned();
-    let chosen = windows.get_key_value(&chosen).or_else(|| windows.first_key_value()).map(|(key, _)| key.clone());
+    let selected_window = window.cloned();
+    let (live_windows, live_chosen) = resolve_account_history_windows(&account, None, &selected_window, range());
     let account_id = account.id.clone();
-    let query = use_memo(use_reactive((&chosen, &account_id), move |(window_key, account_id)| QuotaQuery {
+    let query = use_memo(use_reactive((&live_chosen, &account_id), move |(window_key, account_id)| QuotaQuery {
         account_id: Some(account_id),
         window_key,
         range_hours: Some(range()),
@@ -713,9 +777,12 @@ fn AccountQuotaHistory(provider_id: String, account: ModelAccount, lookback_defa
     let current_report =
         result.as_ref().and_then(|r| r.as_ref().ok()).filter(|(submitted, _)| *submitted == current_query).map(|(_, report)| report);
     let matches_account = |id: &str| id == account.id;
-    let plot_window = chosen
-        .as_deref()
-        .or_else(|| current_report?.samples.iter().find(|s| matches_account(&s.account_id)).map(|s| s.window_key.as_str()));
+    let (window_options, plot_window_owned) = if live_windows.is_empty() {
+        resolve_account_history_windows(&account, current_report, &selected_window, range())
+    } else {
+        (live_windows, live_chosen)
+    };
+    let plot_window = plot_window_owned.as_deref();
     let matches_forecast =
         |f: &&QuotaForecast| f.account_id.as_deref().is_some_and(matches_account) && plot_window == Some(f.window_key.as_str());
     let available = current_report.is_some_and(|report| {
@@ -729,8 +796,8 @@ fn AccountQuotaHistory(provider_id: String, account: ModelAccount, lookback_defa
     let name = account_name(&account, panel.settings.read().mask_emails);
     rsx! {
         div { class: "form-grid-2 quota-controls",
-            if let Some(chosen) = &chosen {
-                Choice { label: "Window", value: chosen.clone(), options: windows.into_iter().collect(), change: move |v| window.set(v) }
+            if let Some(chosen) = &plot_window_owned && !window_options.is_empty() {
+                Choice { label: "Window", value: chosen.clone(), options: window_options.into_iter().collect(), change: move |v| window.set(v) }
             }
             Choice { label: "History", value: range().to_string(), options: pairs(&[("6", "6h"), ("12", "12h"), ("24", "24h"), ("48", "48h"), ("168", "7d")]),
                 change: move |v: String| if let Ok(n) = v.parse() { range.set(n); } }
@@ -749,7 +816,7 @@ fn AccountQuotaHistory(provider_id: String, account: ModelAccount, lookback_defa
             rsx! {
                 if let Some(chosen) = plot_window {
                     QuotaHistoryChart { key: "{chosen}-{range()}-{lookback()}-{horizon()}",
-                        samples: report.samples.iter().filter(|s| matches_account(&s.account_id)).cloned().collect(),
+                        samples: report.samples.iter().filter(|s| matches_account(&s.account_id) && s.window_key == chosen).cloned().collect(),
                         forecasts: report.forecasts.iter().filter(matches_forecast).cloned().collect(),
                         names: BTreeMap::from([(account.id.clone(), name.clone())]),
                         current: report.accounts.iter().filter(|a| matches_account(&a.id)).cloned().collect(), window_key: chosen.to_string(),
@@ -1053,5 +1120,45 @@ mod tests {
         for (tier, total) in [(None, Some(27.0)), (Some(f64::NAN), Some(27.0)), (Some(1.0), Some(0.0)), (Some(1.0), None)] {
             assert_eq!(pool_share_percent(tier, total), None);
         }
+    }
+
+    #[test]
+    fn r62_11_history_fallback_prefers_plottable_window_and_exposes_selector() {
+        let now = DateTime::UNIX_EPOCH + TimeDelta::hours(24);
+        let account: ModelAccount = serde_json::from_value(serde_json::json!({
+            "id": "a", "provider_id": "p", "source_account_id": "a", "display_name": "Alpha", "windows": []
+        }))
+        .unwrap();
+        let report: ProviderQuotaReport = serde_json::from_value(serde_json::json!({
+            "provider": {"id": "p", "family": "claude", "label": "P", "mode": "fixture", "verification": "built", "capabilities": []},
+            "as_of": now,
+            "history_truncated": false,
+            "accounts": [],
+            "pools": [],
+            "samples": [
+                {
+                    "id": 1, "provider_id": "p", "account_id": "a", "window_key": "5h",
+                    "label": "5h", "kind": "session", "unit": "percent",
+                    "used_percent": null, "remaining_percent": null, "cadence": "unknown",
+                    "status": "unknown", "observation_state": "never_observed",
+                    "observed_at": now - TimeDelta::hours(1), "recorded_at": now - TimeDelta::hours(1), "stale": false
+                },
+                {
+                    "id": 2, "provider_id": "p", "account_id": "a", "window_key": "weekly",
+                    "label": "Weekly", "kind": "weekly", "unit": "percent",
+                    "used_percent": 25.0, "remaining_percent": 75.0, "cadence": "unknown",
+                    "status": "allowed", "observation_state": "measured",
+                    "observed_at": now - TimeDelta::hours(1), "recorded_at": now - TimeDelta::hours(1), "stale": false
+                }
+            ],
+            "past_windows": [],
+            "forecasts": []
+        }))
+        .unwrap();
+        let (options, chosen) = resolve_account_history_windows(&account, Some(&report), "", 24);
+        assert_eq!(chosen.as_deref(), Some("weekly"), "R62.11: fallback must pick plottable weekly over unobserved 5h");
+        assert!(options.contains_key("5h") && options.contains_key("weekly"), "R62.11: selector must expose all historical windows");
+        let (_, explicit) = resolve_account_history_windows(&account, Some(&report), "5h", 24);
+        assert_eq!(explicit.as_deref(), Some("5h"), "R62.11: explicit user selection must still be honored");
     }
 }

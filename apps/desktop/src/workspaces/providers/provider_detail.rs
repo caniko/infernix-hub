@@ -88,7 +88,7 @@ fn DetailContent(
     let (health, tone) = provider_health(provider.descriptor.health, stale);
     let count = provider.account_count;
     let capacity = provider_total_capacity(&provider);
-    let starter = provider.descriptor.capabilities.contains(&ProviderCapability::StartRollingWindow)
+    let starter = provider.descriptor.capabilities.contains(&ProviderCapability::ConfigureRollingStarter)
         || provider.accounts.iter().any(|a| a.rolling_starter.is_some());
     let has_quota = has_quota(&provider);
     let loaded = report.as_ref();
@@ -311,7 +311,7 @@ mod tests {
         fn app() -> Element {
             let panel = test_panel();
             let mut provider = fixture();
-            provider.descriptor.capabilities.insert(ProviderCapability::StartRollingWindow);
+            provider.descriptor.capabilities.insert(ProviderCapability::ConfigureRollingStarter);
             let report = ProviderQuotaReport {
                 provider: provider.descriptor.clone(),
                 accounts: provider.accounts.clone(),

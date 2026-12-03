@@ -68,23 +68,69 @@ pub(crate) fn window_applies_to_model(w: &QuotaWindow, model: &str) -> bool {
     window_applies(w, QuotaTarget::Model(model))
 }
 
+#[cfg(test)]
+pub(crate) fn window_applies_to_google_gemini(w: &QuotaWindow) -> bool {
+    window_applies(w, QuotaTarget::GoogleGemini)
+}
+
+pub(crate) fn window_effective_scope(w: &QuotaWindow) -> Option<&str> {
+    w.scope_model.as_deref().map(contracts::providers::trim_quota_scope).filter(|s| !s.is_empty()).or_else(|| {
+        (w.kind == QuotaWindowKind::ModelScoped).then(|| contracts::providers::trim_quota_scope(&w.label)).filter(|s| !s.is_empty())
+    })
+}
+
+fn is_openai_3p_model(name: &str) -> bool {
+    name.starts_with("gpt-")
+        || name == "o1"
+        || name.starts_with("o1-")
+        || name == "o3"
+        || name.starts_with("o3-")
+        || name == "o4"
+        || name.starts_with("o4-")
+        || name == "codex"
+        || name.starts_with("codex-")
+}
+
+pub(crate) fn is_concrete_model_scope(low: &str) -> bool {
+    !low.contains(' ')
+        && (low.starts_with("gemini-") || low.starts_with("claude-") || (is_openai_3p_model(low) && low != "codex"))
+        && low != "gemini-argon"
+        && low != "claude-gpt"
+}
+
 fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
-    if w.kind == QuotaWindowKind::Spend || w.unit == QuotaUnit::Credits {
+    if w.kind == QuotaWindowKind::Spend || matches!(w.unit, QuotaUnit::Credits | QuotaUnit::Currency) {
         return false;
     }
+    let effective_scope = window_effective_scope(w);
     if let QuotaTarget::Bucket(lane, scope) = target {
-        return w
-            .scope_model
-            .as_deref()
-            .is_none_or(|s| if lane == Lane::Google { google_bucket(s) == scope } else { s.eq_ignore_ascii_case(scope) });
+        return match effective_scope {
+            Some(s) => {
+                if lane == Lane::Google {
+                    google_bucket(s) == scope
+                } else {
+                    s.eq_ignore_ascii_case(scope)
+                }
+            }
+            None => w.kind != QuotaWindowKind::ModelScoped,
+        };
     }
     let QuotaTarget::Model(model) = target else {
+        if w.kind == QuotaWindowKind::ModelScoped && effective_scope.is_none() {
+            return false;
+        }
         let key = w.window_key.to_ascii_lowercase();
         return !key.starts_with("gemini-argon")
             && !key.starts_with("3p-")
-            && (key.starts_with("gemini-") || w.scope_model.as_deref().is_none_or(|scope| scope.eq_ignore_ascii_case("gemini")));
+            && (key.starts_with("gemini-")
+                || match effective_scope {
+                    Some(scope) => scope.eq_ignore_ascii_case("gemini"),
+                    None => true,
+                });
     };
-    let Some(scope) = &w.scope_model else { return true };
+    let Some(scope) = effective_scope else {
+        return w.kind != QuotaWindowKind::ModelScoped;
+    };
     if model.is_empty() {
         return false;
     }
@@ -92,7 +138,9 @@ fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
     let gemini = model.starts_with("gemini-");
     let argon = model.contains("argon");
     let claude = model.starts_with("claude-");
-    let gpt = model.starts_with("gpt-");
+    // R59.11 + R60.9: share one canonical OpenAI/3P model classifier across window matching,
+    // bucket mapping, and cooldown scope resolution.
+    let gpt = is_openai_3p_model(&model);
     if key.starts_with("gemini-argon") {
         return gemini && argon;
     }
@@ -110,24 +158,55 @@ fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
         _ => {}
     }
     match scope.as_str() {
-        _ if scope.contains("argon") => gemini && argon,
+        // R58.10: reserve the Argon family wildcard for family/bucket display names so concrete
+        // model scopes (e.g. `gemini-4-argon-pro` vs `gemini-4-argon-flash`) stay isolated.
+        "argon" | "gemini-argon" | "gemini 4 argon" | "argon preview" => gemini && argon,
+        _ if scope.contains("argon") && scope.contains(' ') => gemini && argon,
         "gemini" => gemini && !argon,
         "3p" | "claude & gpt (shared)" | "claude-gpt" => claude || gpt,
         "claude" => claude,
-        "gpt" => gpt,
+        "gpt" | "codex" => gpt,
         "opus" | "claude opus" => model.contains("opus"),
         "sonnet" | "claude sonnet" => model.contains("sonnet"),
         "haiku" | "claude haiku" => model.contains("haiku"),
-        _ => model == scope || model.starts_with(&format!("{scope}-")) || (!scope.contains(' ') && model.contains(&scope)),
+        // R59.12 + R62.6 + R63.6: concrete model scopes match only exact IDs or true snapshot /
+        // date / `latest` suffixes (`001`, `0613`, `20250514`, `2025-04-16`, `latest`) so `gpt-4`
+        // never blocks `gpt-4-32k`, `o3` never blocks `o3-mini`, and `claude-sonnet-4` never
+        // blocks `claude-sonnet-4-5`.
+        _ if is_concrete_model_scope(&scope) => {
+            model == scope
+                || model.strip_prefix(&format!("{scope}-")).is_some_and(|rest| {
+                    rest == "latest"
+                        || (rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_digit()))
+                        || (rest.len() == 10
+                            && rest.as_bytes()[4] == b'-'
+                            && rest.as_bytes()[7] == b'-'
+                            && rest[0..4].bytes().all(|b| b.is_ascii_digit())
+                            && rest[5..7].bytes().all(|b| b.is_ascii_digit())
+                            && rest[8..10].bytes().all(|b| b.is_ascii_digit()))
+                })
+        }
+        _ => {
+            model == scope
+                || model.starts_with(&format!("{scope}-"))
+                || (!scope.contains(' ') && (model.ends_with(&format!("-{scope}")) || model.contains(&format!("-{scope}-"))))
+        }
     }
 }
 
-fn google_bucket(scope: &str) -> String {
+pub(crate) fn google_bucket(scope: &str) -> String {
     let scope = scope.to_ascii_lowercase();
+    let is_gemini = scope == "gemini" || scope.starts_with("gemini-") || scope.starts_with("gemini ");
+    let is_argon = (is_gemini && scope.contains("argon")) || scope == "argon" || (scope.contains("argon") && scope.contains(' '));
+    let is_claude = scope == "claude"
+        || scope.starts_with("claude-")
+        || scope.starts_with("claude ")
+        || matches!(scope.as_str(), "opus" | "sonnet" | "haiku");
+    let is_gpt = scope == "gpt" || scope.starts_with("gpt ") || is_openai_3p_model(&scope);
     match scope.as_str() {
-        _ if scope.starts_with("gemini") && scope.contains("argon") => "gemini-argon".into(),
-        _ if scope.starts_with("gemini") => "gemini".into(),
-        _ if scope.starts_with("claude") || scope.starts_with("gpt") => "3p".into(),
+        _ if is_argon => "gemini-argon".into(),
+        _ if is_gemini => "gemini".into(),
+        _ if is_claude || is_gpt => "3p".into(),
         _ => scope,
     }
 }
@@ -139,16 +218,19 @@ pub(crate) fn model_cooldown_scope(lane: Lane, model: &str) -> Option<String> {
     let model = model.to_ascii_lowercase();
     Some(if model.starts_with("gemini-") {
         if model.contains("argon") { "gemini-argon".into() } else { "gemini".into() }
-    } else if model.starts_with("claude-") || model.starts_with("gpt-") {
+    } else if model.starts_with("claude-") || is_openai_3p_model(&model) {
         "3p".into()
     } else {
         "other".into()
     })
 }
 
+pub(crate) fn inference_quota_window(w: &QuotaWindow) -> bool {
+    w.kind != QuotaWindowKind::Spend && !matches!(w.unit, QuotaUnit::Credits | QuotaUnit::Currency)
+}
+
 pub(crate) fn enforces_quota(w: &QuotaWindow) -> bool {
-    w.kind != QuotaWindowKind::Spend
-        && w.unit != QuotaUnit::Credits
+    inference_quota_window(w)
         && (w.status == QuotaStatus::Rejected
             || (w.unit == QuotaUnit::Percent && effective_remaining_percent_at(w, &[], Utc::now()) == Some(0.0))
             || w.used_percent.is_some_and(|n| n >= 100.0))
@@ -169,12 +251,110 @@ pub(crate) fn bounded_identifier(model: &str) -> bool {
 pub struct Cooldown {
     pub until: DateTime<Utc>,
     pub verified_reset: bool,
+    #[serde(default)]
+    pub recorded_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub quota_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub quota_verified: Option<bool>,
+    #[serde(default)]
+    pub burst_until: Option<DateTime<Utc>>,
 }
 
 impl Cooldown {
+    pub(crate) fn new(until: DateTime<Utc>, verified_reset: bool, now: DateTime<Utc>) -> Self {
+        Self {
+            until,
+            verified_reset,
+            recorded_at: Some(now),
+            quota_until: Some(until),
+            quota_verified: Some(verified_reset),
+            burst_until: None,
+        }
+    }
+
+    pub(crate) fn burst(until: DateTime<Utc>, _now: DateTime<Utc>) -> Self {
+        Self { until, verified_reset: false, recorded_at: None, quota_until: None, quota_verified: None, burst_until: Some(until) }
+    }
+
+    pub(crate) fn with_verified_reset(mut self, verified: bool) -> Self {
+        if !verified {
+            self.verified_reset = false;
+            if self.quota_component().is_some() {
+                self.quota_verified = Some(false);
+            }
+        }
+        self
+    }
+
+    fn quota_component(self) -> Option<(DateTime<Utc>, bool)> {
+        if let Some(until) = self.quota_until {
+            Some((until, self.quota_verified.unwrap_or(self.verified_reset)))
+        } else if self.burst_until.is_none() {
+            // Backward compatibility for persisted cooldown-state.json entries without split fields.
+            Some((self.until, self.verified_reset))
+        } else {
+            None
+        }
+    }
+
+    fn from_parts(quota: Option<(DateTime<Utc>, bool, Option<DateTime<Utc>>)>, burst_until: Option<DateTime<Utc>>) -> Option<Self> {
+        match (quota, burst_until) {
+            (Some((q_until, q_verified, recorded_at)), Some(b_until)) => {
+                let (until, verified_reset) = if b_until >= q_until { (b_until, false) } else { (q_until, q_verified) };
+                Some(Self {
+                    until,
+                    verified_reset,
+                    recorded_at,
+                    quota_until: Some(q_until),
+                    quota_verified: Some(q_verified),
+                    burst_until: Some(b_until),
+                })
+            }
+            (Some((q_until, q_verified, recorded_at)), None) => Some(Self {
+                until: q_until,
+                verified_reset: q_verified,
+                recorded_at,
+                quota_until: Some(q_until),
+                quota_verified: Some(q_verified),
+                burst_until: None,
+            }),
+            (None, Some(b_until)) => Some(Self {
+                until: b_until,
+                verified_reset: false,
+                recorded_at: None,
+                quota_until: None,
+                quota_verified: None,
+                burst_until: Some(b_until),
+            }),
+            (None, None) => None,
+        }
+    }
+
     pub(crate) fn merge(self, other: Self) -> Self {
-        // A local or clamped blocker wins ties: it cannot vouch for a reset.
-        if (other.until, !other.verified_reset) > (self.until, !self.verified_reset) { other } else { self }
+        let burst_until = self.burst_until.max(other.burst_until);
+        let quota = match (self.quota_component(), other.quota_component()) {
+            (Some((a_until, a_verified)), Some((b_until, b_verified))) => {
+                // A local or clamped blocker wins ties: it cannot vouch for a reset.
+                let (until, verified) =
+                    if (b_until, !b_verified) > (a_until, !a_verified) { (b_until, b_verified) } else { (a_until, a_verified) };
+                Some((until, verified, self.recorded_at.max(other.recorded_at)))
+            }
+            (Some((until, verified)), None) => Some((until, verified, self.recorded_at)),
+            (None, Some((until, verified))) => Some((until, verified, other.recorded_at)),
+            (None, None) => None,
+        };
+        Self::from_parts(quota, burst_until).expect("merging two cooldowns preserves at least one deadline")
+    }
+
+    pub(crate) fn reconcile_quota(self, requested: DateTime<Utc>, now: DateTime<Utc>) -> (Option<Self>, bool) {
+        if self.quota_component().is_none() {
+            return (self.burst_until.filter(|&burst| burst > now).map(|burst| Self::burst(burst, now)), false);
+        }
+        if !self.recorded_at.is_none_or(|at| at <= requested) {
+            return (Some(self), false);
+        }
+        (self.burst_until.filter(|&burst| burst > now).map(|burst| Self::burst(burst, now)), true)
     }
 }
 
@@ -566,6 +746,10 @@ impl Account {
         saved == scope || (self.lane == Lane::Google && saved.zip(scope).is_some_and(|(saved, scope)| google_bucket(saved) == scope))
     }
 
+    pub(crate) fn touch_cooled_down(&self, scope: &str, now: DateTime<Utc>) -> bool {
+        self.quota_limited_until_for(now, QuotaTarget::Bucket(self.lane, scope)).is_some()
+    }
+
     pub(crate) fn begin_google_quota_read(
         &mut self,
         model: &str,
@@ -578,7 +762,7 @@ impl Account {
         self.pending_quota.push(PendingQuota {
             reader: Arc::downgrade(&reader),
             scope: model_cooldown_scope(self.lane, model),
-            provisional: provisional.map(|cooldown| Cooldown { verified_reset: false, ..cooldown }),
+            provisional: provisional.map(|cooldown| cooldown.with_verified_reset(false)),
             // A headerless fallback outlives a dropped reader for verification only.
             unverified_until,
         });
@@ -655,6 +839,16 @@ impl Account {
 
     fn capacity_multiplier(&self) -> f64 {
         self.multiplier.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0)
+    }
+
+    pub(crate) fn tier_rank(&self) -> f64 {
+        self.multiplier.filter(|m| m.is_finite() && *m > 0.0).unwrap_or_else(|| {
+            if self.plan.as_deref().is_some_and(|p| p.trim().as_bytes().windows(5).any(|s| s.eq_ignore_ascii_case(b"ultra"))) {
+                20.0
+            } else {
+                1.0
+            }
+        })
     }
 
     fn percent_windows<'a>(&'a self, target: QuotaTarget<'a>) -> impl Iterator<Item = &'a QuotaWindow> {
@@ -773,13 +967,8 @@ impl Account {
         if !self.models.is_empty() {
             return self.models.iter().map(String::as_str).filter(|m| is_google_gemini_model(m)).map(QuotaTarget::Model).collect();
         }
-        let mut targets: Vec<QuotaTarget<'_>> = self
-            .windows
-            .iter()
-            .filter_map(|w| w.scope_model.as_deref())
-            .filter(|s| is_google_gemini_model(s))
-            .map(QuotaTarget::Model)
-            .collect();
+        let mut targets: Vec<QuotaTarget<'_>> =
+            self.windows.iter().filter_map(window_effective_scope).filter(|s| is_google_gemini_model(s)).map(QuotaTarget::Model).collect();
         if targets.is_empty() || self.windows.iter().any(|w| window_applies(w, QuotaTarget::GoogleGemini)) {
             targets.push(QuotaTarget::GoogleGemini);
         }
@@ -900,7 +1089,7 @@ impl Account {
 
     pub fn inventory(&self, pool: &Pool) -> Value {
         let mut row = json!({
-            "id": self.id, "name": self.name, "auth_index": self.auth_index, "provider": self.provider,
+            "id": self.id, "name": self.name, "auth_index": self.auth_index, "hub_id": pool.hub_id(self), "provider": self.provider,
             "type": self.provider, "label": crate::error_classify::safe_label(self), "disabled": self.disabled, "note": self.note, "priority": self.priority,
             "weight": self.weight, "status": if self.disabled { "disabled" } else if self.has_account_error() { "error" } else { "active" },
             "quota_probe": self.quota_probe,
@@ -949,14 +1138,27 @@ impl Account {
 
     pub fn quota(&self, pool: &Pool) -> Value {
         let mut row = self.inventory(pool);
-        row["windows"] = json!(self.windows.iter().map(|w| json!({
-            "key": w.window_key, "label": w.label, "used_percent": w.used_percent,
-            "resets_at": w.resets_at, "duration_seconds": w.window_duration_mins.map(|n| n.saturating_mul(60)),
-            "scoped": w.scope_model.is_some() || w.kind == QuotaWindowKind::ModelScoped, "observed_at": w.observed_at, "stale": w.stale,
-            "reset_cadence": match w.cadence { ResetCadence::Fixed => Some("fixed"), ResetCadence::RollingOnUse => Some("on_use"), _ => None },
-            "status": match w.status { QuotaStatus::Allowed => Some("allowed"), QuotaStatus::Warning => Some("allowed_warning"),
-                QuotaStatus::Rejected => Some("rejected"), _ => None }
-        })).collect::<Vec<_>>());
+        if let Some(status) = pool.rolling_touches.account_status(self, &pool.rolling_starter, Utc::now()) {
+            row["rolling_starter"] = json!(status);
+        }
+        row["windows"] = json!(self.windows.iter().map(|w| {
+            // R57.5 + R58.13: emit `scoped: true` only for a nonblank normalized `scope_model` or
+            // an actual `ModelScoped` window, and preserve explicit `kind`/`unit`/spend amounts so
+            // `Spend`/`Currency` windows survive proxy -> Spillway/CLI serialization intact.
+            let scope_model = w.scope_model.as_deref().map(contracts::providers::trim_quota_scope).filter(|s| !s.is_empty());
+            json!({
+                "key": w.window_key, "label": w.label, "kind": w.kind, "unit": w.unit,
+                "used_percent": w.used_percent, "remaining_percent": w.remaining_percent,
+                "used_amount": w.used_amount,
+                "limit_amount": w.limit_amount, "currency": w.currency,
+                "resets_at": w.resets_at, "duration_seconds": w.window_duration_mins.map(|n| n.saturating_mul(60)),
+                "scoped": scope_model.is_some() || w.kind == QuotaWindowKind::ModelScoped, "scope_model": scope_model,
+                "observed_at": w.observed_at, "stale": w.stale,
+                "reset_cadence": match w.cadence { ResetCadence::Fixed => Some("fixed"), ResetCadence::RollingOnUse => Some("on_use"), _ => None },
+                "status": match w.status { QuotaStatus::Allowed => Some("allowed"), QuotaStatus::Warning => Some("allowed_warning"),
+                    QuotaStatus::Rejected => Some("rejected"), _ => None }
+            })
+        }).collect::<Vec<_>>());
         if let Some(first) = self.grants.first() {
             let now = Utc::now();
             let current = self.grants.iter().filter(|g| g.expires_at.is_none_or(|t| t > now)).collect::<Vec<_>>();
@@ -1299,7 +1501,7 @@ impl AccountQuotaState {
         let horizon = chrono::TimeDelta::seconds(MAX_COOLDOWN_SECS);
         self.pending_quota.retain_mut(|pending| {
             let valid = |at: DateTime<Utc>| at > now && at - now <= horizon;
-            pending.provisional = pending.provisional.filter(|c| valid(c.until)).map(|c| Cooldown { verified_reset: false, ..c });
+            pending.provisional = pending.provisional.filter(|c| valid(c.until)).map(|c| c.with_verified_reset(false));
             pending.unverified_until = pending.unverified_until.filter(|at| valid(*at));
             lane == Lane::Google
                 && pending.scope.as_deref().is_none_or(valid_scope)
@@ -1408,6 +1610,13 @@ impl<'a> AccountFilter<'a> {
 pub struct Pool {
     pub accounts: BTreeMap<String, Account>,
     pub policy: RoutingPolicy,
+    pub(crate) rolling_starter: RollingWindowStarterConfig,
+    pub(crate) rolling_touches: crate::rolling::Touches,
+    startup_policy: RoutingPolicy,
+    startup_starter: RollingWindowStarterConfig,
+    policy_override: Option<RoutingPolicy>,
+    starter_override: Option<RollingWindowStarterConfig>,
+    routing_state_path: Option<PathBuf>,
     pub overrides: BTreeMap<Lane, String>,
     routing_overrides_path: Option<PathBuf>,
     suppressed_credentials_path: Option<PathBuf>,
@@ -1416,6 +1625,8 @@ pub struct Pool {
     suppressed_credentials_dirty: bool,
     pub cursors: HashMap<(Lane, bool, Vec<String>), u64>,
     pub revision: i64,
+    pub config_revision: i64,
+    pub router_instance_id: String,
     pub source_host: String,
     pub source_user: String,
     affinity: HashMap<Session, (String, Instant)>,
@@ -1429,6 +1640,43 @@ pub struct Pool {
 }
 
 const SUPPRESSED_CREDENTIALS_FILE: &str = "suppressed-credentials.json";
+const ROUTING_STATE_FILE: &str = "routing-state.json";
+/// Floor for newly initialized durable routing generations so upgraded installations
+/// supersede legacy in-memory `pool.revision` values stored in Hub (`provider_routing_state`).
+const ROUTING_REVISION_EPOCH_FLOOR: i64 = 1_000_000_000_000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedRoutingState {
+    version: u32,
+    revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
+    #[serde(default)]
+    policy_override: Option<RoutingPolicy>,
+    #[serde(default)]
+    starter_override: Option<RollingWindowStarterConfig>,
+    #[serde(default)]
+    overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    effective_sha256: Option<String>,
+}
+
+fn initial_config_revision() -> i64 {
+    Utc::now().timestamp_millis().max(ROUTING_REVISION_EPOCH_FLOOR)
+}
+
+fn overrides_map(overrides: &BTreeMap<Lane, String>) -> BTreeMap<String, String> {
+    overrides.iter().map(|(lane, id)| (lane.name().to_owned(), id.clone())).collect()
+}
+
+fn effective_routing_digest(policy: &RoutingPolicy, starter: &RollingWindowStarterConfig, overrides: &BTreeMap<Lane, String>) -> String {
+    let payload = json!({
+        "policy": policy.writable(),
+        "rolling_starter": starter,
+        "overrides": overrides_map(overrides),
+    });
+    hex::encode(Sha256::digest(payload.to_string().as_bytes()))
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SuppressedCredentials {
@@ -1851,16 +2099,107 @@ impl Pool {
             }
         };
         let routing_overrides_path = config.state_dir.join("routing-overrides.json");
-        let overrides = read_json(&routing_overrides_path)
-            .filter(|raw| raw["version"].as_u64() == Some(1))
-            .and_then(|raw| serde_json::from_value::<BTreeMap<String, String>>(raw["preferred"].clone()).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(lane, id)| Some((Lane::parse(&lane)?, id)))
-            .collect();
+        let routing_state_path = config.state_dir.join(ROUTING_STATE_FILE);
         let suppressed_credentials_path = config.state_dir.join(SUPPRESSED_CREDENTIALS_FILE);
         let suppressed_credentials = load_suppressed_credentials(&suppressed_credentials_path);
+        let startup = crate::config::StartupRouting::load(config.routing_config_file.as_deref())?;
+        let startup_policy = startup.routing_policy.unwrap_or_default().writable();
+        let startup_starter = startup.rolling_starter.unwrap_or_default();
+        crate::config::validate_policy(&startup_policy)?;
+        crate::rolling::validate(&startup_starter)?;
+        let (policy_override, starter_override, overrides, mut config_revision, saved_digest, saved_instance_id, needs_persist) =
+            match crate::config::read_text_strict(&routing_state_path)? {
+                Some(raw) => {
+                    let state: PersistedRoutingState =
+                        serde_json::from_str(&raw).with_context(|| format!("invalid routing state: {}", routing_state_path.display()))?;
+                    anyhow::ensure!(state.version == 1 && state.revision >= 0, "unsupported routing state");
+                    let mut overrides = BTreeMap::new();
+                    for (lane, id) in state.overrides {
+                        let parsed_lane = Lane::parse(&lane).with_context(|| format!("unknown lane in routing state: {lane}"))?;
+                        // A145: reject conflicting aliases (e.g. `google` vs `gemini`) before digesting or rewriting.
+                        if let Some(prev) = overrides.insert(parsed_lane, id.clone())
+                            && prev != id
+                        {
+                            anyhow::bail!("conflicting override aliases for lane {}", parsed_lane.name());
+                        }
+                    }
+                    let missing_instance = state.instance_id.as_deref().is_none_or(|s| s.trim().is_empty());
+                    (
+                        state.policy_override.map(|p| p.writable()),
+                        state.starter_override,
+                        overrides,
+                        state.revision,
+                        state.effective_sha256,
+                        state.instance_id.filter(|s| !s.trim().is_empty()),
+                        missing_instance,
+                    )
+                }
+                None => {
+                    // Migrate any legacy split files once into an atomic routing-state.json at a fresh epoch generation.
+                    let legacy_policy =
+                        crate::config::load_runtime::<RoutingPolicy>(&config.state_dir.join("routing-policy.json"))?.map(|p| p.writable());
+                    let legacy_starter =
+                        crate::config::load_runtime::<RollingWindowStarterConfig>(&config.state_dir.join("rolling-starter.json"))?;
+                    let legacy_overrides = match crate::config::read_text_strict(&routing_overrides_path)? {
+                        Some(raw) => {
+                            let value: Value = serde_json::from_str(&raw)
+                                .with_context(|| format!("invalid legacy routing overrides: {}", routing_overrides_path.display()))?;
+                            anyhow::ensure!(
+                                value["version"].as_u64() == Some(1),
+                                "unsupported legacy routing overrides version: {}",
+                                routing_overrides_path.display()
+                            );
+                            let preferred: BTreeMap<String, String> = serde_json::from_value(value["preferred"].clone())
+                                .with_context(|| format!("invalid legacy routing overrides map: {}", routing_overrides_path.display()))?;
+                            let mut parsed = BTreeMap::new();
+                            for (lane, id) in preferred {
+                                let lane =
+                                    Lane::parse(&lane).with_context(|| format!("unknown lane in legacy routing overrides: {lane}"))?;
+                                if let Some(prev) = parsed.insert(lane, id.clone())
+                                    && prev != id
+                                {
+                                    anyhow::bail!("conflicting legacy override aliases for lane {}", lane.name());
+                                }
+                            }
+                            parsed
+                        }
+                        None => BTreeMap::new(),
+                    };
+                    (legacy_policy, legacy_starter, legacy_overrides, initial_config_revision(), None, None, true)
+                }
+            };
+        let router_instance_id = saved_instance_id.unwrap_or_else(|| format!("fleetix-proxy:{}", uuid::Uuid::new_v4()));
+        let policy = policy_override.clone().unwrap_or_else(|| startup_policy.clone()).writable();
+        let rolling_starter = starter_override.clone().unwrap_or_else(|| startup_starter.clone());
+        crate::config::validate_policy(&policy)?;
+        crate::rolling::validate(&rolling_starter)?;
+        let current_digest = effective_routing_digest(&policy, &rolling_starter, &overrides);
+        let startup_changed = saved_digest.is_some() && saved_digest.as_deref() != Some(current_digest.as_str());
+        if startup_changed {
+            config_revision = config_revision.saturating_add(1);
+        }
+        if needs_persist || startup_changed {
+            let persisted = PersistedRoutingState {
+                version: 1,
+                revision: config_revision,
+                instance_id: Some(router_instance_id.clone()),
+                policy_override: policy_override.clone(),
+                starter_override: starter_override.clone(),
+                overrides: overrides_map(&overrides),
+                effective_sha256: Some(current_digest),
+            };
+            crate::config::write_private(&routing_state_path, &serde_json::to_vec_pretty(&persisted)?, true)?;
+        }
         let mut pool = Self {
+            policy,
+            rolling_starter,
+            startup_policy,
+            startup_starter,
+            policy_override,
+            starter_override,
+            routing_state_path: Some(routing_state_path),
+            config_revision,
+            router_instance_id,
             overrides,
             routing_overrides_path: Some(routing_overrides_path),
             suppressed_credentials_path: Some(suppressed_credentials_path),
@@ -1889,6 +2228,76 @@ impl Pool {
         }
         pool.restore_cooldown_state(&config.state_dir.join(COOLDOWN_STATE_FILE), Utc::now());
         Ok(pool)
+    }
+
+    fn commit_routing_state(
+        &mut self,
+        next_policy_override: Option<RoutingPolicy>,
+        next_starter_override: Option<RollingWindowStarterConfig>,
+        next_overrides: BTreeMap<Lane, String>,
+    ) -> Result<()> {
+        let next_policy_override = next_policy_override.map(|p| p.writable());
+        let next_policy = next_policy_override.clone().unwrap_or_else(|| self.startup_policy.clone()).writable();
+        let next_starter = next_starter_override.clone().unwrap_or_else(|| self.startup_starter.clone());
+        let effective_changed =
+            self.policy.writable() != next_policy || self.rolling_starter != next_starter || self.overrides != next_overrides;
+        let slot_changed = self.policy_override != next_policy_override || self.starter_override != next_starter_override;
+        if !effective_changed && !slot_changed {
+            return Ok(());
+        }
+        let next_rev = if effective_changed { self.config_revision.saturating_add(1) } else { self.config_revision };
+        let overrides_changed = self.overrides != next_overrides;
+        if let Some(path) = &self.routing_state_path {
+            let persisted = PersistedRoutingState {
+                version: 1,
+                revision: next_rev,
+                instance_id: Some(self.router_instance_id.clone()),
+                policy_override: next_policy_override.clone(),
+                starter_override: next_starter_override.clone(),
+                overrides: overrides_map(&next_overrides),
+                effective_sha256: Some(effective_routing_digest(&next_policy, &next_starter, &next_overrides)),
+            };
+            crate::config::write_private(path, &serde_json::to_vec_pretty(&persisted)?, true)?;
+        }
+        if overrides_changed && let Some(path) = &self.routing_overrides_path {
+            let preferred = overrides_map(&next_overrides);
+            let _ = crate::config::write_private(path, &serde_json::to_vec(&json!({"version": 1, "preferred": preferred}))?, true);
+        }
+        if self.policy.strategy != next_policy.strategy {
+            self.cursors.clear();
+        }
+        self.policy = next_policy;
+        self.rolling_starter = next_starter;
+        self.overrides = next_overrides;
+        self.policy_override = next_policy_override;
+        self.starter_override = next_starter_override;
+        self.config_revision = next_rev;
+        if effective_changed {
+            self.revision += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_policy(&mut self, policy: Option<RoutingPolicy>) -> Result<()> {
+        let starter_override = self.starter_override.clone();
+        let overrides = self.overrides.clone();
+        self.commit_routing_state(policy, starter_override, overrides)
+    }
+
+    pub(crate) fn set_rolling_starter(&mut self, config: Option<RollingWindowStarterConfig>) -> Result<()> {
+        let policy_override = self.policy_override.clone();
+        let overrides = self.overrides.clone();
+        self.commit_routing_state(policy_override, config, overrides)
+    }
+
+    pub(crate) fn commit_overrides_and_policy(
+        &mut self,
+        next_overrides: BTreeMap<Lane, String>,
+        next_policy: Option<RoutingPolicy>,
+    ) -> Result<()> {
+        let policy_override = next_policy.or_else(|| self.policy_override.clone());
+        let starter_override = self.starter_override.clone();
+        self.commit_routing_state(policy_override, starter_override, next_overrides)
     }
 
     fn restore_cooldown_state(&mut self, path: &Path, now: DateTime<Utc>) {
@@ -2113,6 +2522,9 @@ impl Pool {
                     && a.base == old.base
                     && (a.lane != Lane::Google || a.project.is_none() || a.project == old.project)
                     && if a.source_fingerprint.is_some() { a.source_fingerprint == old.source_fingerprint } else { old.same_secret(&a) };
+                if !unchanged {
+                    self.rolling_touches.forget(&a.id);
+                }
                 if unchanged {
                     if a.access != old.access || a.verified_codex_identity.is_none() {
                         a.verified_codex_identity.clone_from(&old.verified_codex_identity);
@@ -2151,9 +2563,11 @@ impl Pool {
                     a.failure = old.failure;
                 } else if a.lane == Lane::Google && (a.project != old.project || a.base != old.base) {
                     a.clear_google_route_evidence();
+                    self.rolling_touches.forget(&a.id);
                 }
                 a.error_generation = old.error_generation.saturating_add(u64::from(!unchanged));
             } else {
+                self.rolling_touches.forget(&a.id);
                 a.scrub_label(&[]);
             }
             self.apply_account_settings(&mut a);
@@ -2172,15 +2586,9 @@ impl Pool {
     }
 
     pub(crate) fn set_overrides(&mut self, next: BTreeMap<Lane, String>) -> Result<()> {
-        if self.overrides != next {
-            if let Some(path) = &self.routing_overrides_path {
-                let preferred: BTreeMap<_, _> = next.iter().map(|(lane, id)| (lane.name(), id)).collect();
-                crate::config::write_private(path, &serde_json::to_vec(&json!({"version": 1, "preferred": preferred}))?, true)?;
-            }
-            self.overrides = next;
-            self.revision += 1;
-        }
-        Ok(())
+        let policy_override = self.policy_override.clone();
+        let starter_override = self.starter_override.clone();
+        self.commit_routing_state(policy_override, starter_override, next)
     }
 
     fn support_exclusion(&self, account: &Account, model: &str, required_project: Option<&str>) -> Option<&'static str> {
@@ -2198,6 +2606,108 @@ impl Pool {
 
     fn supported<'a>(&'a self, filter: &'a AccountFilter<'a>) -> impl Iterator<Item = &'a Account> {
         self.accounts.values().filter(move |a| filter.supports(self, a))
+    }
+
+    pub(crate) fn post_reset_probes(&self, filter: &AccountFilter<'_>, now: DateTime<Utc>) -> Vec<String> {
+        let target = QuotaTarget::Model(filter.model);
+        self.supported(filter)
+            .filter(|a| {
+                a.can_probe_quota()
+                    && a.windows.iter().any(|w| {
+                        window_applies(w, target)
+                            && enforces_quota(w)
+                            && w.resets_at.is_some_and(|reset| reset <= now && w.observed_at.is_some_and(|at| at < reset))
+                    })
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn reserve_live_touch_for(
+        &self,
+        filter: &AccountFilter<'_>,
+        account: &Account,
+        now: DateTime<Utc>,
+    ) -> Option<crate::rolling::TouchGuard> {
+        use crate::rolling::{self, TouchMethod};
+        let config = &self.rolling_starter;
+        if !config.enabled
+            || config.mode == RollingTouchMode::Synthetic
+            || !rolling::active_hours(config, now)
+            || filter.required_project.is_some()
+            || self.overrides.contains_key(&filter.lane)
+            || self.policy.preferred_account_id.is_some()
+            || account.api_key
+        {
+            return None;
+        }
+        let model_scope = model_cooldown_scope(filter.lane, filter.model);
+        let scope = rolling::scopes(filter.lane)
+            .iter()
+            .copied()
+            .find(|scope| *scope == model_scope.as_deref().unwrap_or(rolling::DEFAULT_SCOPE))?;
+        if !rolling::configured(config, filter.lane, scope) {
+            return None;
+        }
+        self.rolling_touches.reserve(account, scope, TouchMethod::Live, Some(chrono::TimeDelta::zero()), config, now)
+    }
+
+    pub(crate) fn pick_live_touch(
+        &self,
+        filter: &AccountFilter<'_>,
+        affinity: (Option<&str>, Option<&str>),
+        primary: &Account,
+        body_bytes: usize,
+        now: DateTime<Utc>,
+    ) -> Option<(Account, crate::rolling::TouchGuard, bool)> {
+        use crate::rolling::{self, TouchMethod};
+        let config = &self.rolling_starter;
+        if !config.enabled
+            || config.mode == RollingTouchMode::Synthetic
+            || !rolling::active_hours(config, now)
+            || filter.required_project.is_some()
+            || self.overrides.contains_key(&filter.lane)
+            || self.policy.preferred_account_id.is_some()
+            || primary.api_key
+        {
+            return None;
+        }
+        let model_scope = model_cooldown_scope(filter.lane, filter.model);
+        let scope = rolling::scopes(filter.lane)
+            .iter()
+            .copied()
+            .find(|scope| *scope == model_scope.as_deref().unwrap_or(rolling::DEFAULT_SCOPE))?;
+        if !rolling::configured(config, filter.lane, scope) {
+            return None;
+        }
+        let bound = affinity.0.and_then(|id| self.bound(filter.lane, id)).or_else(|| affinity.1.and_then(|id| self.bound(filter.lane, id)));
+        let may_borrow = bound.is_none() || body_bytes <= config.max_live_touch_body_bytes;
+        let tiered = self.policy.strategy == RouteStrategy::TierAscending;
+        let tier = tiered.then(|| primary.tier_rank());
+        let reserve = |account: &Account, borrowed| {
+            self.rolling_touches
+                .reserve(account, scope, TouchMethod::Live, Some(chrono::TimeDelta::zero()), config, now)
+                .map(|guard| (account.clone(), guard, borrowed))
+        };
+        let primary_touch = || reserve(primary, bound.is_some_and(|id| id != primary.id));
+        if bound == Some(primary.id.as_str())
+            && let Some(touch) = primary_touch()
+        {
+            return Some(touch);
+        }
+        if !may_borrow {
+            return None;
+        }
+        let candidates = || self.supported(filter).filter(|a| !a.api_key && a.id != primary.id && a.eligible(now, filter.model));
+        if let Some(touch) =
+            candidates().filter(|a| tier.is_none_or(|tier| a.tier_rank() == tier)).find_map(|a| reserve(a, bound.is_some()))
+        {
+            return Some(touch);
+        }
+        primary_touch().or_else(|| {
+            tier.filter(|_| config.touch_higher_tiers)
+                .and_then(|tier| candidates().filter(|a| a.tier_rank() > tier).find_map(|a| reserve(a, true)))
+        })
     }
 
     pub(crate) fn evaluate_model_eligibility<'a>(
@@ -2277,31 +2787,54 @@ impl Pool {
                 reasons.insert("subscriptions_only");
                 continue;
             }
-            let scopes: BTreeSet<_>;
+            let concrete_models: BTreeSet<String>;
+            let bucket_scopes: BTreeSet<String>;
             let targets = if let Some(model) = model {
                 vec![QuotaTarget::Model(model)]
             } else if !account.models.is_empty() {
                 account.models.iter().map(|m| QuotaTarget::Model(m)).collect()
             } else {
-                scopes = account
+                // R57.8 + R61.3 + R62.6: keep concrete model scopes distinct as
+                // `QuotaTarget::Model` instead of collapsing them into one `google_bucket`, while
+                // normalizing bucket/cooldown scopes separately (`target_cooldown_scope` still maps
+                // concrete Google models to their shared cooldown bucket).
+                let is_concrete_google_scope = |scope: &str| is_concrete_model_scope(&scope.to_ascii_lowercase());
+                let mut models_set = BTreeSet::new();
+                let mut buckets_set = BTreeSet::new();
+                for scope in account
                     .windows
                     .iter()
-                    .filter(|w| w.kind != QuotaWindowKind::Spend && w.unit != QuotaUnit::Credits)
-                    .filter_map(|w| w.scope_model.as_deref())
-                    .chain(account.scoped_cooldowns.iter().filter(|(_, c)| c.until > now).map(|(scope, _)| scope.as_str()))
-                    .chain(
-                        account
-                            .pending_quota
-                            .iter()
-                            .filter(|p| p.provisional.is_some_and(|c| c.until > now))
-                            .filter_map(|p| p.scope.as_deref()),
-                    )
-                    .map(|scope| if lane == Lane::Google { google_bucket(scope) } else { scope.to_owned() })
-                    .collect();
-                if scopes.is_empty() {
+                    .filter(|w| w.kind != QuotaWindowKind::Spend && !matches!(w.unit, QuotaUnit::Credits | QuotaUnit::Currency))
+                    .filter_map(window_effective_scope)
+                {
+                    if lane == Lane::Google && is_concrete_google_scope(scope) {
+                        models_set.insert(scope.to_owned());
+                    } else {
+                        buckets_set.insert(if lane == Lane::Google { google_bucket(scope) } else { scope.to_owned() });
+                    }
+                }
+                for scope in account.scoped_cooldowns.iter().filter(|(_, c)| c.until > now).map(|(scope, _)| scope.as_str()).chain(
+                    account
+                        .pending_quota
+                        .iter()
+                        .filter(|p| p.provisional.is_some_and(|c| c.until > now))
+                        .filter_map(|p| p.scope.as_deref()),
+                ) {
+                    let bucket = if lane == Lane::Google { google_bucket(scope) } else { scope.to_owned() };
+                    if !(lane == Lane::Google && models_set.iter().any(|m| google_bucket(m) == bucket)) {
+                        buckets_set.insert(bucket);
+                    }
+                }
+                concrete_models = models_set;
+                bucket_scopes = buckets_set;
+                if concrete_models.is_empty() && bucket_scopes.is_empty() {
                     vec![QuotaTarget::Model("")]
                 } else {
-                    scopes.iter().map(|scope| QuotaTarget::Bucket(lane, scope)).collect()
+                    concrete_models
+                        .iter()
+                        .map(|m| QuotaTarget::Model(m))
+                        .chain(bucket_scopes.iter().map(|scope| QuotaTarget::Bucket(lane, scope)))
+                        .collect()
                 }
             };
             let mut best_capacity = None;
@@ -2392,6 +2925,34 @@ impl Pool {
             .min()
     }
 
+    pub(crate) fn near_recovery(
+        &self,
+        filter: &AccountFilter<'_>,
+        now: DateTime<Utc>,
+        max_wait: Duration,
+    ) -> Option<(Duration, Vec<String>)> {
+        let mut earliest = None;
+        let mut recovering = Vec::new();
+        let target = QuotaTarget::Model(filter.model);
+        for account in self.supported(filter).filter(|a| !a.quarantined(now)) {
+            if account.has_unverified_quota_read(target, now) {
+                continue;
+            }
+            let Some(delay) = account
+                .quota_limited_until(now, filter.model)
+                .and_then(|at| (at - now).to_std().ok())
+                .filter(|delay| !delay.is_zero() && *delay <= max_wait)
+            else {
+                continue;
+            };
+            if earliest.is_none_or(|old| delay < old) {
+                earliest = Some(delay);
+            }
+            recovering.push(account.id.clone());
+        }
+        Some((earliest?, recovering))
+    }
+
     pub(crate) fn bounded_quota_recovery(&self, filter: &AccountFilter<'_>, now: DateTime<Utc>, witness: bool) -> Option<DateTime<Utc>> {
         let target = QuotaTarget::Model(filter.model);
         self.supported(filter)
@@ -2427,6 +2988,7 @@ impl Pool {
             .map(|a| a.id.as_str())
     }
 
+    #[cfg(test)]
     pub fn pick(
         &mut self,
         lane: Lane,
@@ -2446,7 +3008,34 @@ impl Pool {
         tried: &[String],
         now: DateTime<Utc>,
     ) -> Option<Account> {
-        self.pick_with_quota(filter, QuotaTarget::Model(filter.model), affinity, tried, now)
+        let (selected, reason) = self.pick_with_quota(filter, QuotaTarget::Model(filter.model), affinity, tried, now)?;
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let mut excluded_counts = BTreeMap::new();
+            let mut eligible_count = 0;
+            for account in self.accounts.values().filter(|a| a.lane == filter.lane) {
+                let excluded = if tried.contains(&account.id) {
+                    Some("tried")
+                } else if !filter.allows_in(self, account) {
+                    Some("account_constraints")
+                } else {
+                    self.support_exclusion(account, filter.model, filter.required_project)
+                        .or_else(|| account.quarantined(now).then_some("quarantined"))
+                        .or_else(|| account.quota_limited_until(now, filter.model).map(|_| "quota"))
+                };
+                if let Some(reason) = excluded {
+                    *excluded_counts.entry(reason).or_insert(0) += 1;
+                } else {
+                    eligible_count += 1;
+                }
+            }
+            tracing::debug!(
+                account = %selected.id, lane = filter.lane.name(), model = filter.model,
+                scope = ?model_cooldown_scope(filter.lane, filter.model),
+                tier = ?(self.policy.strategy == RouteStrategy::TierAscending).then(|| selected.tier_rank()),
+                strategy = ?self.policy.strategy, reason, eligible_count, ?excluded_counts, "pool selection",
+            );
+        }
+        Some(selected)
     }
 
     fn pick_with_quota(
@@ -2456,7 +3045,7 @@ impl Pool {
         (session, parent): (Option<&str>, Option<&str>),
         tried: &[String],
         now: DateTime<Utc>,
-    ) -> Option<Account> {
+    ) -> Option<(Account, &'static str)> {
         let lane = filter.lane;
         let preview_models: Vec<&str> = if matches!(target, QuotaTarget::GoogleGemini) {
             self.accounts
@@ -2481,7 +3070,7 @@ impl Pool {
             filter.supports_for(self, a, target) && a.eligible_for_quota(now, target, &preview_models) && !tried.contains(&a.id)
         };
         if let Some(a) = self.preferred(lane).and_then(|id| self.accounts.get(id)).filter(eligible) {
-            return Some(a.clone());
+            return Some((a.clone(), "override"));
         }
         let mut options: Vec<_> = self.accounts.values().filter(eligible).collect();
         let keys_first = self.policy.api_key_order == ApiKeyOrder::KeysFirst;
@@ -2490,8 +3079,8 @@ impl Pool {
         }
         let strategy = self.policy.strategy;
         if strategy == RouteStrategy::TierAscending {
-            let tier = options.iter().map(|a| a.capacity_multiplier()).min_by(f64::total_cmp)?;
-            options.retain(|a| a.capacity_multiplier() == tier);
+            let tier = options.iter().map(|a| a.tier_rank()).min_by(f64::total_cmp)?;
+            options.retain(|a| a.tier_rank() == tier);
         }
         let bound = |session| {
             self.bound(lane, session)
@@ -2526,7 +3115,7 @@ impl Pool {
                 .filter_map(bound)
                 .find_map(|id| scored.iter().find(|(a, _, s)| a.id == id && (s.session_left.is_none() || s.ample())))
             {
-                return Some((*a).clone());
+                return Some(((*a).clone(), "affinity"));
             }
             let mut active_max: HashMap<QuotaTarget<'_>, (Option<f64>, f64)> = HashMap::new();
             for (_, score_target, s) in &scored {
@@ -2553,12 +3142,12 @@ impl Pool {
                         .then_with(|| right.in_flight.cmp(&left.in_flight))
                         .then_with(|| b.id.cmp(&a.id))
                 })
-                .map(|(a, _, _)| a.clone());
+                .map(|(a, _, _)| (a.clone(), "strategy"));
         }
         if let Some(a) = sticky.and_then(|id| options.iter().find(|a| a.id == id))
             && (!drain_soonest || options.iter().all(|b| soonest(b).0 >= soonest(a).0))
         {
-            return Some((*a).clone());
+            return Some(((*a).clone(), "affinity"));
         }
         let first = *options.first()?;
         match strategy {
@@ -2604,10 +3193,10 @@ impl Pool {
                             false
                         }
                     })
-                    .cloned();
+                    .map(|a| (a.clone(), "strategy"));
             }
         }
-        options.first().map(|a| (*a).clone())
+        options.first().map(|a| ((*a).clone(), "strategy"))
     }
 
     pub fn preview(&self, lane: Lane) -> Option<String> {
@@ -2622,12 +3211,8 @@ impl Pool {
             ..Self::default()
         };
         let now = Utc::now();
-        if lane == Lane::Google {
-            copy.pick_with_quota(&AccountFilter::shared(lane, "", None), QuotaTarget::GoogleGemini, (None, None), &[], now)
-        } else {
-            copy.pick(lane, (None, None), "", None, &[], now)
-        }
-        .map(|a| a.id)
+        let target = if lane == Lane::Google { QuotaTarget::GoogleGemini } else { QuotaTarget::Model("") };
+        copy.pick_with_quota(&AccountFilter::shared(lane, "", None), target, (None, None), &[], now).map(|(a, _)| a.id)
     }
 
     pub fn bound(&self, lane: Lane, id: &str) -> Option<&str> {
@@ -3227,6 +3812,7 @@ pub(crate) fn add_provenance_google(pool: &mut Pool, label: &str, mut raw: Value
             && existing.set_google_project(project);
         if project_changed {
             existing.provenance_project = Some(label.to_owned());
+            pool.rolling_touches.forget(&existing.id);
         }
         if existing.email.is_none() {
             existing.email = email;

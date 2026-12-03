@@ -96,6 +96,11 @@ pub fn parse_antigravity_models_fallback(body: &Value, observed_at: DateTime<Utc
         } else if matches!(provider, Some("MODEL_PROVIDER_ANTHROPIC" | "MODEL_PROVIDER_OPENAI"))
             || id.starts_with("claude-")
             || id.starts_with("gpt-")
+            || matches!(id.as_str(), "o1" | "o3" | "o4" | "codex")
+            || id.starts_with("o1-")
+            || id.starts_with("o3-")
+            || id.starts_with("o4-")
+            || id.starts_with("codex-")
         {
             ("3p", "Claude & GPT (shared)")
         } else {

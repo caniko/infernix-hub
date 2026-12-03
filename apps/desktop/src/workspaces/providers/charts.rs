@@ -184,8 +184,47 @@ fn window_end_estimate(forecast: &QuotaForecast, left: f64, reset: DateTime<Utc>
     {
         return None;
     }
-    let end = (first.remaining_percent - rate * (reset - first.at).as_seconds_f64() / 3600.0).clamp(0.0, left.clamp(0.0, 100.0));
     let runs_out = forecast.projected_exhaustion_at.is_some_and(|at| at < reset);
+    // R61.9 + R62.10: prefer the server's exact analytical pre-reset balance (handles member
+    // bottoming-out, staggered resets, and binding longer caps even when `reset` lies beyond
+    // `horizon_hours`).
+    if forecast.projected_reset_at == Some(reset)
+        && let Some(exact) = forecast.projected_remaining_at_reset.filter(|v| v.is_finite())
+    {
+        return Some((exact.clamp(0.0, 100.0), runs_out));
+    }
+    let mut curve: Vec<(DateTime<Utc>, f64)> = forecast
+        .points
+        .iter()
+        .filter(|p| p.at >= first.at && p.remaining_percent.is_finite())
+        .map(|p| (p.at, p.remaining_percent.clamp(0.0, 100.0)))
+        .collect();
+    curve.sort_by_key(|p| p.0);
+    curve.dedup_by_key(|p| p.0);
+    let last_pre = curve.iter().rev().find(|p| p.0 < reset).copied();
+    let first_at_or_after = curve.iter().find(|p| p.0 >= reset).copied();
+    let curve_end = match (last_pre, first_at_or_after) {
+        (Some((pre_at, pre_val)), _) if reset - pre_at <= TimeDelta::seconds(1) => Some(pre_val),
+        (Some((pre_at, pre_val)), Some((post_at, post_val))) if post_val <= pre_val + 1e-6 => {
+            let span = (post_at - pre_at).as_seconds_f64();
+            if span > 0.0 {
+                let frac = (reset - pre_at).as_seconds_f64() / span;
+                Some(pre_val + (post_val - pre_val) * frac)
+            } else {
+                Some(pre_val)
+            }
+        }
+        _ => None,
+    };
+    let end = match curve_end {
+        Some(v) => v,
+        // R62.10: for a legacy multi-member pool forecast whose `reset` lies beyond `points` with
+        // no analytical `projected_remaining_at_reset`, do not extrapolate through unseen member
+        // exhaustion; single-account forecasts can still use linear fallback.
+        None if forecast.account_id.is_none() && first_at_or_after.is_none() => return None,
+        None => first.remaining_percent - rate * (reset - first.at).as_seconds_f64() / 3600.0,
+    }
+    .clamp(0.0, 100.0);
     Some((end, runs_out))
 }
 
@@ -226,7 +265,7 @@ pub(super) fn Meter(
                             class: if risk { "quota-hatch bad" } else { "quota-hatch" } }
                     }
                 }
-                rect { x: "{end}", y: "2", width: "{width - end}", height: "6", fill: "url(#{hatch})", class: "quota-projected-end" }
+                rect { x: "{end.min(width)}", y: "2", width: "{(width - end).max(0.0)}", height: "6", fill: "url(#{hatch})", class: "quota-projected-end" }
             }
             if let (Some(pace), Some(label)) = (pace, &pace_label) {
                 {
@@ -264,7 +303,7 @@ impl TimeBounds {
         (at - self.start).as_seconds_f64() / (self.end - self.start).as_seconds_f64().max(1e-6)
     }
 
-    fn contains(self, at: DateTime<Utc>) -> bool {
+    pub(super) fn contains(self, at: DateTime<Utc>) -> bool {
         (self.start..=self.end).contains(&at)
     }
 
@@ -682,39 +721,59 @@ fn same_forecast_run(a: &Reading, b: &Reading) -> bool {
     a.reset == b.reset && b.left - a.left <= 20.0
 }
 
+pub(super) fn forecast_scope_key(forecast: &QuotaForecast) -> String {
+    if let Some(sk) = forecast.scope_key.as_deref() {
+        return sk.to_owned();
+    }
+    quota_scope_key(forecast.scope_model.as_deref(), QuotaWindowKind::Custom, "")
+}
+
 fn quota_series(
     samples: &[QuotaSample],
     forecasts: &[QuotaForecast],
     names: &BTreeMap<String, String>,
     history: TimeBounds,
 ) -> Vec<QuotaSeries> {
-    let mut groups = BTreeMap::<QuotaSeriesKey, Vec<Reading>>::new();
+    let mut groups = BTreeMap::<QuotaSeriesKey, (Option<String>, Vec<Reading>)>::new();
     for row in samples {
         if history.contains(row.observed_at)
             && !row.stale
             && row.observation_state == QuotaObservationState::Measured
             && let (Some(left), _) = quota_values(row.observation_state, row.remaining_percent, row.used_percent)
         {
-            groups.entry((row.account_id.clone(), row.scope_model.clone())).or_default().push(Reading {
-                at: row.observed_at,
-                left,
-                reset: row.resets_at,
-            });
+            let scope_key = quota_scope_key(row.scope_model.as_deref(), row.kind, &row.label);
+            let key_scope = (!scope_key.is_empty()).then_some(scope_key);
+            let display_scope = row
+                .scope_model
+                .as_deref()
+                .map(trim_quota_scope)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (row.kind == QuotaWindowKind::ModelScoped).then(|| trim_quota_scope(&row.label)).filter(|s| !s.is_empty()))
+                .map(str::to_owned);
+            let entry = groups.entry((row.account_id.clone(), key_scope)).or_insert_with(|| (display_scope.clone(), Vec::new()));
+            if entry.0.is_none() {
+                entry.0 = display_scope;
+            }
+            entry.1.push(Reading { at: row.observed_at, left, reset: row.resets_at });
         }
     }
     for forecast in forecasts {
         if let Some(account) = &forecast.account_id {
-            groups.entry((account.clone(), forecast.scope_model.clone())).or_default();
+            let scope_key = forecast_scope_key(forecast);
+            let key_scope = (!scope_key.is_empty()).then_some(scope_key);
+            let display_scope =
+                forecast.scope_model.clone().or_else(|| key_scope.as_deref().and_then(|sk| sk.strip_prefix("~L:")).map(str::to_owned));
+            groups.entry((account.clone(), key_scope)).or_insert_with(|| (display_scope, Vec::new()));
         }
     }
     let show_model = groups.keys().map(|(_, model)| model).collect::<BTreeSet<_>>().len() > 1;
     let mut series: Vec<_> = groups
         .into_iter()
-        .map(|(key, mut points)| {
+        .map(|(key, (display_scope, mut points))| {
             points.sort_by_key(|p| p.at);
-            let (account, model) = &key;
+            let (account, _) = &key;
             let name = names.get(account).unwrap_or(account);
-            let label = if show_model { format!("{name} · {}", model.as_deref().unwrap_or("Unscoped")) } else { name.clone() };
+            let label = if show_model { format!("{name} · {}", display_scope.as_deref().unwrap_or("Unscoped")) } else { name.clone() };
             let reset = points.last().and_then(|p| p.reset);
             QuotaSeries {
                 key,
@@ -751,12 +810,29 @@ pub(super) fn QuotaHistoryChart(
 ) -> Element {
     let as_of = scope.history.end;
     let full = TimeBounds { start: scope.history.start, end: scope.forecast_until.unwrap_or(as_of) };
-    let mut series = quota_series(&samples, &forecasts, &names, scope.history);
+    // R61.10: when a concrete `window_key` is selected, restrict both samples and forecasts to
+    // that window so removed/unscoped windows (e.g. `5h` and `weekly`) never merge into one trace.
+    let scoped_samples: Vec<QuotaSample>;
+    let samples_ref: &[QuotaSample] = if window_key.is_empty() {
+        &samples
+    } else {
+        scoped_samples = samples.iter().filter(|s| s.window_key == window_key).cloned().collect();
+        &scoped_samples
+    };
+    let scoped_forecasts: Vec<QuotaForecast>;
+    let forecasts_ref: &[QuotaForecast] = if window_key.is_empty() {
+        &forecasts
+    } else {
+        scoped_forecasts = forecasts.iter().filter(|f| f.window_key == window_key).cloned().collect();
+        &scoped_forecasts
+    };
+    let mut series = quota_series(samples_ref, forecasts_ref, &names, scope.history);
     for series in &mut series {
+        let series_scope = series.key.1.as_deref().unwrap_or("");
         if let Some(window) = current
             .iter()
             .find(|a| a.id == series.key.0)
-            .and_then(|a| a.windows.iter().find(|w| w.window_key == window_key && w.scope_model == series.key.1))
+            .and_then(|a| a.windows.iter().find(|w| w.window_key == window_key && quota_window_scope_key(w) == series_scope))
             && let Some(at) = window.observed_at.filter(|at| *at <= as_of)
             && let Some(left) = quota_values(window.observation_state, window.remaining_percent, window.used_percent).0
             && series.latest.is_none_or(|r| r.at <= at)
@@ -765,7 +841,9 @@ pub(super) fn QuotaHistoryChart(
             series.next_reset = window.resets_at.filter(|at| *at > as_of);
             series.resets.extend(window.resets_at);
         }
-        if let Some(f) = forecasts.iter().find(|f| f.account_id.as_ref() == Some(&series.key.0) && f.scope_model == series.key.1) {
+        if let Some(f) =
+            forecasts_ref.iter().find(|f| f.account_id.as_ref() == Some(&series.key.0) && forecast_scope_key(f) == series_scope)
+        {
             series.exhaustion = f.projected_exhaustion_at.filter(|at| series.next_reset.is_some_and(|reset| *at < reset));
             series.forecast = f
                 .points
@@ -1174,11 +1252,13 @@ pub(super) struct UnifiedPoolPoint {
 pub(super) struct UnifiedPoolSeries {
     pub window_key: String,
     pub scope_model: Option<String>,
+    pub scope_key: String,
     pub label: String,
     pub pill_label: String,
     pub is_weekly: bool,
     pub color_index: usize,
     pub points: Vec<UnifiedPoolPoint>,
+    pub gap_times: Vec<DateTime<Utc>>,
     pub forecast: Option<QuotaForecast>,
     pub current_remaining_percent: Option<f64>,
     pub remaining_capacity_units: Option<f64>,
@@ -1211,6 +1291,7 @@ pub(super) struct TierSplitData {
     pub total_capacity_units: f64,
     pub bands: Vec<TierBand>,
     pub total_points: Vec<(DateTime<Utc>, f64)>,
+    pub gap_times: Vec<DateTime<Utc>>,
     pub forecast_units: Vec<(DateTime<Utc>, f64)>,
     pub next_reset_at: Option<DateTime<Utc>>,
 }
@@ -1223,9 +1304,21 @@ fn tidy_capacity(units: f64) -> String {
     format!("{units:.2}").trim_end_matches('0').trim_end_matches('.').into()
 }
 
-fn eligible_accounts(report: &ProviderQuotaReport) -> impl Iterator<Item = &ModelAccount> {
-    let enabled = report.accounts.iter().any(|a| a.enabled);
-    report.accounts.iter().filter(move |a| !enabled || a.enabled)
+fn eligible_accounts(report: &ProviderQuotaReport) -> Vec<&ModelAccount> {
+    // R56.8: match backend `compute_pools` eligibility — enabled accounts only, deduplicated by
+    // `credential_fingerprint` (never falling back to disabled accounts or double-counting shared
+    // entitlements).
+    let mut seen_fp = BTreeSet::new();
+    let mut out = Vec::new();
+    for account in report.accounts.iter().filter(|a| a.enabled) {
+        if let Some(fp) = &account.credential_fingerprint
+            && !seen_fp.insert(fp.as_str())
+        {
+            continue;
+        }
+        out.push(account);
+    }
+    out
 }
 
 fn tier_groups(report: &ProviderQuotaReport) -> BTreeMap<i64, Vec<&ModelAccount>> {
@@ -1236,19 +1329,19 @@ fn tier_groups(report: &ProviderQuotaReport) -> BTreeMap<i64, Vec<&ModelAccount>
     groups
 }
 
-fn matching_pool<'a>(report: &'a ProviderQuotaReport, key: &str, model: Option<&str>) -> Option<&'a PoolWindowSummary> {
-    report.pools.iter().find(|p| p.window_key == key && p.scope_model.as_deref() == model)
+fn matching_pool<'a>(report: &'a ProviderQuotaReport, key: &str, scope_key: &str) -> Option<&'a PoolWindowSummary> {
+    report.pools.iter().find(|p| p.window_key == key && quota_scope_key(p.scope_model.as_deref(), p.kind, &p.label) == scope_key)
 }
 
 fn pool_forecast<'a>(
     report: &'a ProviderQuotaReport,
     pool: Option<&'a PoolWindowSummary>,
     key: &str,
-    model: Option<&str>,
+    scope_key: &str,
 ) -> Option<&'a QuotaForecast> {
     pool.and_then(|p| p.forecast.as_ref())
         .filter(|f| f.account_id.is_none())
-        .or_else(|| report.forecasts.iter().find(|f| f.account_id.is_none() && f.window_key == key && f.scope_model.as_deref() == model))
+        .or_else(|| report.forecasts.iter().find(|f| f.account_id.is_none() && f.window_key == key && forecast_scope_key(f) == scope_key))
 }
 
 fn projection_points(forecast: Option<&QuotaForecast>, now: DateTime<Utc>, scale: f64) -> Vec<(DateTime<Utc>, f64)> {
@@ -1271,20 +1364,30 @@ fn pool_reading_is_fresh(observed: DateTime<Utc>, reset: Option<DateTime<Utc>>, 
     at - observed <= POOL_READING_MAX_AGE && reset.is_none_or(|reset| at - reset <= POOL_RESET_GRACE)
 }
 
-fn pool_readings<'a>(report: &'a ProviderQuotaReport, key: &str, model: Option<&str>) -> BTreeMap<&'a str, Vec<Reading>> {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PoolSamplePoint {
+    at: DateTime<Utc>,
+    left: Option<f64>,
+    reset: Option<DateTime<Utc>>,
+}
+
+fn pool_readings<'a>(report: &'a ProviderQuotaReport, key: &str, scope_key: &str) -> BTreeMap<&'a str, Vec<PoolSamplePoint>> {
     let mut readings = BTreeMap::<_, Vec<_>>::new();
     for row in &report.samples {
         if row.window_key == key
-            && row.scope_model.as_deref() == model
+            && quota_scope_key(row.scope_model.as_deref(), row.kind, &row.label) == scope_key
             && row.observed_at <= report.as_of
-            && !row.stale
-            && row.observation_state == QuotaObservationState::Measured
-            && let (Some(left), _) = quota_values(row.observation_state, row.remaining_percent, row.used_percent)
         {
-            readings.entry(row.account_id.as_str()).or_default().push(Reading {
+            // R57.7 + R58.9: record non-measured/unavailable or non-percent samples as `left: None`
+            // sentinels so they break forward carry of earlier measured percent values.
+            let measured_left = (row.unit == QuotaUnit::Percent && !row.stale && row.observation_state == QuotaObservationState::Measured)
+                .then(|| quota_values(row.observation_state, row.remaining_percent, row.used_percent).0)
+                .flatten()
+                .map(|left| left.clamp(0.0, 100.0));
+            readings.entry(row.account_id.as_str()).or_default().push(PoolSamplePoint {
                 at: row.observed_at,
-                left: left.clamp(0.0, 100.0),
-                reset: row.resets_at,
+                left: measured_left,
+                reset: measured_left.and(row.resets_at),
             });
         }
     }
@@ -1294,128 +1397,248 @@ fn pool_readings<'a>(report: &'a ProviderQuotaReport, key: &str, model: Option<&
     readings
 }
 
-fn pool_latest(points: &[Reading], at: DateTime<Utc>) -> Option<Reading> {
+fn has_gap_between(gap_times: &[DateTime<Utc>], start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    let idx = gap_times.partition_point(|&g| g <= start);
+    gap_times.get(idx).is_some_and(|&g| g <= end)
+}
+
+fn had_prior_measured_before(points: &[PoolSamplePoint], at: DateTime<Utc>) -> bool {
+    let Some(idx) = points.partition_point(|p| p.at < at).checked_sub(1) else {
+        return false;
+    };
+    points[idx].left.is_some()
+}
+
+fn pool_latest(points: &[PoolSamplePoint], at: DateTime<Utc>) -> Option<Reading> {
     let point = *points.get(points.partition_point(|p| p.at <= at).checked_sub(1)?)?;
-    (point.at == at || pool_reading_is_fresh(point.at, point.reset, at)).then_some(point)
+    let left = point.left?;
+    (point.at == at || pool_reading_is_fresh(point.at, point.reset, at)).then_some(Reading { at: point.at, left, reset: point.reset })
 }
 
 pub(super) fn build_unified_pool_series(report: &ProviderQuotaReport) -> Vec<UnifiedPoolSeries> {
     let mut windows = Vec::new();
     let mut seen = BTreeSet::new();
     for pool in &report.pools {
-        if seen.insert((pool.window_key.as_str(), pool.scope_model.as_deref())) {
-            windows.push((pool.window_key.as_str(), pool.scope_model.as_deref(), pool.label.as_str(), pool.kind, Some(pool)));
+        let sk = quota_scope_key(pool.scope_model.as_deref(), pool.kind, &pool.label);
+        if seen.insert((pool.window_key.as_str(), sk.clone())) {
+            windows.push((pool.window_key.as_str(), pool.scope_model.as_deref(), sk, pool.label.as_str(), pool.kind, Some(pool)));
         }
     }
-    if windows.is_empty() {
-        for row in &report.samples {
-            if seen.insert((row.window_key.as_str(), row.scope_model.as_deref())) {
-                windows.push((row.window_key.as_str(), row.scope_model.as_deref(), row.label.as_str(), row.kind, None));
-            }
+    // R60.14: always include historical percent windows from `report.samples` (not only when all
+    // live pools are empty) so a removed window like `5h` remains visible in history alongside a
+    // surviving live `weekly` pool.
+    for row in &report.samples {
+        if row.unit != QuotaUnit::Percent {
+            continue;
+        }
+        let sk = quota_scope_key(row.scope_model.as_deref(), row.kind, &row.label);
+        if seen.insert((row.window_key.as_str(), sk.clone())) {
+            windows.push((row.window_key.as_str(), row.scope_model.as_deref(), sk, row.label.as_str(), row.kind, None));
         }
     }
-    windows.sort_by_key(|(_, model, _, kind, _)| model.is_some() || !matches!(kind, QuotaWindowKind::Session | QuotaWindowKind::Weekly));
-    let eligible: BTreeSet<_> = eligible_accounts(report).map(|account| account.id.as_str()).collect();
+    windows.sort_by_key(|(_, model, _, _, kind, _)| model.is_some() || !matches!(kind, QuotaWindowKind::Session | QuotaWindowKind::Weekly));
+    let eligible_list = eligible_accounts(report);
+    let eligible: BTreeSet<_> = eligible_list.iter().map(|account| account.id.as_str()).collect();
     let weights: BTreeMap<_, _> = report.accounts.iter().map(|account| (account.id.as_str(), tier_weight(account))).collect();
-    windows
-        .into_iter()
-        .enumerate()
-        .map(|(color_index, (key, model, label, kind, pool))| {
-            let mut readings = pool_readings(report, key, model);
-            if !eligible.is_empty() {
-                readings.retain(|account, _| eligible.contains(account));
-            }
-            let aggregate = |at| {
-                let mut total = 0.0;
-                let mut remaining = 0.0;
-                let mut resets_at = None;
-                for (account, points) in &readings {
-                    if let Some(point) = pool_latest(points, at) {
-                        let weight = weights.get(account).copied().unwrap_or(1.0);
-                        total += weight;
-                        remaining += weight * (point.left / 100.0);
-                        if let Some(reset) = point.reset.filter(|&reset| reset > at) {
-                            resets_at = Some(resets_at.map_or(reset, |other: DateTime<Utc>| other.min(reset)));
-                        }
+    let mut series_out = Vec::new();
+    for (key, model, scope_key, label, kind, pool) in windows {
+        let mut readings = pool_readings(report, key, &scope_key);
+        if !report.accounts.is_empty() {
+            readings.retain(|account, _| eligible.contains(account));
+        }
+        let aggregate = |at| {
+            let mut total = 0.0;
+            let mut remaining = 0.0;
+            let mut resets_at = None;
+            for (account, points) in &readings {
+                if let Some(point) = pool_latest(points, at) {
+                    let weight = weights.get(account).copied().unwrap_or(1.0);
+                    total += weight;
+                    remaining += weight * (point.left / 100.0);
+                    if let Some(reset) = point.reset.filter(|&reset| reset > at) {
+                        resets_at = Some(resets_at.map_or(reset, |other: DateTime<Utc>| other.min(reset)));
                     }
                 }
-                (total > 0.0 && total.is_finite()).then_some(UnifiedPoolPoint {
-                    at,
-                    remaining_percent: remaining / total * 100.0,
-                    remaining_capacity_units: Some(remaining),
-                    total_capacity_units: Some(total),
-                    resets_at,
-                })
-            };
-            let mut points: Vec<_> =
-                readings.values().flatten().map(|point| point.at).collect::<BTreeSet<_>>().into_iter().filter_map(aggregate).collect();
-            let live_history = aggregate(report.as_of);
-            let live_summary = pool.and_then(|p| {
-                Some(UnifiedPoolPoint {
-                    at: report.as_of,
-                    remaining_percent: quota_values(QuotaObservationState::Measured, p.weighted_remaining_percent, p.weighted_used_percent)
-                        .0?
-                        .clamp(0.0, 100.0),
-                    remaining_capacity_units: p.remaining_capacity_units.filter(|v| v.is_finite() && *v >= 0.0),
-                    total_capacity_units: p.total_capacity_units.filter(|v| v.is_finite() && *v > 0.0),
-                    resets_at: p.next_reset_at,
-                })
-            });
-            if points.is_empty() {
-                points.extend(live_summary.clone());
             }
-            let current = live_summary.or(live_history);
-            let scope_label = |label: &str| model.map_or_else(|| label.to_string(), |model| format!("{label} · {model}"));
-            UnifiedPoolSeries {
-                window_key: key.into(),
-                scope_model: model.map(str::to_owned),
-                label: scope_label(if label.trim().is_empty() { key } else { label.trim() }),
-                pill_label: scope_label(&compact_window_pill_label(label, key)),
-                is_weekly: kind == QuotaWindowKind::Weekly || key.contains("weekly"),
-                color_index,
-                points,
-                forecast: pool_forecast(report, pool, key, model).cloned(),
-                current_remaining_percent: current.as_ref().map(|p| p.remaining_percent),
-                remaining_capacity_units: current.as_ref().and_then(|p| p.remaining_capacity_units),
-                total_capacity_units: current.as_ref().and_then(|p| p.total_capacity_units),
-                next_reset_at: pool.and_then(|p| p.next_reset_at).or_else(|| current.and_then(|p| p.resets_at)),
+            (total > 0.0 && total.is_finite()).then_some(UnifiedPoolPoint {
+                at,
+                remaining_percent: remaining / total * 100.0,
+                remaining_capacity_units: Some(remaining),
+                total_capacity_units: Some(total),
+                resets_at,
+            })
+        };
+        // R58.8 + R59.8 + R60.12: include measured timestamps AND partial-unavailability transition
+        // timestamps (whenever an account with a prior measured reading transitions to unavailable
+        // while other accounts remain live, even if the prior reading is >4h old) in `points`, and
+        // retain timestamps where no eligible account is observed as explicit `gap_times` markers.
+        let mut measured_times = BTreeSet::new();
+        let mut sentinel_times = BTreeSet::new();
+        for acct_points in readings.values() {
+            for point in acct_points {
+                if point.left.is_some() {
+                    measured_times.insert(point.at);
+                } else {
+                    sentinel_times.insert(point.at);
+                    if had_prior_measured_before(acct_points, point.at) {
+                        measured_times.insert(point.at);
+                    }
+                }
             }
-        })
-        .collect()
+        }
+        let mut points: Vec<_> = measured_times.iter().copied().filter_map(aggregate).collect();
+        let gap_times: Vec<_> = sentinel_times.into_iter().filter(|&at| aggregate(at).is_none()).collect();
+        let live_history = aggregate(report.as_of);
+        let live_summary = pool.and_then(|p| {
+            Some(UnifiedPoolPoint {
+                at: report.as_of,
+                remaining_percent: quota_values(QuotaObservationState::Measured, p.weighted_remaining_percent, p.weighted_used_percent)
+                    .0?
+                    .clamp(0.0, 100.0),
+                remaining_capacity_units: p.remaining_capacity_units.filter(|v| v.is_finite() && *v >= 0.0),
+                total_capacity_units: p.total_capacity_units.filter(|v| v.is_finite() && *v > 0.0),
+                resets_at: p.next_reset_at,
+            })
+        });
+        if points.is_empty() {
+            points.extend(live_summary.clone());
+        }
+        if pool.is_none() && points.is_empty() && gap_times.is_empty() {
+            continue;
+        }
+        // R57.7 + R58.9: never override an authoritative empty backend pool summary, an empty
+        // account roster, or an account roster whose current windows have no live percent
+        // snapshot (e.g. replaced by currency-only windows) with stale historical samples.
+        let mut has_live_percent_window = false;
+        let mut live_future_reset: Option<DateTime<Utc>> = None;
+        for account in &eligible_list {
+            for w in &account.windows {
+                if w.window_key == key
+                    && quota_window_scope_key(w) == scope_key
+                    && w.unit == QuotaUnit::Percent
+                    && matches!(w.observation_state, QuotaObservationState::Measured | QuotaObservationState::StaleLastGood)
+                    && effective_remaining_percent_at(w, &account.windows, report.as_of).is_some()
+                {
+                    has_live_percent_window = true;
+                    if let Some(r) = w.resets_at.filter(|&at| at > report.as_of) {
+                        live_future_reset = Some(live_future_reset.map_or(r, |prev| prev.min(r)));
+                    }
+                }
+            }
+        }
+        let current = if pool.is_some() {
+            live_summary
+        } else if has_live_percent_window {
+            live_history
+        } else {
+            None
+        };
+        let scope_label = |label: &str| model.map_or_else(|| label.to_string(), |model| format!("{label} · {model}"));
+        let forecast = pool_forecast(report, pool, key, &scope_key).cloned();
+        let color_index = series_out.len();
+        series_out.push(UnifiedPoolSeries {
+            window_key: key.into(),
+            scope_model: model.map(str::to_owned),
+            scope_key,
+            label: scope_label(if label.trim().is_empty() { key } else { label.trim() }),
+            pill_label: scope_label(&compact_window_pill_label(label, key)),
+            is_weekly: kind == QuotaWindowKind::Weekly || key.contains("weekly"),
+            color_index,
+            points,
+            gap_times,
+            forecast,
+            current_remaining_percent: current.as_ref().map(|p| p.remaining_percent),
+            remaining_capacity_units: current.as_ref().and_then(|p| p.remaining_capacity_units),
+            total_capacity_units: current.as_ref().and_then(|p| p.total_capacity_units),
+            // R61.8: ignore expired `pool.next_reset_at` (`<= as_of`) so a past reset never hides
+            // a live upcoming reset on another account.
+            next_reset_at: pool
+                .and_then(|p| p.next_reset_at)
+                .filter(|&at| at > report.as_of)
+                .or(live_future_reset)
+                .or_else(|| current.and_then(|p| p.resets_at).filter(|&at| at > report.as_of)),
+        });
+    }
+    series_out
 }
 
 pub(super) fn build_tier_split_series(report: &ProviderQuotaReport, window_key: &str, scope_model: Option<&str>) -> Option<TierSplitData> {
+    let scope_key = quota_scope_key(scope_model, QuotaWindowKind::Custom, "");
+    build_tier_split_series_by_key(report, window_key, &scope_key)
+}
+
+fn build_tier_split_series_by_key(report: &ProviderQuotaReport, window_key: &str, scope_key: &str) -> Option<TierSplitData> {
     let groups = tier_groups(report);
     if groups.len() < 2 {
         return None;
     }
-    let pool = matching_pool(report, window_key, scope_model);
-    let mut readings = pool_readings(report, window_key, scope_model);
+    let pool = matching_pool(report, window_key, scope_key);
+    let mut readings = pool_readings(report, window_key, scope_key);
     let accounts: BTreeSet<_> = groups.values().flatten().map(|a| a.id.as_str()).collect();
     readings.retain(|account, _| accounts.contains(account));
-    if readings.is_empty() {
-        for account in groups.values().flatten() {
-            if let Some(window) = account.windows.iter().find(|w| w.window_key == window_key && w.scope_model.as_deref() == scope_model)
-                && !window.stale
-                && window.observation_state == QuotaObservationState::Measured
-                && window.observed_at.is_none_or(|at| at <= report.as_of && pool_reading_is_fresh(at, window.resets_at, report.as_of))
-                && window.resets_at.is_none_or(|at| report.as_of - at <= POOL_RESET_GRACE)
-                && let Some(left) = quota_values(window.observation_state, window.remaining_percent, window.used_percent).0
+    // R58.7 + R59.10: when live window inventories are present on the roster (or the backend pool
+    // explicitly reports zero included accounts / omits the pool), `report.as_of` MUST use
+    // `effective_remaining_percent_at` from each account's current windows and treat missing
+    // windows as absent (`None`) rather than resurrecting removed windows from historical samples.
+    let roster_has_windows = groups.values().flatten().any(|a| !a.windows.is_empty()) || pool.is_none_or(|p| p.included_accounts == 0);
+    let mut current_effective_now: BTreeMap<&str, Option<f64>> = BTreeMap::new();
+    let mut live_resets_now: Vec<DateTime<Utc>> = Vec::new();
+    for account in groups.values().flatten() {
+        if let Some(window) = account.windows.iter().find(|w| w.window_key == window_key && quota_window_scope_key(w) == scope_key) {
+            let eff = (window.unit == QuotaUnit::Percent
+                && matches!(window.observation_state, QuotaObservationState::Measured | QuotaObservationState::StaleLastGood)
+                && window.observed_at.is_none_or(|at| at <= report.as_of))
+            .then(|| effective_remaining_percent_at(window, &account.windows, report.as_of))
+            .flatten()
+            .map(|left| left.clamp(0.0, 100.0));
+            if eff.is_some()
+                && let Some(reset) = window.resets_at.filter(|&at| at > report.as_of)
             {
-                readings
-                    .insert(account.id.as_str(), vec![Reading { at: report.as_of, left: left.clamp(0.0, 100.0), reset: window.resets_at }]);
+                live_resets_now.push(reset);
+            }
+            current_effective_now.insert(account.id.as_str(), eff);
+        } else if roster_has_windows {
+            current_effective_now.insert(account.id.as_str(), None);
+        }
+    }
+    let tier_left_at = |account: &ModelAccount, at: DateTime<Utc>| -> Option<f64> {
+        if at == report.as_of
+            && let Some(&override_val) = current_effective_now.get(account.id.as_str())
+        {
+            return override_val;
+        }
+        readings.get(account.id.as_str()).and_then(|pts| pool_latest(pts, at)).map(|p| p.left)
+    };
+    let observed_capacity_at_now: f64 =
+        groups.values().flatten().filter(|a| tier_left_at(a, report.as_of).is_some()).map(|a| tier_weight(a)).sum();
+    let has_observed_now = observed_capacity_at_now.is_finite() && observed_capacity_at_now > 0.0;
+    let mut measured_times = BTreeSet::new();
+    let mut sentinel_times = BTreeSet::new();
+    for acct_points in readings.values() {
+        for point in acct_points {
+            if point.left.is_some() {
+                measured_times.insert(point.at);
+            } else {
+                sentinel_times.insert(point.at);
+                if had_prior_measured_before(acct_points, point.at) {
+                    measured_times.insert(point.at);
+                }
             }
         }
     }
-    let observed_capacity_at_now: f64 = groups
-        .values()
-        .flatten()
-        .filter(|a| readings.get(a.id.as_str()).and_then(|pts| pool_latest(pts, report.as_of)).is_some())
-        .map(|a| tier_weight(a))
-        .sum();
-    let has_observed_now = observed_capacity_at_now.is_finite() && observed_capacity_at_now > 0.0;
-    let times: BTreeSet<_> = readings.values().flatten().map(|point| point.at).chain(has_observed_now.then_some(report.as_of)).collect();
-    let mut total_points: Vec<_> = times.into_iter().map(|at| (at, 0.0)).collect();
+    if has_observed_now {
+        measured_times.insert(report.as_of);
+    }
+    let mut total_points: Vec<_> = measured_times
+        .into_iter()
+        .filter(|&at| groups.values().flatten().any(|a| tier_left_at(a, at).is_some()))
+        .map(|at| (at, 0.0))
+        .collect();
+    if !has_observed_now && roster_has_windows && !total_points.is_empty() {
+        sentinel_times.insert(report.as_of);
+    }
+    let gap_times: Vec<_> =
+        sentinel_times.into_iter().filter(|&at| !groups.values().flatten().any(|a| tier_left_at(a, at).is_some())).collect();
     let mut bands = Vec::new();
     for (color_index, (key, accounts)) in groups.into_iter().rev().enumerate() {
         let multiplier = key as f64 / 100.0;
@@ -1428,9 +1651,9 @@ pub(super) fn build_tier_split_series(report: &ProviderQuotaReport, window_key: 
                 let y0 = *total;
                 let mut observed = false;
                 for a in &accounts {
-                    if let Some(point) = readings.get(a.id.as_str()).and_then(|pts| pool_latest(pts, *at)) {
+                    if let Some(left) = tier_left_at(a, *at) {
                         observed = true;
-                        *total += tier_weight(a) * (point.left / 100.0);
+                        *total += tier_weight(a) * (left / 100.0);
                     }
                 }
                 TierBandPoint { at: *at, y0, y1: *total, observed }
@@ -1454,9 +1677,9 @@ pub(super) fn build_tier_split_series(report: &ProviderQuotaReport, window_key: 
     } else {
         pool.and_then(|p| p.total_capacity_units).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(total_capacity_units)
     };
-    let mut forecast_units = projection_points(pool_forecast(report, pool, window_key, scope_model), report.as_of, forecast_scale);
+    let mut forecast_units = projection_points(pool_forecast(report, pool, window_key, scope_key), report.as_of, forecast_scale);
     if has_observed_now && forecast_units.last().is_some_and(|p| p.0 > report.as_of) {
-        // Join the weighted projection to the chart's measured tier total at NOW.
+        // Join the weighted projection to the chart's effective observed tier total at NOW.
         let observed_now = total_points[total_points.len() - 1];
         if forecast_units[0].0 == report.as_of {
             forecast_units[0] = observed_now;
@@ -1464,13 +1687,24 @@ pub(super) fn build_tier_split_series(report: &ProviderQuotaReport, window_key: 
             forecast_units.insert(0, observed_now);
         }
     }
-    let next_reset_at = pool
-        .and_then(|p| p.next_reset_at)
-        .or_else(|| readings.values().filter_map(|points| pool_latest(points, report.as_of)?.reset.filter(|&at| at > report.as_of)).min());
+    // R60.13 + R61.8: when live window inventories exist on the roster, derive `next_reset_at`
+    // strictly from upcoming live pool/window resets (`> as_of`) rather than an expired pool
+    // reset or a removed window's historical reset.
+    let next_reset_at = pool.and_then(|p| p.next_reset_at).filter(|&at| at > report.as_of).or_else(|| {
+        if roster_has_windows {
+            live_resets_now.into_iter().min()
+        } else {
+            readings.values().filter_map(|points| pool_latest(points, report.as_of)?.reset.filter(|&at| at > report.as_of)).min()
+        }
+    });
     let label = pool
         .map(|p| p.label.as_str())
         .or_else(|| {
-            report.samples.iter().find(|p| p.window_key == window_key && p.scope_model.as_deref() == scope_model).map(|p| p.label.as_str())
+            report
+                .samples
+                .iter()
+                .find(|p| p.window_key == window_key && quota_scope_key(p.scope_model.as_deref(), p.kind, &p.label) == scope_key)
+                .map(|p| p.label.as_str())
         })
         .unwrap_or(window_key);
     Some(TierSplitData {
@@ -1479,6 +1713,7 @@ pub(super) fn build_tier_split_series(report: &ProviderQuotaReport, window_key: 
         total_capacity_units,
         bands,
         total_points,
+        gap_times,
         forecast_units,
         next_reset_at,
     })
@@ -1507,9 +1742,43 @@ fn svg_points(points: impl IntoIterator<Item = (f64, f64)>) -> String {
     out
 }
 
-fn observed_pool_point(points: &[UnifiedPoolPoint], at: DateTime<Utc>) -> Option<&UnifiedPoolPoint> {
+fn observed_pool_point<'a>(points: &'a [UnifiedPoolPoint], gap_times: &[DateTime<Utc>], at: DateTime<Utc>) -> Option<&'a UnifiedPoolPoint> {
     let point = points.get(points.partition_point(|p| p.at <= at).checked_sub(1)?)?;
-    (point.at == at || pool_reading_is_fresh(point.at, point.resets_at, at)).then_some(point)
+    (point.at == at || (pool_reading_is_fresh(point.at, point.resets_at, at) && !has_gap_between(gap_times, point.at, at))).then_some(point)
+}
+
+/// R59.9: collect scrubbable timestamps for either the tier-split or unified pool chart,
+/// including explicit unavailable `gap_times` so pointer hover and keyboard navigation can inspect
+/// gaps without snapping to a measured neighbor.
+fn unified_pool_scrub_times<'a>(
+    split: Option<&TierSplitData>,
+    visible: impl Iterator<Item = &'a UnifiedPoolSeries>,
+    forecasts: &BTreeMap<usize, Vec<(DateTime<Utc>, f64)>>,
+    now: DateTime<Utc>,
+    projection: bool,
+    reset_mark: Option<DateTime<Utc>>,
+) -> (Vec<DateTime<Utc>>, Vec<DateTime<Utc>>) {
+    let mut plotted_times = BTreeSet::new();
+    let mut scrub_times = BTreeSet::new();
+    if let Some(tier) = split {
+        plotted_times.extend(tier.total_points.iter().map(|p| p.0));
+        if projection {
+            plotted_times.extend(tier.forecast_units.iter().map(|p| p.0));
+        }
+        scrub_times.extend(plotted_times.iter().copied());
+        scrub_times.extend(tier.gap_times.iter().copied());
+    } else {
+        for s in visible {
+            plotted_times.extend(s.points.iter().map(|p| p.at));
+            plotted_times.extend(s.current_remaining_percent.map(|_| now));
+            scrub_times.extend(s.gap_times.iter().copied());
+        }
+        plotted_times.extend(forecasts.values().flatten().map(|p| p.0));
+        scrub_times.extend(plotted_times.iter().copied());
+    }
+    plotted_times.extend(reset_mark);
+    scrub_times.extend(reset_mark);
+    (scrub_times.into_iter().collect(), plotted_times.into_iter().collect())
 }
 
 fn remaining_text(pct: Option<f64>, remaining: Option<f64>, total: Option<f64>) -> String {
@@ -1528,20 +1797,20 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
         let total: f64 = groups.values().flatten().map(|a| tier_weight(a)).sum();
         (groups.len() > 1 && total.is_finite()).then_some(total)
     }));
-    let mut selected = use_signal(|| None::<QuotaSeriesKey>);
+    let mut selected = use_signal(|| None::<(String, String)>);
     let mut split_mode = use_signal(|| false);
     let scrub = use_time_scrub();
     let measure = use_time_plot_measure();
     let clip_id = use_hook(|| format!("unified-pool-{}", Uuid::new_v4().simple()));
     let series = series.read();
-    let primary = series.first().map(|s| (s.window_key.clone(), s.scope_model.clone()));
+    let primary = series.first().map(|s| (s.window_key.clone(), s.scope_key.clone()));
     let selected_key = selected();
-    let focused = selected_key.as_ref().and_then(|(key, model)| series.iter().find(|s| s.window_key == *key && s.scope_model == *model));
+    let focused = selected_key.as_ref().and_then(|(key, sk)| series.iter().find(|s| s.window_key == *key && s.scope_key == *sk));
     let has_focused = focused.is_some();
-    let tier_key = focused.filter(|_| split_mode()).map(|s| (s.window_key.clone(), s.scope_model.clone()));
+    let tier_key = focused.filter(|_| split_mode()).map(|s| (s.window_key.clone(), s.scope_key.clone()));
     let split = use_memo(use_reactive((&report, &tier_key), |(report, key)| {
-        let (window, model) = key?;
-        build_tier_split_series(&report, &window, model.as_deref())
+        let (window, scope_key) = key?;
+        build_tier_split_series_by_key(&report, &window, &scope_key)
     }));
     let split = split.read();
     let visible = || series.iter().filter(|s| focused.is_none_or(|window| window.color_index == s.color_index));
@@ -1563,19 +1832,13 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
     let view = scrub.bounds(full);
     let reset = split.as_ref().and_then(|tier| tier.next_reset_at).or_else(|| focused.and_then(|s| s.next_reset_at));
     let reset_mark = reset.filter(|at| future_end.is_some_and(|end| *at >= now && *at <= end));
-    let mut visible_times = if let Some(tier) = split.as_ref() {
-        tier.total_points.iter().map(|p| p.0).chain(tier.forecast_units.iter().filter(|_| projection).map(|p| p.0)).collect::<BTreeSet<_>>()
-    } else {
-        visible()
-            .flat_map(|s| s.points.iter().map(|p| p.at).chain(s.current_remaining_percent.map(|_| now)))
-            .chain(forecasts.values().flatten().map(|p| p.0))
-            .collect()
-    };
-    visible_times.extend(reset_mark);
-    let sorted: Rc<Vec<_>> = Rc::new(visible_times.into_iter().collect());
+    let (scrub_vec, plotted_vec) = unified_pool_scrub_times(split.as_ref(), visible(), &forecasts, now, projection, reset_mark);
+    let sorted: Rc<Vec<_>> = Rc::new(scrub_vec);
     let keyboard_times = sorted.clone();
     let active = scrub.active().filter(|at| view.contains(*at));
-    let latest_tier = split.as_ref().and_then(|tier| tier.total_points.last()).filter(|p| full.contains(p.0));
+    let latest_tier = split
+        .as_ref()
+        .and_then(|tier| tier.total_points.last().filter(|p| full.contains(p.0) && tier.gap_times.last().is_none_or(|&g| g <= p.0)));
     let at = active.or_else(|| latest_tier.map(|p| p.0)).unwrap_or(now);
     let timestamp = at.format("%b %d %H:%M UTC");
     let width = (measure.width)().max(100.0);
@@ -1592,7 +1855,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
         } else if at == now {
             (s.current_remaining_percent, s.remaining_capacity_units, s.total_capacity_units)
         } else {
-            observed_pool_point(&s.points, at)
+            observed_pool_point(&s.points, &s.gap_times, at)
                 .map_or((None, None, None), |p| (Some(p.remaining_percent), p.remaining_capacity_units, p.total_capacity_units))
         }
     };
@@ -1612,8 +1875,8 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                 div { class: "segmented", role: "group", aria_label: "Quota window",
                     button { class: "seg-btn", aria_pressed: focused.is_none(),
                         onclick: move |_| { selected.set(None); split_mode.set(false); scrub.reset(); }, "All" }
-                    for (s, window_key) in series.iter().map(|s| (s, (s.window_key.clone(), s.scope_model.clone()))) {
-                        button { key: "{s.window_key:?}:{s.scope_model:?}", class: "seg-btn",
+                    for (s, window_key) in series.iter().map(|s| (s, (s.window_key.clone(), s.scope_key.clone()))) {
+                        button { key: "{s.window_key:?}:{s.scope_key:?}", class: "seg-btn",
                             aria_pressed: focused.is_some_and(|window| window.color_index == s.color_index), title: "{s.label}",
                             onclick: move |_| { selected.set(Some(window_key.clone())); scrub.reset(); }, "{s.pill_label}"
                         }
@@ -1651,6 +1914,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                             }
                         } else if let Some(i) = tier.total_points.partition_point(|p| p.0 <= at).checked_sub(1)
                             && at - tier.total_points[i].0 <= POOL_READING_MAX_AGE
+                            && !has_gap_between(&tier.gap_times, tier.total_points[i].0, at)
                         {
                             {tier.bands.iter().map(|band| {
                                 let point = band.points[i];
@@ -1666,7 +1930,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                         }
                     } else {
                         for (s, (value, remaining, total)) in visible().map(|s| (s, reading(s))) {
-                            span { key: "{s.window_key:?}:{s.scope_model:?}", class: "mono",
+                            span { key: "{s.window_key:?}:{s.scope_key:?}", class: "mono",
                                 "{s.pill_label}: {remaining_text(value, remaining, total)}"
                             }
                         }
@@ -1675,7 +1939,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                 }
                 if view != full { button { class: "filter-chip", onclick: move |_| scrub.reset(), "Reset zoom" } }
             }
-            if full.timestamps(&sorted).is_empty() { p { class: "form-help", "No measured pool quota for this range." } }
+            if full.timestamps(&plotted_vec).is_empty() { p { class: "form-help", "No measured pool quota for this range." } }
             div { class: "quota-plot-surface", tabindex: "0", role: "group",
                 aria_label: "Pool quota timeline. Left and right arrows inspect; plus or minus zooms; zero or Escape resets.",
                 onkeydown: move |e| scrub.key(e, full, &keyboard_times),
@@ -1702,7 +1966,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                     }
                     g { clip_path: "url(#{clip_id})", pointer_events: "none",
                         if let Some(tier) = split.as_ref() {
-                            {tier.total_points.chunk_by(|a, b| b.0 - a.0 <= POOL_READING_MAX_AGE).map(|run| {
+                            {tier.total_points.chunk_by(|a, b| b.0 - a.0 <= POOL_READING_MAX_AGE && !has_gap_between(&tier.gap_times, a.0, b.0)).map(|run| {
                                 let start = tier.total_points.partition_point(|p| p.0 < run[0].0);
                                 rsx! {
                                     g { key: "{run[0].0}",
@@ -1733,8 +1997,8 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                                 let weight = if single { 2.5 } else if s.is_weekly { 2.4 } else { 1.7 };
                                 let opacity = if single || s.is_weekly { 1.0 } else { 0.8 };
                                 rsx! {
-                                    g { key: "{s.window_key:?}:{s.scope_model:?}",
-                                        {s.points.chunk_by(|a, b| pool_reading_is_fresh(a.at, a.resets_at, b.at)).map(|run| {
+                                    g { key: "{s.window_key:?}:{s.scope_key:?}",
+                                        {s.points.chunk_by(|a, b| pool_reading_is_fresh(a.at, a.resets_at, b.at) && !has_gap_between(&s.gap_times, a.at, b.at)).map(|run| {
                                             let points = svg_points(run.iter().map(|p| (x(p.at), y(p.remaining_percent))));
                                             let fill = format!("{points} {},{} {},{}", x(run[run.len() - 1].at), plot.bottom, x(run[0].at), plot.bottom);
                                             rsx! {
@@ -1783,7 +2047,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                             }
                         } else {
                             for (s, value) in visible().filter_map(|s| Some((s, reading(s).0?))) {
-                                circle { key: "{s.window_key:?}:{s.scope_model:?}", cx: "{x(at)}", cy: "{y(value)}",
+                                circle { key: "{s.window_key:?}:{s.scope_key:?}", cx: "{x(at)}", cy: "{y(value)}",
                                     r: "4", fill: QuotaSeries::color(s.color_index, s.color_index == 0),
                                     stroke: "var(--panel)", stroke_width: "1.5", pointer_events: "none" }
                             }
@@ -1810,7 +2074,7 @@ pub(super) fn UnifiedPoolQuotaChart(report: ProviderQuotaReport, mut range_hours
                     span { "Observed tier capacity only" }
                 } else {
                     for s in visible() {
-                        span { key: "{s.window_key:?}:{s.scope_model:?}", class: "chart-legend-item", style: "--chart-accent: {QuotaSeries::color(s.color_index, s.color_index == 0)}",
+                        span { key: "{s.window_key:?}:{s.scope_key:?}", class: "chart-legend-item", style: "--chart-accent: {QuotaSeries::color(s.color_index, s.color_index == 0)}",
                             span { class: "chart-swatch", aria_hidden: "true" } "{s.label} · {remaining_text(s.current_remaining_percent, None, None)}"
                         }
                     }
@@ -2843,9 +3107,12 @@ mod tests {
             window_key: "gemini-weekly".into(),
             account_id: None,
             scope_model: None,
+            scope_key: None,
             drain_pct_per_hour: 1.0,
             projected_exhaustion_at: None,
             resets_before_exhaustion: false,
+            projected_reset_at: None,
+            projected_remaining_at_reset: None,
             lookback_hours: 6,
             horizon_hours: 12,
             points: vec![
@@ -2887,9 +3154,12 @@ mod tests {
             window_key: "gemini-weekly".into(),
             account_id: None,
             scope_model: None,
+            scope_key: None,
             drain_pct_per_hour: 0.0,
             projected_exhaustion_at: None,
             resets_before_exhaustion: false,
+            projected_reset_at: None,
+            projected_remaining_at_reset: None,
             lookback_hours: 6,
             horizon_hours: 12,
             points: [report.as_of, projected]
@@ -2963,9 +3233,12 @@ mod tests {
                     window_key: window.into(),
                     account_id: None,
                     scope_model: None,
+                    scope_key: None,
                     drain_pct_per_hour: 20.0,
                     projected_exhaustion_at: None,
                     resets_before_exhaustion: false,
+                    projected_reset_at: None,
+                    projected_remaining_at_reset: None,
                     lookback_hours: 6,
                     horizon_hours: hours as u32,
                     points: vec![
@@ -3338,9 +3611,12 @@ mod tests {
             window_key: "weekly".into(),
             account_id: Some("a".into()),
             scope_model: Some("opus".into()),
+            scope_key: None,
             drain_pct_per_hour: 10.0,
             projected_exhaustion_at: Some(at + TimeDelta::hours(5)),
             resets_before_exhaustion: true,
+            projected_reset_at: None,
+            projected_remaining_at_reset: None,
             lookback_hours: 6,
             horizon_hours: 12,
             points: vec![point(at, left), point(at + TimeDelta::hours(1), left - 10.0), point(at + TimeDelta::hours(12), 95.0)],
@@ -3621,5 +3897,635 @@ mod tests {
         assert!(rendered.contains("Normal band"));
         assert!(rendered.contains("Tue 00:00 · Outside selected window"));
         assert!(rendered.contains("Mon 00:00 · N/A · no input tokens"));
+    }
+
+    #[test]
+    fn r54_unified_pool_series_keeps_distinct_legacy_model_scoped_labels_separate() {
+        let now = DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z").unwrap().with_timezone(&Utc);
+        let t1 = now - TimeDelta::minutes(5);
+        let mut report = unified_report();
+        report.as_of = now;
+        report.pools = vec![
+            PoolWindowSummary {
+                provider_id: "ag".into(),
+                window_key: "model_cap".into(),
+                scope_model: None,
+                label: "Model A".into(),
+                kind: QuotaWindowKind::ModelScoped,
+                eligible_accounts: 1,
+                included_accounts: 1,
+                weighted_used_percent: Some(20.0),
+                weighted_remaining_percent: Some(80.0),
+                remaining_capacity_units: Some(0.8),
+                total_capacity_units: Some(1.0),
+                capacity_basis: "equal_entitlements".into(),
+                next_reset_at: None,
+                window_seconds: None,
+                forecast: None,
+                is_estimate: true,
+            },
+            PoolWindowSummary {
+                provider_id: "ag".into(),
+                window_key: "model_cap".into(),
+                scope_model: None,
+                label: "Model B".into(),
+                kind: QuotaWindowKind::ModelScoped,
+                eligible_accounts: 1,
+                included_accounts: 1,
+                weighted_used_percent: Some(25.0),
+                weighted_remaining_percent: Some(75.0),
+                remaining_capacity_units: Some(0.75),
+                total_capacity_units: Some(1.0),
+                capacity_basis: "equal_entitlements".into(),
+                next_reset_at: None,
+                window_seconds: None,
+                forecast: None,
+                is_estimate: true,
+            },
+        ];
+        report.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "provider_id": "ag", "account_id": report.accounts[0].id, "window_key": "model_cap",
+                "scope_model": null, "label": "Model A", "kind": "model_scoped", "unit": "percent",
+                "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "unknown",
+                "observation_state": "measured", "observed_at": t1, "recorded_at": t1, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "provider_id": "ag", "account_id": report.accounts[0].id, "window_key": "model_cap",
+                "scope_model": null, "label": "Model B", "kind": "model_scoped", "unit": "percent",
+                "used_percent": 25.0, "remaining_percent": 75.0, "cadence": "unknown", "status": "unknown",
+                "observation_state": "measured", "observed_at": t1, "recorded_at": t1, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let series = build_unified_pool_series(&report);
+        assert_eq!(series.len(), 2, "R54.10: legacy ModelScoped A and B must produce two distinct unified pool series");
+        assert_eq!(series[0].label, "Model A");
+        assert_eq!(series[1].label, "Model B");
+        assert_eq!(series[0].points[0].remaining_percent, 80.0, "R54.10: Model A history must not include Model B samples");
+        assert_eq!(series[1].points[0].remaining_percent, 75.0, "R54.10: Model B history must not include Model A samples");
+    }
+
+    #[test]
+    fn r56_8_desktop_pool_history_deduplicates_fingerprints_and_never_falls_back_to_disabled() {
+        let mut report = unified_report();
+        // Give two enabled 1× Pro accounts the same credential_fingerprint so only one counts!
+        report.accounts[1].credential_fingerprint = Some("shared-fp".into());
+        report.accounts[2].credential_fingerprint = Some("shared-fp".into());
+        report.accounts[2].enabled = true;
+        let t1 = report.as_of;
+        report.samples.push(
+            serde_json::from_value(serde_json::json!({
+                "id": 99, "provider_id": "antigravity", "account_id": report.accounts[2].id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 0.0, "remaining_percent": 100.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t1, "recorded_at": t1, "stale": false
+            }))
+            .unwrap(),
+        );
+        let series = build_unified_pool_series(&report);
+        let latest_pt = series[0].points.last().expect("latest point");
+        // Ultra (20× @ 25% = 5.0) + one Pro (1× @ 50% = 0.5) = 5.5 / 21.0 (NOT 6.5 / 22.0)!
+        assert_eq!(latest_pt.total_capacity_units, Some(21.0), "R56.8: duplicate fingerprint must not double-count capacity");
+        assert_eq!(latest_pt.remaining_capacity_units, Some(5.5));
+        let split = build_tier_split_series(&report, "gemini-weekly", None).expect("tier split");
+        assert_eq!(split.total_capacity_units, 21.0, "R56.8: tier split must deduplicate shared fingerprints");
+
+        // Now disable ALL accounts -> pool history must have 0 points (never fall back to disabled)!
+        for a in &mut report.accounts {
+            a.enabled = false;
+        }
+        let disabled_series = build_unified_pool_series(&report);
+        assert!(
+            disabled_series[0].points.is_empty(),
+            "R56.8: all-disabled roster must yield empty pool history, got {:?}",
+            disabled_series[0].points
+        );
+        assert!(build_tier_split_series(&report, "gemini-weekly", None).is_none());
+    }
+
+    #[test]
+    fn r57_7_unavailable_reading_and_empty_backend_summary_do_not_present_historical_capacity_as_current() {
+        let mut report = unified_report();
+        // Keep only one enabled account: measured at t1, then Unavailable at as_of, while backend
+        // reports included_accounts = 0 with None weighted percentages.
+        let t1 = report.as_of - TimeDelta::minutes(10);
+        let acct_id = report.accounts[0].id.clone();
+        report.accounts.truncate(1);
+        report.pools.truncate(1);
+        report.pools[0].included_accounts = 0;
+        report.pools[0].weighted_remaining_percent = None;
+        report.pools[0].weighted_used_percent = None;
+        report.pools[0].remaining_capacity_units = None;
+        report.pools[0].total_capacity_units = None;
+        report.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "provider_id": "antigravity", "account_id": acct_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t1, "recorded_at": t1, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "provider_id": "antigravity", "account_id": acct_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": null, "remaining_percent": null, "cadence": "unknown", "status": "unknown",
+                "observation_state": "unavailable", "observed_at": report.as_of, "recorded_at": report.as_of, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let series = build_unified_pool_series(&report);
+        assert_eq!(series[0].points.len(), 1, "R57.7: historical t1 point is preserved");
+        assert_eq!(series[0].current_remaining_percent, None, "R57.7: authoritative empty pool summary must stay None");
+
+        // Empty roster after last account is pruned: historical points stay, current capacity is None.
+        report.accounts.clear();
+        report.pools.clear();
+        report.samples.truncate(1);
+        let empty_roster = build_unified_pool_series(&report);
+        assert_eq!(empty_roster[0].points.len(), 1, "R57.7: historical sample remains visible on chart");
+        assert_eq!(empty_roster[0].current_remaining_percent, None, "R57.7: pruned empty roster must not show current capacity");
+    }
+
+    #[test]
+    fn r58_7_8_9_desktop_tier_split_gaps_and_currency_only_windows() {
+        // R58.7: 20x Ultra has full `3p-5h` (100%) capped by exhausted `3p-weekly` (0%), while 1x
+        // Pro has 50% on both. Tier split at NOW must use effective constrained capacity (0.5x,
+        // NOT 20.5x) and preserve backend forecast continuity at `forecast_units[0]`!
+        let mut r7 = unified_report();
+        let now = r7.as_of;
+        let t_prev = now - TimeDelta::minutes(10);
+        let future_wk = now + TimeDelta::hours(10);
+        let future_5h = now + TimeDelta::hours(4);
+        r7.accounts[0].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "3p-5h", "label": "3p 5h", "kind": "session", "unit": "percent", "used_percent": 0.0, "remaining_percent": 100.0, "resets_at": future_5h, "window_duration_mins": 300, "observation_state": "measured", "observed_at": now},
+            {"window_key": "3p-weekly", "label": "3p Weekly", "kind": "weekly", "unit": "percent", "used_percent": 100.0, "remaining_percent": 0.0, "resets_at": future_wk, "window_duration_mins": 10080, "observation_state": "measured", "observed_at": now}
+        ]))
+        .unwrap();
+        r7.accounts[1].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "3p-5h", "label": "3p 5h", "kind": "session", "unit": "percent", "used_percent": 50.0, "remaining_percent": 50.0, "resets_at": future_wk, "window_duration_mins": 300, "observation_state": "measured", "observed_at": now},
+            {"window_key": "3p-weekly", "label": "3p Weekly", "kind": "weekly", "unit": "percent", "used_percent": 50.0, "remaining_percent": 50.0, "resets_at": future_wk, "window_duration_mins": 10080, "observation_state": "measured", "observed_at": now}
+        ]))
+        .unwrap();
+        r7.accounts[2].enabled = false;
+        r7.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "provider_id": "antigravity", "account_id": r7.accounts[0].id, "window_key": "3p-5h",
+                "scope_model": null, "label": "3p 5h", "kind": "session", "unit": "percent",
+                "used_percent": 0.0, "remaining_percent": 100.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_prev, "recorded_at": t_prev, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "provider_id": "antigravity", "account_id": r7.accounts[1].id, "window_key": "3p-5h",
+                "scope_model": null, "label": "3p 5h", "kind": "session", "unit": "percent",
+                "used_percent": 50.0, "remaining_percent": 50.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_prev, "recorded_at": t_prev, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let eff_pct = 0.5 / 21.0 * 100.0;
+        let projected = now + TimeDelta::hours(2);
+        r7.forecasts = vec![QuotaForecast {
+            window_key: "3p-5h".into(),
+            account_id: None,
+            scope_model: None,
+            scope_key: Some(String::new()),
+            drain_pct_per_hour: 0.0,
+            projected_exhaustion_at: None,
+            resets_before_exhaustion: true,
+            projected_reset_at: None,
+            projected_remaining_at_reset: None,
+            lookback_hours: 6,
+            horizon_hours: 12,
+            points: vec![
+                ForecastPoint { at: now, used_percent: 100.0 - eff_pct, remaining_percent: eff_pct },
+                ForecastPoint { at: projected, used_percent: 100.0 - eff_pct, remaining_percent: eff_pct },
+            ],
+            is_estimate: true,
+        }];
+        let split = build_tier_split_series(&r7, "3p-5h", None).expect("tier split");
+        let now_pt = split.total_points.last().expect("NOW point");
+        assert_eq!(now_pt.0, now);
+        assert!((now_pt.1 - 0.5).abs() < 1e-6, "R58.7: NOW tier total must be effective 0.5x (not raw 20.5x), got {}", now_pt.1);
+        assert!(
+            (split.forecast_units[0].1 - 0.5).abs() < 1e-6,
+            "R58.7: forecast_units[0] must stay 0.5x instead of jumping to raw 20.5x, got {:?}",
+            split.forecast_units
+        );
+
+        // R58.8: `80% -> unavailable -> 70%` 10 minutes apart MUST NOT bridge into one polyline
+        // run and `observed_pool_point` MUST return `None` during the unavailable interval!
+        let mut r8 = unified_report();
+        let acct_id = r8.accounts[0].id.clone();
+        r8.accounts.truncate(1);
+        r8.pools.truncate(1);
+        let g0 = r8.as_of - TimeDelta::minutes(10);
+        let g_unavail = r8.as_of - TimeDelta::minutes(5);
+        let g1 = r8.as_of;
+        r8.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 10, "provider_id": "antigravity", "account_id": acct_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": g0, "recorded_at": g0, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 11, "provider_id": "antigravity", "account_id": acct_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": null, "remaining_percent": null, "cadence": "unknown", "status": "unknown",
+                "observation_state": "unavailable", "observed_at": g_unavail, "recorded_at": g_unavail, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 12, "provider_id": "antigravity", "account_id": acct_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 30.0, "remaining_percent": 70.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": g1, "recorded_at": g1, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let s8 = build_unified_pool_series(&r8);
+        assert_eq!(s8[0].gap_times, vec![g_unavail], "R58.8: unavailable timestamp must be preserved as a gap marker");
+        let runs: Vec<_> = s8[0]
+            .points
+            .chunk_by(|a, b| pool_reading_is_fresh(a.at, a.resets_at, b.at) && !has_gap_between(&s8[0].gap_times, a.at, b.at))
+            .collect();
+        assert_eq!(runs.len(), 2, "R58.8: unavailable gap must split 80% and 70% into two disjoint polyline runs");
+        assert!(
+            observed_pool_point(&s8[0].points, &s8[0].gap_times, g_unavail).is_none()
+                && observed_pool_point(&s8[0].points, &s8[0].gap_times, g_unavail + TimeDelta::minutes(2)).is_none(),
+            "R58.8: scrub readout must return None during unavailable gap"
+        );
+        assert_eq!(observed_pool_point(&s8[0].points, &s8[0].gap_times, g0).map(|p| p.remaining_percent), Some(80.0));
+        assert_eq!(observed_pool_point(&s8[0].points, &s8[0].gap_times, g1).map(|p| p.remaining_percent), Some(70.0));
+
+        // R58.9: enabled account whose current window is currency-only (`pools` empty) with prior
+        // percent samples must NOT resurrect stale historical percent as `current_remaining_percent`!
+        let mut r9 = unified_report();
+        let acct9 = r9.accounts[0].id.clone();
+        r9.accounts.truncate(1);
+        r9.accounts[0].windows = serde_json::from_value(serde_json::json!([{
+            "window_key": "extra_usage", "label": "Extra usage", "kind": "spend", "unit": "currency",
+            "used_amount": 12.0, "limit_amount": 50.0, "currency": "USD", "observation_state": "measured", "observed_at": r9.as_of
+        }]))
+        .unwrap();
+        r9.pools.clear();
+        r9.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 20, "provider_id": "claude", "account_id": acct9, "window_key": "extra_usage",
+                "scope_model": null, "label": "Extra usage", "kind": "custom", "unit": "percent",
+                "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": r9.as_of - TimeDelta::minutes(5), "recorded_at": r9.as_of - TimeDelta::minutes(5), "stale": false
+            }))
+            .unwrap(),
+        ];
+        let s9 = build_unified_pool_series(&r9);
+        assert_eq!(s9[0].points.len(), 1, "R58.9: prior percent sample stays visible in history");
+        assert_eq!(
+            s9[0].current_remaining_percent, None,
+            "R58.9: currency-only current account with empty pools must not present prior percent as live capacity"
+        );
+    }
+
+    #[test]
+    fn r59_8_9_10_desktop_partial_unavail_gap_scrub_and_removed_window() {
+        // R59.8: Equal-weight A (100%) and B (0%) -> pool 50% at t0. When ONLY A goes Unavailable
+        // at t1, the pool MUST drop to 0% at t1 (and tier split drops A's contribution at t1)!
+        let mut r8 = unified_report();
+        r8.accounts.truncate(2);
+        r8.accounts[0].tier_multiplier = Some(1.0);
+        r8.accounts[1].tier_multiplier = Some(1.0);
+        let a_id = r8.accounts[0].id.clone();
+        let b_id = r8.accounts[1].id.clone();
+        let t0 = r8.as_of - TimeDelta::minutes(10);
+        let t1 = r8.as_of - TimeDelta::minutes(5);
+        r8.pools.truncate(1);
+        r8.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "provider_id": "antigravity", "account_id": a_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 0.0, "remaining_percent": 100.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t0, "recorded_at": t0, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "provider_id": "antigravity", "account_id": b_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 100.0, "remaining_percent": 0.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t0, "recorded_at": t0, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 3, "provider_id": "antigravity", "account_id": a_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": null, "remaining_percent": null, "cadence": "unknown", "status": "unknown",
+                "observation_state": "unavailable", "observed_at": t1, "recorded_at": t1, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let s8 = build_unified_pool_series(&r8);
+        assert_eq!(s8[0].points.len(), 2, "R59.8: partial unavailability transition must emit a point at t1");
+        assert_eq!(s8[0].points[0].remaining_percent, 50.0);
+        assert_eq!(s8[0].points[1].at, t1);
+        assert_eq!(s8[0].points[1].remaining_percent, 0.0, "R59.8: pool must drop from 50% to 0% when A goes unavailable");
+
+        // R59.9: `unified_pool_scrub_times` MUST include `gap_times` so hovering or keyboard
+        // navigation can land on explicit unavailable gaps instead of snapping to measured neighbors.
+        let mut r9 = unified_report();
+        let a9 = r9.accounts[0].id.clone();
+        r9.accounts.truncate(1);
+        r9.pools.truncate(1);
+        let g0 = r9.as_of - TimeDelta::minutes(10);
+        let g_gap = r9.as_of - TimeDelta::minutes(5);
+        let g1 = r9.as_of;
+        r9.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 10, "provider_id": "antigravity", "account_id": a9, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": g0, "recorded_at": g0, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 11, "provider_id": "antigravity", "account_id": a9, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": null, "remaining_percent": null, "cadence": "unknown", "status": "unknown",
+                "observation_state": "unavailable", "observed_at": g_gap, "recorded_at": g_gap, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 12, "provider_id": "antigravity", "account_id": a9, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 30.0, "remaining_percent": 70.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": g1, "recorded_at": g1, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let s9 = build_unified_pool_series(&r9);
+        let (scrub_times, _plotted) = unified_pool_scrub_times(None, s9.iter(), &BTreeMap::new(), r9.as_of, false, None);
+        assert!(scrub_times.contains(&g_gap), "R59.9: scrub timeline must include gap timestamp {g_gap:?}, got {scrub_times:?}");
+
+        // R59.10: Tier NOW must NOT resurrect a removed `5h` window from historical samples when
+        // the roster carries live windows and that account no longer has `5h`.
+        let mut r10 = unified_report();
+        let now10 = r10.as_of;
+        let t_prev = now10 - TimeDelta::minutes(5);
+        // Ultra (20x) had a `5h` sample 5m ago, but its live inventory only has `weekly` now (`5h` removed!).
+        r10.accounts[0].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "weekly", "label": "Weekly", "kind": "weekly", "unit": "percent", "used_percent": 10.0, "remaining_percent": 90.0, "observation_state": "measured", "observed_at": now10}
+        ]))
+        .unwrap();
+        // Pro (1x) still has live `5h` at 50%.
+        r10.accounts[1].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "5h", "label": "5h", "kind": "session", "unit": "percent", "used_percent": 50.0, "remaining_percent": 50.0, "observation_state": "measured", "observed_at": now10}
+        ]))
+        .unwrap();
+        r10.accounts[2].enabled = false;
+        r10.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 20, "provider_id": "antigravity", "account_id": r10.accounts[0].id, "window_key": "5h",
+                "scope_model": null, "label": "5h", "kind": "session", "unit": "percent",
+                "used_percent": 0.0, "remaining_percent": 100.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_prev, "recorded_at": t_prev, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 21, "provider_id": "antigravity", "account_id": r10.accounts[1].id, "window_key": "5h",
+                "scope_model": null, "label": "5h", "kind": "session", "unit": "percent",
+                "used_percent": 50.0, "remaining_percent": 50.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_prev, "recorded_at": t_prev, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let split10 = build_tier_split_series(&r10, "5h", None).expect("tier split");
+        let now_pt = split10.total_points.last().expect("NOW point");
+        assert_eq!(now_pt.0, now10);
+        assert!(
+            (now_pt.1 - 0.5).abs() < 1e-6,
+            "R59.10: removed 5h window on 20x Ultra must NOT be resurrected at NOW (expected 0.5x, got {})",
+            now_pt.1
+        );
+        assert!(!split10.bands[0].points.last().unwrap().observed, "R59.10: Ultra band must be unobserved at NOW");
+    }
+
+    #[test]
+    fn r60_12_13_14_desktop_stale_partial_unavail_removed_reset_and_history_series() {
+        // R60.12: A reports 100% at 00:00, B reports 0% at 03:59 (plotted pool = 50%), then A
+        // reports Unavailable at 04:01 (>4h after 00:00). The chart MUST drop to 0% at 04:01!
+        let mut r12 = unified_report();
+        r12.accounts.truncate(2);
+        r12.accounts[0].tier_multiplier = Some(1.0);
+        r12.accounts[1].tier_multiplier = Some(1.0);
+        let a_id = r12.accounts[0].id.clone();
+        let b_id = r12.accounts[1].id.clone();
+        let base = DateTime::UNIX_EPOCH + TimeDelta::days(1);
+        let t_a = base;
+        let t_b = base + TimeDelta::minutes(239); // 03:59
+        let t_unavail = base + TimeDelta::minutes(241); // 04:01 (>4h after t_a)
+        r12.as_of = t_unavail;
+        r12.pools.truncate(1);
+        r12.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "provider_id": "antigravity", "account_id": a_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 0.0, "remaining_percent": 100.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_a, "recorded_at": t_a, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 2, "provider_id": "antigravity", "account_id": b_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": 100.0, "remaining_percent": 0.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_b, "recorded_at": t_b, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 3, "provider_id": "antigravity", "account_id": a_id, "window_key": "gemini-weekly",
+                "scope_model": null, "label": "Gemini Weekly", "kind": "weekly", "unit": "percent",
+                "used_percent": null, "remaining_percent": null, "cadence": "unknown", "status": "unknown",
+                "observation_state": "unavailable", "observed_at": t_unavail, "recorded_at": t_unavail, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let s12 = build_unified_pool_series(&r12);
+        let last_pt = s12[0].points.last().expect("04:01 point");
+        assert_eq!(last_pt.at, t_unavail, "R60.12: 04:01 transition must emit a point even when A's prior sample is >4h old");
+        assert_eq!(last_pt.remaining_percent, 0.0, "R60.12: pool must drop from 50% to 0% at 04:01");
+
+        // R60.13: removed 5h window with future `resets_at` must NOT supply `next_reset_at` on
+        // tier split when surviving live 5h has `resets_at = None`!
+        let mut r13 = unified_report();
+        let now13 = r13.as_of;
+        let t_prev = now13 - TimeDelta::minutes(5);
+        let removed_reset = now13 + TimeDelta::hours(2);
+        r13.accounts[0].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "weekly", "label": "Weekly", "kind": "weekly", "unit": "percent", "used_percent": 10.0, "remaining_percent": 90.0, "observation_state": "measured", "observed_at": now13}
+        ]))
+        .unwrap();
+        r13.accounts[1].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "5h", "label": "5h", "kind": "session", "unit": "percent", "used_percent": 50.0, "remaining_percent": 50.0, "resets_at": null, "observation_state": "measured", "observed_at": now13}
+        ]))
+        .unwrap();
+        r13.accounts[2].enabled = false;
+        r13.pools.clear();
+        r13.samples = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": 10, "provider_id": "antigravity", "account_id": r13.accounts[0].id, "window_key": "5h",
+                "scope_model": null, "label": "5h", "kind": "session", "unit": "percent",
+                "used_percent": 0.0, "remaining_percent": 100.0, "resets_at": removed_reset, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_prev, "recorded_at": t_prev, "stale": false
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": 11, "provider_id": "antigravity", "account_id": r13.accounts[1].id, "window_key": "5h",
+                "scope_model": null, "label": "5h", "kind": "session", "unit": "percent",
+                "used_percent": 50.0, "remaining_percent": 50.0, "resets_at": null, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": t_prev, "recorded_at": t_prev, "stale": false
+            }))
+            .unwrap(),
+        ];
+        let split13 = build_tier_split_series(&r13, "5h", None).expect("tier split");
+        assert_eq!(split13.next_reset_at, None, "R60.13: removed 5h window's historical reset must not leak into next_reset_at");
+
+        // R60.14: when `gemini-weekly` remains live in `report.pools` while `5h` was removed from
+        // `report.pools`, historical `5h` samples MUST still appear as a history series (with
+        // `current_remaining_percent == None`)!
+        let mut r14 = unified_report();
+        r14.pools.truncate(1); // Only `gemini-weekly` is live!
+        r14.samples.push(
+            serde_json::from_value(serde_json::json!({
+                "id": 99, "provider_id": "fixture", "account_id": r14.accounts[0].id, "window_key": "5h",
+                "scope_model": null, "label": "5h", "kind": "session", "unit": "percent",
+                "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "allowed",
+                "observation_state": "measured", "observed_at": r14.as_of - TimeDelta::minutes(5), "recorded_at": r14.as_of - TimeDelta::minutes(5), "stale": false
+            }))
+            .unwrap(),
+        );
+        let s14 = build_unified_pool_series(&r14);
+        let hist_5h =
+            s14.iter().find(|s| s.window_key == "5h").expect("R60.14: removed 5h must remain visible in history alongside live weekly");
+        assert_eq!(hist_5h.points.len(), 1);
+        assert_eq!(hist_5h.current_remaining_percent, None);
+    }
+
+    #[test]
+    fn r61_8_9_10_expired_pool_reset_staggered_meter_and_window_filter() {
+        // R61.8: an expired `pool.next_reset_at` (<= as_of) must not hide a live upcoming reset on
+        // another account in either `build_tier_split_series` or `build_unified_pool_series`.
+        let mut r8 = unified_report();
+        let now = r8.as_of;
+        let past_reset = now - TimeDelta::minutes(1);
+        let live_reset = now + TimeDelta::hours(1);
+        r8.pools[0].next_reset_at = Some(past_reset);
+        r8.accounts[0].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "gemini-weekly", "label": "Gemini Weekly", "kind": "weekly", "unit": "percent", "used_percent": 75.0, "remaining_percent": 25.0, "resets_at": past_reset, "observation_state": "measured", "observed_at": now}
+        ]))
+        .unwrap();
+        r8.accounts[1].windows = serde_json::from_value(serde_json::json!([
+            {"window_key": "gemini-weekly", "label": "Gemini Weekly", "kind": "weekly", "unit": "percent", "used_percent": 50.0, "remaining_percent": 50.0, "resets_at": live_reset, "observation_state": "measured", "observed_at": now}
+        ]))
+        .unwrap();
+        let split8 = build_tier_split_series(&r8, "gemini-weekly", None).expect("tier split");
+        assert_eq!(split8.next_reset_at, Some(live_reset), "R61.8: tier split must skip expired pool reset and use upcoming live reset");
+        let unified8 = build_unified_pool_series(&r8);
+        assert_eq!(unified8[0].next_reset_at, Some(live_reset), "R61.8: unified pool must skip expired pool reset");
+
+        // R61.9: staggered-reset pool meter must evaluate the pre-reset curve point (~5% left),
+        // not linearly extrapolate the mean drain past an already-empty member (~0% left).
+        let pt = |at, left| ForecastPoint { at, remaining_percent: left, used_percent: 100.0 - left };
+        let pool_fc = QuotaForecast {
+            window_key: "five_hour".into(),
+            account_id: None,
+            scope_model: None,
+            scope_key: Some(String::new()),
+            drain_pct_per_hour: 10.0,
+            projected_exhaustion_at: Some(now + TimeDelta::hours(12)),
+            resets_before_exhaustion: true,
+            projected_reset_at: None,
+            projected_remaining_at_reset: None,
+            lookback_hours: 6,
+            horizon_hours: 6,
+            points: vec![
+                pt(now, 20.0),
+                pt(now + TimeDelta::hours(1), 10.0),
+                pt(now + TimeDelta::hours(2) - TimeDelta::milliseconds(1), 5.0),
+                pt(now + TimeDelta::hours(2), 55.0),
+            ],
+            is_estimate: true,
+        };
+        let (end9, risk9) = window_end_estimate(&pool_fc, 20.0, now + TimeDelta::hours(2), now).expect("pool meter estimate");
+        assert!((end9 - 5.0).abs() < 1e-6 && !risk9, "R61.9: expected (~5.0, false), got ({end9}, {risk9})");
+
+        // R62.10: beyond-horizon pool reset uses exact `projected_remaining_at_reset` (40.0%) when
+        // provided by the server, and refuses to extrapolate through unseen member exhaustion
+        // (`None`) on legacy payloads lacking `projected_remaining_at_reset`.
+        let reset10 = now + TimeDelta::hours(10);
+        let mut beyond_pool_fc = QuotaForecast {
+            window_key: "five_hour".into(),
+            account_id: None,
+            scope_model: None,
+            scope_key: Some(String::new()),
+            drain_pct_per_hour: 5.0,
+            projected_exhaustion_at: None,
+            resets_before_exhaustion: true,
+            projected_reset_at: Some(reset10),
+            projected_remaining_at_reset: Some(40.0),
+            lookback_hours: 6,
+            horizon_hours: 6,
+            points: vec![pt(now, 75.0), pt(now + TimeDelta::hours(6), 45.0)],
+            is_estimate: true,
+        };
+        assert_eq!(window_end_estimate(&beyond_pool_fc, 75.0, reset10, now), Some((40.0, false)));
+        beyond_pool_fc.projected_reset_at = None;
+        beyond_pool_fc.projected_remaining_at_reset = None;
+        assert_eq!(
+            window_end_estimate(&beyond_pool_fc, 75.0, reset10, now),
+            None,
+            "R62.10: legacy pool forecast must not extrapolate beyond horizon through unseen member exhaustion"
+        );
+
+        // R61.10: `QuotaHistoryChart` with `window_key = "5h"` must ignore `weekly` samples even
+        // when the caller passes mixed-window samples for the account.
+        fn app() -> Element {
+            let now = DateTime::UNIX_EPOCH + TimeDelta::hours(24);
+            let t1 = now - TimeDelta::hours(2);
+            let t2 = now - TimeDelta::hours(1);
+            let samples: Vec<QuotaSample> = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": 1, "provider_id": "p", "account_id": "a", "window_key": "5h",
+                    "scope_model": null, "label": "5h", "kind": "session", "unit": "percent",
+                    "used_percent": 20.0, "remaining_percent": 80.0, "cadence": "unknown", "status": "allowed",
+                    "observation_state": "measured", "observed_at": t1, "recorded_at": t1, "stale": false
+                }))
+                .unwrap(),
+                serde_json::from_value(serde_json::json!({
+                    "id": 2, "provider_id": "p", "account_id": "a", "window_key": "weekly",
+                    "scope_model": null, "label": "Weekly", "kind": "weekly", "unit": "percent",
+                    "used_percent": 87.0, "remaining_percent": 13.0, "cadence": "unknown", "status": "allowed",
+                    "observation_state": "measured", "observed_at": t2, "recorded_at": t2, "stale": false
+                }))
+                .unwrap(),
+            ];
+            rsx! {
+                QuotaHistoryChart {
+                    samples,
+                    forecasts: vec![],
+                    names: BTreeMap::from([("a".into(), "Alpha".into())]),
+                    window_key: "5h".to_string(),
+                    scope: QuotaChartScope {
+                        history: TimeBounds { start: now - TimeDelta::hours(6), end: now },
+                        forecast_until: None,
+                        history_truncated: false,
+                        pool: false,
+                    }
+                }
+            }
+        }
+        let rendered = format!("{:?}", VirtualDom::new(app).rebuild_to_vec());
+        assert!(rendered.contains("80.0%"), "R61.10: selected 5h sample must render");
+        assert!(!rendered.contains("13.0%"), "R61.10: weekly sample must NOT merge into 5h account trace");
     }
 }

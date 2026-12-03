@@ -568,6 +568,7 @@ pub struct ProviderIntent {
     pub target_account_id: Option<String>,
     pub target_host: Option<String>,
     pub target_user: Option<String>,
+    pub target_router_id: Option<String>,
     pub expected_revision: Option<i64>,
 }
 
@@ -652,6 +653,12 @@ impl<'a> ProviderFacets<'a> {
 pub trait ModelProvider: Send + Sync {
     fn descriptor(&self) -> contracts::providers::ProviderDescriptor;
     fn facets(&self) -> ProviderFacets<'_>;
+
+    /// Whether commands submitted to this provider are queued for an external collector/worker
+    /// rather than executed synchronously by the Hub process (A149).
+    fn queues_for_collector(&self) -> bool {
+        false
+    }
 
     /// Optional server-side observation pull. Push-collected providers return
     /// `Ok(None)` and emit observations through `POST /v1/providers/{id}/observations`.

@@ -109,6 +109,7 @@ impl FullFixtureModelProvider {
             provider_id: id.into(),
             router_id: Some(router.clone()),
             revision: 0,
+            cas_revision: None,
             policy: RoutingPolicy::default(),
             runtime: Some(ProxyRuntimeStatus {
                 router_id: router,
@@ -142,6 +143,15 @@ impl FullFixtureModelProvider {
             }],
             recent_logs: snapshot.proxy_logs.clone(),
             rolling_starter: RollingWindowStarterConfig::default(),
+            provenance_version: contracts::providers::ROUTING_PROVENANCE_VERSION,
+            revision_observed: true,
+            policy_revision: Some(0),
+            rolling_starter_revision: Some(0),
+            preferences_revision: Some(0),
+            preferences_observed: true,
+            observed_policy_fields: None,
+            unresolvable_policy_fields: BTreeSet::new(),
+            rolling_starter_observed: true,
         });
         Self {
             descriptor,
@@ -156,6 +166,11 @@ impl FullFixtureModelProvider {
     }
 
     async fn submit_command(&self, intent: &ProviderIntent, command: ProviderCommand) -> PortResult<ProviderDispatch> {
+        if let Some(expected_router) = intent.target_router_id.as_deref()
+            && self.descriptor.router_id.as_deref() != Some(expected_router)
+        {
+            return Err(reject(409, "stale routing configuration target router"));
+        }
         let mut state = self.state.write().await;
         let digest = fingerprint("fixture-operation", &json!([intent, command]).to_string());
         if let Some((previous, receipt)) = state.receipts.get(&intent.operation_id) {
@@ -163,7 +178,7 @@ impl FullFixtureModelProvider {
         }
         let at = Utc::now();
         let receipt = match command {
-            ProviderCommand::Quota(c) => apply_quota(&mut state.snapshot, c, at)?,
+            ProviderCommand::Quota(c) => apply_quota(&mut state.snapshot, intent, c, at)?,
             ProviderCommand::Account(c) => apply_account(&mut state.snapshot, c, at)?,
             ProviderCommand::Credential(c) => self.apply_credential(&mut state.snapshot, intent, c, at)?,
             ProviderCommand::KeyGroup(c) => self.apply_group(&mut state.snapshot, c, at)?,
@@ -208,6 +223,7 @@ impl FullFixtureModelProvider {
                 account.enabled = false;
                 account.is_active = false;
                 account.is_preferred = false;
+                account.is_preferred_observed = true;
                 account.is_next_pick = false;
                 account.status = AccountStatus::Disabled;
                 account.enrollment_state = EnrollmentState::Catalogued;
@@ -536,7 +552,12 @@ fn log(at: DateTime<Utc>, message: &str) -> ProxyLogEntry {
     ProxyLogEntry { at, stream: "management".into(), level: "info".into(), message: message.into() }
 }
 
-fn apply_quota(snapshot: &mut ObservationBatch, command: QuotaCommand, at: DateTime<Utc>) -> PortResult<ProviderDispatch> {
+fn apply_quota(
+    snapshot: &mut ObservationBatch,
+    intent: &ProviderIntent,
+    command: QuotaCommand,
+    at: DateTime<Utc>,
+) -> PortResult<ProviderDispatch> {
     match command {
         QuotaCommand::RefreshQuota { account_id } => {
             for account in selected_accounts(snapshot, account_id.as_deref())? {
@@ -575,12 +596,52 @@ fn apply_quota(snapshot: &mut ObservationBatch, command: QuotaCommand, at: DateT
             );
         }
         QuotaCommand::ConfigureRollingStarter { config } => {
+            // R47.12: enforce CAS against `routing.revision` and return the new revision + starter
+            // config so tracked Hub receipts apply immediately and concurrent stale writes reject.
+            let current_rev = snapshot.routing_status.as_ref().expect("fixture routing").revision;
+            if intent.expected_revision.is_some_and(|expected| expected != current_rev) {
+                return Err(reject(409, "fixture routing revision changed"));
+            }
             for account in &mut snapshot.accounts {
                 account.rolling_starter.get_or_insert_default().enabled = config.enabled;
             }
             let routing = snapshot.routing_status.as_mut().expect("fixture routing");
             routing.rolling_starter = config;
             routing.revision += 1;
+            routing.policy_revision = Some(routing.revision);
+            routing.rolling_starter_revision = Some(routing.revision);
+            routing.preferences_revision = Some(routing.revision);
+            return complete(json!({
+                "fixture": true,
+                "applied": true,
+                "revision": routing.revision,
+                "rolling_starter": routing.rolling_starter,
+                "observed_at": at,
+            }));
+        }
+        QuotaCommand::ResetRollingStarter => {
+            return apply_quota(
+                snapshot,
+                intent,
+                QuotaCommand::ConfigureRollingStarter { config: RollingWindowStarterConfig::default() },
+                at,
+            );
+        }
+        QuotaCommand::SweepRollingStarts => {
+            let ids: Vec<_> = snapshot.accounts.iter().filter(|a| a.enabled).map(|a| a.id.clone()).collect();
+            let succeeded = ids
+                .into_iter()
+                .filter(|id| {
+                    apply_quota(
+                        snapshot,
+                        intent,
+                        QuotaCommand::TriggerRollingStart { account_id: id.clone(), model_id: None, scope: None },
+                        at,
+                    )
+                    .is_ok()
+                })
+                .count();
+            return complete(json!({"succeeded":succeeded}));
         }
         QuotaCommand::TriggerRollingStart { account_id, .. } => {
             let account = find_account(snapshot, &account_id)?;
@@ -628,6 +689,7 @@ fn apply_account(snapshot: &mut ObservationBatch, command: AccountCommand, at: D
             }
             for a in &mut snapshot.accounts {
                 a.is_preferred = a.id == account_id;
+                a.is_preferred_observed = true;
             }
         }
         AccountCommand::SetEnabled { account_id, enabled } => {
@@ -636,6 +698,7 @@ fn apply_account(snapshot: &mut ObservationBatch, command: AccountCommand, at: D
             if !enabled {
                 account.is_active = false;
                 account.is_preferred = false;
+                account.is_preferred_observed = true;
                 account.is_next_pick = false;
                 if account.enrollment_state == EnrollmentState::Selected {
                     account.enrollment_state = EnrollmentState::Verified;
@@ -691,7 +754,13 @@ fn apply_routing(
     let routing = state.snapshot.routing_status.as_mut().expect("fixture routing");
     let runtime = routing.runtime.as_mut().expect("fixture proxy");
     let undo_wiring = matches!(&command, RoutingCommand::UndoClientWiring { .. });
-    let preference_changed = matches!(&command, RoutingCommand::SetRoutePolicy { .. } | RoutingCommand::SetPoolOverride { .. });
+    let preference_changed = matches!(
+        &command,
+        RoutingCommand::SetRoutePolicy { .. }
+            | RoutingCommand::ResetRoutePolicy
+            | RoutingCommand::SetPoolOverride { .. }
+            | RoutingCommand::ClearLaneOverride { .. }
+    );
     let message = match command {
         RoutingCommand::ControlProxy { action } => {
             runtime.running = action != ProxyAction::Stop;
@@ -710,9 +779,17 @@ fn apply_routing(
             runtime.debug_logs = debug_logs.unwrap_or(runtime.debug_logs);
             "Fixture proxy configuration updated"
         }
-        RoutingCommand::SetRoutePolicy { policy } => {
+        RoutingCommand::SetRoutePolicy { mut policy } => {
+            policy.applied_preferred_by_lane = std::mem::take(&mut routing.policy.applied_preferred_by_lane);
+            policy.last_used_account_id = routing.policy.last_used_account_id.take();
             routing.policy = policy;
             "Fixture routing policy updated"
+        }
+        RoutingCommand::ResetRoutePolicy => {
+            let applied_preferred_by_lane = std::mem::take(&mut routing.policy.applied_preferred_by_lane);
+            let last_used_account_id = routing.policy.last_used_account_id.take();
+            routing.policy = RoutingPolicy { applied_preferred_by_lane, last_used_account_id, ..RoutingPolicy::default() };
+            "Fixture routing policy reset"
         }
         RoutingCommand::SetPoolOverride { account_id, lane } => {
             if let (Some(lane), Some(id)) = (lane.as_deref().and_then(canonical_routing_lane), &account_id) {
@@ -730,6 +807,7 @@ fn apply_routing(
             let removed = routing.policy.applied_preferred_by_lane.remove(lane);
             for account in state.snapshot.accounts.iter_mut().filter(|a| a.lane.as_deref() == Some(lane)) {
                 account.is_preferred = false;
+                account.is_preferred_observed = true;
                 if routing.policy.preferred_account_id.as_ref() == Some(&account.id) {
                     routing.policy.preferred_account_id = routing.policy.applied_preferred_by_lane.values().next().cloned();
                 }
@@ -769,10 +847,14 @@ fn apply_routing(
         for account in &mut state.snapshot.accounts {
             account.is_preferred = routing.policy.preferred_account_id.as_ref() == Some(&account.id)
                 || routing.policy.applied_preferred_by_lane.values().any(|id| id == &account.id);
+            account.is_preferred_observed = true;
         }
     }
     runtime.updated_at = at;
     routing.revision += 1;
+    routing.policy_revision = Some(routing.revision);
+    routing.rolling_starter_revision = Some(routing.revision);
+    routing.preferences_revision = Some(routing.revision);
     state.snapshot.proxy_logs.push(log(at, message));
     routing.recent_logs = state.snapshot.proxy_logs.clone();
     complete(json!({"fixture": true, "applied": true, "revision": routing.revision, "proxy_running": runtime.running}))

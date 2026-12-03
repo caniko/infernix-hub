@@ -976,6 +976,7 @@ fn provider_select_account_tool(hub: HubClient) -> ToolRoute<()> {
                     target_account_id: Some(account_id),
                     target_host: host,
                     target_user: unix_user,
+                    target_router_id: None,
                     command,
                 };
                 match hub.submit_provider_operation(&provider_id, &body).await {

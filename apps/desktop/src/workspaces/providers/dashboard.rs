@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use chrono::TimeDelta;
+use contracts::providers::RollingTouchMode;
 
 use super::{charts::*, *};
 
@@ -69,7 +70,7 @@ fn Cockpit(providers: Vec<ProviderSummary>, stale: bool, all_providers: bool) ->
                                 let mut succeeded = true;
                                 let mut panel = panel;
                                 for id in ids {
-                                    execute_operation(panel, &client, &id, None, None, collect_quota()).await;
+                                    execute_operation(panel, &client, &id, None, None, None, collect_quota()).await;
                                     if let Some((ok, notice)) = panel.notice.cloned() {
                                         succeeded &= ok;
                                         outcomes.push(format!("{id}: {notice}"));
@@ -530,14 +531,30 @@ fn ProviderCard(provider: ProviderSummary, stale: bool) -> Element {
             } else {
                 div { class: "cockpit-window-list stack",
                     for pool in regular {
-                        PoolWindow { key: "{pool.window_key}:{pool.scope_model:?}", pool: pool.clone(),
-                            forecast: meter_forecast(&forecasts, None, &pool.window_key, pool.scope_model.as_deref()) }
+                        PoolWindow {
+                            key: "{pool.window_key:?}:{quota_scope_key(pool.scope_model.as_deref(), pool.kind, &pool.label):?}",
+                            pool: pool.clone(),
+                            forecast: meter_forecast(
+                                &forecasts,
+                                None,
+                                &pool.window_key,
+                                &quota_scope_key(pool.scope_model.as_deref(), pool.kind, &pool.label),
+                            ),
+                        }
                     }
                     if !extra.is_empty() {
                         details { summary { "Extra windows ({extra.len()})" }
                             for pool in extra {
-                                PoolWindow { key: "{pool.window_key}:{pool.scope_model:?}", pool: pool.clone(),
-                                    forecast: meter_forecast(&forecasts, None, &pool.window_key, pool.scope_model.as_deref()) }
+                                PoolWindow {
+                                    key: "{pool.window_key:?}:{quota_scope_key(pool.scope_model.as_deref(), pool.kind, &pool.label):?}",
+                                    pool: pool.clone(),
+                                    forecast: meter_forecast(
+                                        &forecasts,
+                                        None,
+                                        &pool.window_key,
+                                        &quota_scope_key(pool.scope_model.as_deref(), pool.kind, &pool.label),
+                                    ),
+                                }
                             }
                         }
                     }
@@ -563,13 +580,8 @@ pub(super) fn Freshness(observed: Option<DateTime<Utc>>) -> Element {
     }
 }
 
-pub(super) fn meter_forecast(
-    forecasts: &[QuotaForecast],
-    account: Option<&str>,
-    window: &str,
-    model: Option<&str>,
-) -> Option<QuotaForecast> {
-    forecasts.iter().find(|f| f.account_id.as_deref() == account && f.window_key == window && f.scope_model.as_deref() == model).cloned()
+pub(super) fn meter_forecast(forecasts: &[QuotaForecast], account: Option<&str>, window: &str, scope_key: &str) -> Option<QuotaForecast> {
+    forecasts.iter().find(|f| f.account_id.as_deref() == account && f.window_key == window && forecast_scope_key(f) == scope_key).cloned()
 }
 
 #[component]
@@ -591,11 +603,23 @@ pub(super) fn PoolWindow(pool: PoolWindowSummary, forecast: Option<QuotaForecast
     }
 }
 
+/// Snapshot key for `RollingEditor` (A138): includes router identity, revision, starter
+/// verification state, and panel epoch so partial → full at the same revision reinitializes.
+pub(super) fn starter_editor_key(view: &RoutingView, epoch: u64) -> String {
+    format!(
+        "{}:{}:{}:{:?}:{epoch}",
+        view.router_id.as_deref().unwrap_or(""),
+        view.cas_revision(),
+        view.rolling_starter_verified(),
+        view.rolling_starter_revision
+    )
+}
+
 #[component]
 pub(super) fn RollingStarter(provider: ProviderSummary, #[props(default)] detail: bool) -> Element {
     let client = use_context::<HubClient>();
     let panel = use_context::<PanelState>();
-    let available = supports(&provider, None, ProviderCapability::StartRollingWindow);
+    let available = supports(&provider, None, ProviderCapability::ConfigureRollingStarter);
     let id = segment(&provider.descriptor.id);
     let data = use_resource(use_reactive((&id, &available), move |(id, available)| {
         let client = client.clone();
@@ -618,7 +642,10 @@ pub(super) fn RollingStarter(provider: ProviderSummary, #[props(default)] detail
                 }
             }
             {read_view(current.as_ref(), |data| match data {
-                Some(view) => rsx! { RollingEditor { key: "{view.revision}-{panel.epoch}", provider, initial: view.rolling_starter.clone(), revision: view.revision } },
+                Some(view) => {
+                    let editor_key = starter_editor_key(view, (panel.epoch)());
+                    rsx! { RollingEditor { key: "{editor_key}", provider, initial: view.rolling_starter.clone(), revision: view.cas_revision(), router_id: view.router_id.clone(), verified: view.rolling_starter_verified() } }
+                }
                 None => rsx! { p { class: "muted", "Starter controls unavailable." } },
             })}
         }
@@ -626,8 +653,32 @@ pub(super) fn RollingStarter(provider: ProviderSummary, #[props(default)] detail
 }
 
 #[component]
-pub(super) fn RollingEditor(provider: ProviderSummary, initial: RollingWindowStarterConfig, revision: i64) -> Element {
+pub(super) fn RollingEditor(
+    provider: ProviderSummary,
+    initial: RollingWindowStarterConfig,
+    revision: i64,
+    #[props(optional)] router_id: Option<String>,
+    verified: bool,
+) -> Element {
     let mut enabled = use_signal(|| initial.enabled);
+    let provider_scope = &provider.descriptor.family;
+    let initial_scope = match initial.provider_id.as_deref() {
+        Some(saved) if saved == provider.descriptor.id => Some(provider_scope.clone()),
+        Some(saved) => Some(saved.to_owned()),
+        None => None,
+    };
+    let mut scope =
+        use_signal(|| initial_scope.clone().unwrap_or_else(|| if initial.enabled { String::new() } else { provider_scope.clone() }));
+    let mut scope_options = vec![(provider_scope.clone(), "This provider only".into()), (String::new(), "All providers".into())];
+    if let Some(saved) = initial_scope.as_ref().filter(|saved| *saved != provider_scope) {
+        scope_options.push((saved.clone(), format!("Saved provider ({saved})")));
+    }
+    let mut mode = use_signal(|| initial.mode);
+    let mode_key = match mode() {
+        RollingTouchMode::Opportunistic => "opportunistic",
+        RollingTouchMode::LiveOnly => "live_only",
+        RollingTouchMode::Synthetic => "synthetic",
+    };
     let mut model = use_signal(|| initial.model_id.clone().unwrap_or_default());
     let mut stagger = use_signal(|| initial.stagger_mins.to_string());
     let mut start = use_signal(|| initial.active_hours_start.map(|v| v.to_string()).unwrap_or_default());
@@ -637,29 +688,41 @@ pub(super) fn RollingEditor(provider: ProviderSummary, initial: RollingWindowSta
     let valid = matches!((&start_hour, &end_hour), (Ok(None), Ok(None)) | (Ok(Some(_)), Ok(Some(_)))) && stagger_mins.is_ok();
     let config = RollingWindowStarterConfig {
         enabled: enabled(),
-        provider_id: Some(provider.descriptor.id.clone()),
+        provider_id: optional(&scope()),
+        mode: mode(),
         model_id: optional(&model()),
         stagger_mins: stagger_mins.unwrap_or_default(),
         active_hours_start: start_hour.ok().flatten(),
         active_hours_end: end_hour.ok().flatten(),
+        ..initial.clone()
     };
     let mask = use_context::<PanelState>().settings.read().mask_emails;
     rsx! {
         div { class: "row",
             Check { label: "Opt in", value: enabled(), change: move |v| enabled.set(v) }
+            Choice { label: "Scope", value: scope(), options: scope_options, change: move |v| scope.set(v) }
+            Choice { label: "Touch mode", value: mode_key,
+                options: pairs(&[("opportunistic", "Opportunistic"), ("live_only", "Live only"), ("synthetic", "Synthetic")]),
+                change: move |v: String| match v.as_str() {
+                    "opportunistic" => mode.set(RollingTouchMode::Opportunistic),
+                    "live_only" => mode.set(RollingTouchMode::LiveOnly),
+                    "synthetic" => mode.set(RollingTouchMode::Synthetic),
+                    _ => {}
+                }
+            }
             Field { label: "Model ID", value: model(), change: move |v| model.set(v) }
             Field { label: "Stagger minutes", kind: "number", value: stagger(), change: move |v| stagger.set(v) }
             Field { label: "Active from hour (0–23)", kind: "number", value: start(), change: move |v| start.set(v) }
             Field { label: "Active until hour (0–23)", kind: "number", value: end(), change: move |v| end.set(v) }
-            OperationButton { provider: provider.clone(), revision, label: "Save starter", disabled: !valid,
+            OperationButton { provider: provider.clone(), revision, router_id, label: "Save starter", disabled: !valid || !verified,
                 command: ProviderCommand::Quota(QuotaCommand::ConfigureRollingStarter { config }) }
         }
         for account in &provider.accounts {
-            if supports(&provider, Some(account), ProviderCapability::StartRollingWindow) {
+            if supports(&provider, Some(account), ProviderCapability::TriggerRollingStart) {
                 div { key: "{account.id}", class: "row",
                     span { "{account_name(account, mask)}" }
                     OperationButton { provider: provider.clone(), account: account.clone(), label: "Start Window", disabled: !account.enabled, confirm: true,
-                        command: ProviderCommand::Quota(QuotaCommand::TriggerRollingStart { account_id: account.id.clone(), model_id: optional(&model()) }) }
+                        command: ProviderCommand::Quota(QuotaCommand::TriggerRollingStart { account_id: account.id.clone(), model_id: optional(&model()), scope: None }) }
                 }
             }
         }
@@ -807,5 +870,31 @@ pub(super) mod tests {
         }
         let html = format!("{:?}", VirtualDom::new(app).rebuild_to_vec());
         assert!(!html.contains("cockpit-alert-strip"), "healthy account should not render alert strip");
+    }
+
+    #[test]
+    fn r55_10_meter_forecast_disambiguates_legacy_model_scoped_windows_by_scope_key() {
+        let mk_forecast = |label: &str, drain: f64| QuotaForecast {
+            window_key: "five_hour".into(),
+            account_id: None,
+            scope_model: None,
+            scope_key: Some(quota_scope_key(None, QuotaWindowKind::ModelScoped, label)),
+            drain_pct_per_hour: drain,
+            projected_exhaustion_at: None,
+            resets_before_exhaustion: false,
+            projected_reset_at: None,
+            projected_remaining_at_reset: None,
+            lookback_hours: 6,
+            horizon_hours: 12,
+            points: vec![],
+            is_estimate: true,
+        };
+        let forecasts = vec![mk_forecast("Legacy A", 12.0), mk_forecast("Legacy B", 48.0)];
+        let fa = meter_forecast(&forecasts, None, "five_hour", &quota_scope_key(None, QuotaWindowKind::ModelScoped, "Legacy A"))
+            .expect("Legacy A forecast");
+        let fb = meter_forecast(&forecasts, None, "five_hour", &quota_scope_key(None, QuotaWindowKind::ModelScoped, "Legacy B"))
+            .expect("Legacy B forecast");
+        assert_eq!(fa.drain_pct_per_hour, 12.0);
+        assert_eq!(fb.drain_pct_per_hour, 48.0);
     }
 }

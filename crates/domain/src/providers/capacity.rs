@@ -15,33 +15,64 @@ pub(super) async fn compute_observed_capacity_ratios(
 ) -> DResult<BTreeMap<String, f64>> {
     // Split each stream on reset changes or falling usage. Measuring the entire
     // monotonic span also captures burn when no individual step reaches 2%.
-    let rows: Vec<(String, Option<f64>, Value, f64, f64)> = sqlx::query_as(
-        "with measured as (
-            select s.*, lower(scope_model) as scope, coalesce(used_percent, 100.0 - remaining_percent) as used
+    // R55.12 + R55.13: partition by the case-sensitive injective `scope_key` (lowercase only
+    // `scope_match` for activity exchange matching) and select the latest `id` per timestamp
+    // before computing boundaries so superseded readings at the same timestamp never create
+    // fictitious burn spans.
+    let rows: Vec<(String, Option<f64>, Value, String, f64, f64)> = sqlx::query_as(
+        "with raw_samples as (
+            select s.*,
+                   nullif(btrim(coalesce(s.scope_model, ''), E' \\t\\n\\r\\f'), '') as scope,
+                   case
+                       when nullif(btrim(coalesce(s.scope_model, ''), E' \\t\\n\\r\\f'), '') is not null then
+                           case when left(btrim(s.scope_model, E' \\t\\n\\r\\f'), 1) = '~'
+                                then '~' || btrim(s.scope_model, E' \\t\\n\\r\\f')
+                                else btrim(s.scope_model, E' \\t\\n\\r\\f') end
+                       when s.kind = 'model_scoped' and nullif(btrim(coalesce(s.label, ''), E' \\t\\n\\r\\f'), '') is not null then
+                           '~L:' || btrim(s.label, E' \\t\\n\\r\\f')
+                       else ''
+                   end as scope_key,
+                   coalesce(
+                       lower(nullif(btrim(coalesce(s.scope_model, ''), E' \\t\\n\\r\\f'), '')),
+                       case when s.kind = 'model_scoped'
+                            then lower(nullif(btrim(coalesce(s.label, ''), E' \\t\\n\\r\\f'), '')) end
+                   ) as scope_match,
+                   coalesce(used_percent, 100.0 - remaining_percent) as used
             from model_quota_samples s
-            where s.provider_id = $1 and s.observed_at <= $2 and s.unit = 'percent'
-              and s.observation_state = 'measured'
+            where s.provider_id = $1 and s.observed_at <= $2
+         ), latest as (
+            select distinct on (account_id, window_key, scope_key, observed_at)
+                   *,
+                   (unit = 'percent' and observation_state = 'measured' and used between 0 and 100) as is_measured_percent
+            from raw_samples
+            order by account_id, window_key, scope_key, observed_at, id desc
          ), boundaries as (
-            select *, case when resets_at is distinct from lag(resets_at) over stream
-                              or used < lag(used) over stream then 1 else 0 end as boundary
-            from measured where used between 0 and 100
-            window stream as (partition by account_id, window_key, scope order by observed_at, id)
+            -- R60.10: evaluate segment boundaries BEFORE dropping non-percent / non-measured rows
+            -- so `Percent -> Currency -> Percent` breaks the span rather than attributing currency
+            -- interval tokens to inference quota burn.
+            select *, case when not is_measured_percent
+                             or not coalesce(lag(is_measured_percent) over stream, false)
+                             or resets_at is distinct from lag(resets_at) over stream
+                             or used < lag(used) over stream then 1 else 0 end as boundary
+            from latest
+            window stream as (partition by account_id, window_key, scope_key order by observed_at, id)
          ), segments as (
             select *, sum(boundary) over (
-                partition by account_id, window_key, scope order by observed_at, id
+                partition by account_id, window_key, scope_key order by observed_at, id
             ) as segment
             from boundaries
          ), spans as (
-            select account_id, window_key, scope, segment,
+            select account_id, window_key, scope_key, max(scope) as scope, max(scope_match) as scope_match, segment,
                    max(kind) as kind, max(window_duration_mins) as duration, min(observed_at) as start_at,
                    max(observed_at) as end_at, max(used) - min(used) as burn
-            from segments where observed_at < resets_at
-            group by account_id, window_key, scope, segment
+            from segments where is_measured_percent and observed_at < resets_at
+            group by account_id, window_key, scope_key, segment
             having max(used) - min(used) >= 2.0 and max(observed_at) > min(observed_at)
          )
          select a.id, a.tier_multiplier,
                 jsonb_build_object('window_key', s.window_key, 'label', s.window_key, 'kind', s.kind,
                                   'window_duration_mins', s.duration, 'scope_model', s.scope),
+                s.scope_key,
                 sum(t.tokens)::double precision, sum(s.burn)
          from spans s
          join model_accounts a on a.provider_id = $1 and a.id = s.account_id
@@ -50,22 +81,86 @@ pub(super) async fn compute_observed_capacity_ratios(
             from activity_exchanges
             where provider_id = $1 and account_id = s.account_id
               and occurred_at > s.start_at and occurred_at <= s.end_at
-              and (s.scope is null or lower(effective_model) = s.scope
-                   or lower(effective_model) like any (case
-                       when s.scope like '%gemini%' then array['%gemini%']
-                       when s.scope like any (array['%claude & gpt%', '%3p%'])
-                           then array['%claude%', '%gpt%', '%o1%', '%o3%', '%o4%', '%codex%']
-                       when s.scope like '%opus%' then array['%opus%']
-                       when s.scope like '%sonnet%' then array['%sonnet%']
-                       when s.scope like '%haiku%' then array['%haiku%']
-                       when s.scope like '%claude%' and s.scope not like '%& gpt%' then array['%claude%']
-                       when s.scope like any (array['%codex%', '%gpt%']) then array['%gpt%', '%codex%']
-                   end))
+              and (
+                   (s.scope_match is null and s.kind <> 'model_scoped')
+                   or (s.scope_match is not null and (
+                       -- R58.11 + R58.12 + R59.11: match proxy `window_applies` precedence (bucket
+                       -- window_key rules BEFORE scope_match rules) and exact prefix-anchored model
+                       -- family definitions (`gemini-%`, `claude-%`, `gpt-%`/`o1`/`o3`/`o4`/`codex`),
+                       -- reserve Argon family wildcard for family display scopes, and use literal
+                       -- prefix matching instead of SQL `LIKE` on concrete model scopes.
+                       case
+                           when lower(s.window_key) like 'gemini-argon%'
+                               then lower(effective_model) like 'gemini-%' and lower(effective_model) like '%argon%'
+                           when lower(s.window_key) like 'gemini-%'
+                               then lower(effective_model) like 'gemini-%' and lower(effective_model) not like '%argon%'
+                           when lower(s.window_key) like '3p-%'
+                               then lower(effective_model) like 'claude-%'
+                                 or lower(effective_model) like 'gpt-%'
+                                 or lower(effective_model) in ('o1', 'o3', 'o4', 'codex')
+                                 or lower(effective_model) like any (array['o1-%', 'o3-%', 'o4-%', 'codex-%'])
+                           when lower(s.window_key) = 'seven_day_opus'
+                               then lower(effective_model) like '%opus%'
+                           when lower(s.window_key) = 'seven_day_sonnet'
+                               then lower(effective_model) like '%sonnet%'
+                           when lower(s.window_key) = 'seven_day_haiku'
+                               then lower(effective_model) like '%haiku%'
+                           when lower(s.window_key) in ('seven_day_oauth_apps', 'seven_day_cowork')
+                               then strpos(lower(effective_model), s.scope_match) > 0
+                           when s.scope_match in ('argon', 'gemini-argon', 'gemini 4 argon', 'argon preview')
+                                or (s.scope_match like '%argon%' and s.scope_match like '% %')
+                               then lower(effective_model) like 'gemini-%' and lower(effective_model) like '%argon%'
+                           when s.scope_match = 'gemini'
+                               then lower(effective_model) like 'gemini-%' and lower(effective_model) not like '%argon%'
+                           when s.scope_match in ('3p', 'claude & gpt (shared)', 'claude-gpt')
+                               then lower(effective_model) like 'claude-%'
+                                 or lower(effective_model) like 'gpt-%'
+                                 or lower(effective_model) in ('o1', 'o3', 'o4', 'codex')
+                                 or lower(effective_model) like any (array['o1-%', 'o3-%', 'o4-%', 'codex-%'])
+                           when s.scope_match in ('opus', 'claude opus')
+                               then lower(effective_model) like '%opus%'
+                           when s.scope_match in ('sonnet', 'claude sonnet')
+                               then lower(effective_model) like '%sonnet%'
+                           when s.scope_match in ('haiku', 'claude haiku')
+                               then lower(effective_model) like '%haiku%'
+                           when s.scope_match = 'claude'
+                               then lower(effective_model) like 'claude-%'
+                           when s.scope_match in ('gpt', 'codex')
+                               then lower(effective_model) like 'gpt-%'
+                                 or lower(effective_model) in ('o1', 'o3', 'o4', 'codex')
+                                 or lower(effective_model) like any (array['o1-%', 'o3-%', 'o4-%', 'codex-%'])
+                           when strpos(s.scope_match, ' ') = 0
+                                and s.scope_match not in ('gemini-argon', 'claude-gpt', 'codex')
+                                and (
+                                    s.scope_match like 'gemini-%'
+                                    or s.scope_match like 'claude-%'
+                                    or s.scope_match like 'gpt-%'
+                                    or s.scope_match in ('o1', 'o3', 'o4')
+                                    or s.scope_match like any (array['o1-%', 'o3-%', 'o4-%', 'codex-%'])
+                                )
+                               then lower(effective_model) = s.scope_match
+                                 or (
+                                     left(lower(effective_model), length(s.scope_match) + 1) = s.scope_match || '-'
+                                     and substr(lower(effective_model), length(s.scope_match) + 2)
+                                         ~ '^(latest|[0-9]{3,}|[0-9]{4}-[0-9]{2}-[0-9]{2})$'
+                                 )
+                           else lower(effective_model) = s.scope_match
+                                or left(lower(effective_model), length(s.scope_match) + 1) = s.scope_match || '-'
+                                or (
+                                    strpos(s.scope_match, ' ') = 0
+                                    and (
+                                        right(lower(effective_model), length(s.scope_match) + 1) = '-' || s.scope_match
+                                        or strpos(lower(effective_model), '-' || s.scope_match || '-') > 0
+                                    )
+                                )
+                       end
+                   ))
+              )
          ) t
          where t.tokens > 0
            and (not $3 or not (a.host = 'fixture-host' and a.source_publisher is null and a.publisher_host is null))
-         group by a.id, a.tier_multiplier, s.window_key, s.scope, s.kind, s.duration
-         order by a.id, s.window_key, s.scope, s.kind, s.duration",
+         group by a.id, a.tier_multiplier, s.window_key, s.scope_key, s.scope, s.kind, s.duration
+         order by a.id, s.window_key, s.scope_key, s.scope, s.kind, s.duration",
     )
     .bind(provider_id)
     .bind(as_of)
@@ -76,14 +171,14 @@ pub(super) async fn compute_observed_capacity_ratios(
     // Compare only matching streams. Within a cohort, use the largest burn
     // per account rather than counting overlapping quota observations twice.
     let mut cohorts = BTreeMap::<_, BTreeMap<_, _>>::new();
-    for (account_id, multiplier, window, tokens, burn) in rows {
+    for (account_id, multiplier, window, scope_key, tokens, burn) in rows {
         let window: QuotaWindow = crate::decode_one(window)?;
         let Some(horizon) = infer_window_duration_mins(&window) else {
             continue;
         };
         let implied = tokens / (burn / 100.0);
         if implied.is_finite() && implied > 0.0 {
-            let cohort = (horizon, window_scope_family(&window.window_key), window.scope_model);
+            let cohort = (horizon, window_scope_family(&window.window_key), scope_key.to_lowercase());
             let entry = cohorts.entry(cohort).or_default().entry(account_id).or_insert((burn, multiplier, implied));
             if burn > entry.0 {
                 *entry = (burn, multiplier, implied);
@@ -137,7 +232,7 @@ mod tests {
                 id text, provider_id text, tier_multiplier double precision, host text, source_publisher text, publisher_host text
             );
             create temporary table model_quota_samples (
-                id bigint generated always as identity, provider_id text, account_id text, window_key text, kind text,
+                id bigint generated always as identity, provider_id text, account_id text, window_key text, label text, kind text,
                 scope_model text, window_duration_mins int, unit text, observation_state text, used_percent double precision,
                 remaining_percent double precision, observed_at timestamptz, resets_at timestamptz
             );

@@ -15,7 +15,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use contracts::providers::{ApiKeyOrder, QuotaWindowKind, RouteStrategy, RoutingPolicy};
+use contracts::providers::{ApiKeyOrder, QuotaWindowKind, RollingTouchMode, RollingWindowStarterConfig, RouteStrategy, RoutingPolicy};
 use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -28,6 +28,7 @@ use crate::{
     openai_account,
     pool::{Account, AccountOverride, Lane, Pool, enforces_quota, filename, parse_credentials, text},
     provider_json,
+    rolling::{self, TouchGuard, TouchMethod},
     router::bearer,
 };
 
@@ -54,8 +55,27 @@ fn upstream() -> Failure {
 fn disk() -> Failure {
     Failure(StatusCode::INTERNAL_SERVER_ERROR, "could not update local configuration")
 }
+const ROUTING_REVISION_HEADER: &str = "x-routing-revision";
+const EXPECTED_REVISION_HEADER: &str = "x-expected-revision";
+
 fn ok(value: Value) -> Reply {
     Ok(Json(value))
+}
+
+fn ok_with_revision(value: Value, revision: i64) -> Result<Response, Failure> {
+    Ok(([(ROUTING_REVISION_HEADER, revision.to_string())], Json(value)).into_response())
+}
+
+fn parse_expected_revision(headers: &HeaderMap) -> Result<Option<i64>, Failure> {
+    let Some(raw) = headers.get(EXPECTED_REVISION_HEADER) else {
+        return Ok(None);
+    };
+    let text = raw.to_str().map_err(|_| bad("invalid expected routing revision"))?.trim();
+    let rev = text.parse::<i64>().map_err(|_| bad("invalid expected routing revision"))?;
+    if rev < 0 {
+        return Err(bad("invalid expected routing revision"));
+    }
+    Ok(Some(rev))
 }
 
 pub(crate) fn routes(proxy: Arc<Proxy>, v8: bool) -> Router<Arc<Proxy>> {
@@ -68,13 +88,16 @@ pub(crate) fn routes(proxy: Arc<Proxy>, v8: bool) -> Router<Arc<Proxy>> {
             .route("/usage/refresh", post(refresh))
             .route("/usage/reset-credit", post(reset_credit))
             .route("/usage/start-window", post(start_window))
+            .route("/usage/start-window/sweep", post(sweep_windows))
+            .route("/usage/rolling-starter", get(rolling_starter).put(set_rolling_starter).delete(reset_rolling_starter))
+            .route("/routing/snapshot", get(routing_snapshot))
             .route("/credentials", get(inventory).post(upload).delete(delete_credential))
             .route("/credentials/status", axum::routing::patch(edit_credential))
             .route("/credentials/fields", axum::routing::patch(edit_credential))
             .route("/credentials/refresh", post(renew_credentials))
             .route("/credentials/models", get(models))
             .route("/models", get(models))
-            .route("/routing/policy", get(policy).put(set_policy))
+            .route("/routing/policy", get(policy).put(set_policy).delete(reset_policy))
             .route("/routing/override", post(set_override))
             .route("/routing/preferred-auth", get(get_override).put(set_override))
             .route("/routing/move", post(move_session))
@@ -82,6 +105,7 @@ pub(crate) fn routes(proxy: Arc<Proxy>, v8: bool) -> Router<Arc<Proxy>> {
             .route("/observability/captures/lease", get(capture_lease).put(set_capture_lease))
             .route("/observability/captures", get(captures).delete(clear_captures))
             .route("/observability/captures/ack", post(ack_captures))
+            .route("/errors/recent", get(recent_errors))
             .route("/clients", get(clients))
             .route("/clients/{client_id}/apply", post(apply_client))
             .route("/clients/{client_id}/undo", post(undo_client))
@@ -182,17 +206,25 @@ fn parse_strategy(raw: &Value) -> Result<RouteStrategy, Failure> {
     }
 }
 
-async fn strategy(State(proxy): State<Arc<Proxy>>) -> Reply {
-    ok(json!(strategy_name(proxy.state.read().await.pool.policy.strategy)))
+async fn strategy(State(proxy): State<Arc<Proxy>>) -> Result<Response, Failure> {
+    let state = proxy.state.read().await;
+    ok_with_revision(json!(strategy_name(state.pool.policy.strategy)), state.pool.config_revision)
 }
 
-async fn set_strategy(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Value>) -> Reply {
+async fn set_strategy(State(proxy): State<Arc<Proxy>>, headers: HeaderMap, Json(raw): Json<Value>) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
     let strategy = parse_strategy(&raw)?;
     let mut state = proxy.state.write().await;
+    if let Some(expected) = expected
+        && state.pool.config_revision != expected
+    {
+        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+    }
     let mut policy = state.pool.policy.clone();
     policy.strategy = strategy;
     update_policy(&mut state.pool, policy)?;
-    ok(json!({"status":"ok", "strategy":strategy_name(strategy)}))
+    proxy.notify_hub_sync();
+    ok_with_revision(json!({"status":"ok", "strategy":strategy_name(strategy)}), state.pool.config_revision)
 }
 
 fn config_view(pool: &Pool) -> Value {
@@ -205,13 +237,24 @@ fn config_view(pool: &Pool) -> Value {
 async fn config(State(proxy): State<Arc<Proxy>>) -> Response {
     let state = proxy.state.read().await;
     let tag = format!("\"{}\"", state.pool.revision);
-    ([(header::ETAG, tag)], Json(config_view(&state.pool))).into_response()
+    let rev = state.pool.config_revision.to_string();
+    ([(header::ETAG, tag), (header::HeaderName::from_static(ROUTING_REVISION_HEADER), rev)], Json(config_view(&state.pool))).into_response()
 }
 
-async fn patch_config(State(proxy): State<Arc<Proxy>>, headers: HeaderMap, Json(patch): Json<Map<String, Value>>) -> Reply {
+async fn patch_config(
+    State(proxy): State<Arc<Proxy>>,
+    headers: HeaderMap,
+    Json(patch): Json<Map<String, Value>>,
+) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
     let mut state = proxy.state.write().await;
     if headers.get(header::IF_MATCH).and_then(|tag| tag.to_str().ok()) != Some(format!("\"{}\"", state.pool.revision).as_str()) {
         return Err(Failure(StatusCode::PRECONDITION_FAILED, "routing revision changed"));
+    }
+    if let Some(expected) = expected
+        && state.pool.config_revision != expected
+    {
+        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
     }
     let mut policy = state.pool.policy.clone();
     for (key, value) in patch {
@@ -235,42 +278,146 @@ async fn patch_config(State(proxy): State<Arc<Proxy>>, headers: HeaderMap, Json(
         }
     }
     update_policy(&mut state.pool, policy)?;
-    ok(json!({"status":"ok"}))
+    proxy.notify_hub_sync();
+    ok_with_revision(json!({"status":"ok"}), state.pool.config_revision)
 }
 
 pub(crate) fn update_policy(pool: &mut Pool, policy: RoutingPolicy) -> Result<(), Failure> {
     if let Some(id) = policy.preferred_account_id.as_deref() {
         pool.find(id).filter(|a| !a.disabled).ok_or_else(missing)?;
     }
-    if policy.first_byte_timeout_secs == 0
-        || policy.first_byte_timeout_secs > 600
-        || policy.session_affinity_secs > 604800
-        || policy.failover_cooldown_secs > 604800
-    {
-        return Err(bad("routing timeout outside supported range"));
-    }
-    if pool.policy != policy {
-        if pool.policy.strategy != policy.strategy {
-            pool.cursors.clear();
-        }
-        pool.policy = policy;
-        pool.revision += 1;
-    }
+    crate::config::validate_policy(&policy).map_err(|_| bad("routing timeout outside supported range"))?;
+    pool.set_policy(Some(policy)).map_err(|_| disk())?;
     Ok(())
 }
 
-async fn policy(State(proxy): State<Arc<Proxy>>) -> Reply {
-    ok(json!(proxy.state.read().await.pool.policy))
+async fn policy(State(proxy): State<Arc<Proxy>>) -> Result<Response, Failure> {
+    let state = proxy.state.read().await;
+    ok_with_revision(json!(state.pool.policy), state.pool.config_revision)
 }
 
-async fn set_policy(State(proxy): State<Arc<Proxy>>, Json(mut raw): Json<Value>) -> Reply {
+async fn set_policy(State(proxy): State<Arc<Proxy>>, headers: HeaderMap, Json(mut raw): Json<Value>) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
     if let Some(value) = raw.get_mut("strategy") {
         *value = json!(parse_strategy(value)?);
     }
     let value = serde_json::from_value(raw).map_err(|_| bad("invalid routing policy"))?;
     let mut state = proxy.state.write().await;
+    if let Some(expected) = expected
+        && state.pool.config_revision != expected
+    {
+        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+    }
     update_policy(&mut state.pool, value)?;
-    ok(json!(state.pool.policy))
+    proxy.notify_hub_sync();
+    ok_with_revision(json!(state.pool.policy), state.pool.config_revision)
+}
+
+async fn recent_errors(State(proxy): State<Arc<Proxy>>) -> Reply {
+    ok(json!({"errors": proxy.state.read().await.recent_errors}))
+}
+
+async fn routing_snapshot(State(proxy): State<Arc<Proxy>>) -> Result<Response, Failure> {
+    let state = proxy.state.read().await;
+    let rev = state.pool.config_revision;
+    ok_with_revision(
+        json!({
+            "revision": rev,
+            "policy": state.pool.policy,
+            "rolling_starter": state.pool.rolling_starter,
+        }),
+        rev,
+    )
+}
+
+async fn reset_policy(State(proxy): State<Arc<Proxy>>, headers: HeaderMap) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
+    let (policy, _, _, revision) = reset_routing_policy(&proxy, expected).await?;
+    ok_with_revision(json!(policy), revision)
+}
+
+pub(crate) async fn reset_routing_policy(
+    proxy: &Proxy,
+    expected_revision: Option<i64>,
+) -> Result<(RoutingPolicy, Option<RoutingPolicy>, RollingWindowStarterConfig, i64), Failure> {
+    let mut state = proxy.state.write().await;
+    if let Some(expected) = expected_revision
+        && state.pool.config_revision != expected
+    {
+        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+    }
+    state.pool.set_policy(None).map_err(|_| disk())?;
+    proxy.notify_hub_sync();
+    let raw_policy = state.pool.policy.clone();
+    // A146: never certify an unresolved configured `preferred_account_id` as an intentional `None`.
+    let hub_policy = match state.pool.policy.preferred_account_id.as_deref() {
+        Some(id) => state.pool.find(id).map(|a| {
+            let mut p = state.pool.policy.writable();
+            p.preferred_account_id = Some(state.pool.hub_id(a));
+            p
+        }),
+        None => Some(state.pool.policy.writable()),
+    };
+    Ok((raw_policy, hub_policy, state.pool.rolling_starter.clone(), state.pool.config_revision))
+}
+
+fn starter_view(pool: &Pool) -> Value {
+    json!({"config":pool.rolling_starter,"status":pool.rolling_touches.view(&pool.accounts)})
+}
+
+async fn rolling_starter(State(proxy): State<Arc<Proxy>>) -> Result<Response, Failure> {
+    let state = proxy.state.read().await;
+    ok_with_revision(starter_view(&state.pool), state.pool.config_revision)
+}
+
+async fn set_rolling_starter(
+    State(proxy): State<Arc<Proxy>>,
+    headers: HeaderMap,
+    Json(config): Json<RollingWindowStarterConfig>,
+) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
+    let (view, _, revision) = configure_starter(&proxy, Some(config), expected).await?;
+    ok_with_revision(view, revision)
+}
+
+pub(crate) async fn configure_starter(
+    proxy: &Proxy,
+    config: Option<RollingWindowStarterConfig>,
+    expected_revision: Option<i64>,
+) -> Result<(Value, Option<RoutingPolicy>, i64), Failure> {
+    if let Some(config) = &config {
+        rolling::validate(config).map_err(|_| bad("invalid rolling starter configuration"))?;
+    }
+    let mut state = proxy.state.write().await;
+    if let Some(expected) = expected_revision
+        && state.pool.config_revision != expected
+    {
+        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+    }
+    state.pool.set_rolling_starter(config).map_err(|_| disk())?;
+    if state.pool.rolling_starter.enabled {
+        let now = Utc::now();
+        for account in state.pool.accounts.values() {
+            state.pool.rolling_touches.observe(account, now);
+        }
+    }
+    proxy.notify_hub_sync();
+    // A146: never certify an unresolved configured `preferred_account_id` as an intentional `None`.
+    let policy = match state.pool.policy.preferred_account_id.as_deref() {
+        Some(id) => state.pool.find(id).map(|a| {
+            let mut p = state.pool.policy.writable();
+            p.preferred_account_id = Some(state.pool.hub_id(a));
+            p
+        }),
+        None => Some(state.pool.policy.writable()),
+    };
+    Ok((starter_view(&state.pool), policy, state.pool.config_revision))
+}
+
+async fn reset_rolling_starter(State(proxy): State<Arc<Proxy>>, headers: HeaderMap) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
+    let (view, _, revision) = configure_starter(&proxy, None, expected).await?;
+    ok_with_revision(view, revision)
 }
 
 pub(crate) fn override_account(pool: &mut Pool, lane: Option<Lane>, id: Option<&str>) -> Result<(), Failure> {
@@ -294,15 +441,24 @@ pub(crate) fn override_account(pool: &mut Pool, lane: Option<Lane>, id: Option<&
 pub(crate) fn clear_overrides(pool: &mut Pool, lanes: &[Lane], all: bool) -> Result<(), Failure> {
     let mut next = pool.overrides.clone();
     next.retain(|lane, _| !all && !lanes.contains(lane));
-    pool.set_overrides(next).map_err(|_| disk())?;
-    if pool.policy.preferred_account_id.as_deref().is_some_and(|id| all || pool.find(id).is_some_and(|a| lanes.contains(&a.lane))) {
-        pool.policy.preferred_account_id = None;
-        pool.revision += 1;
-    }
+    let next_policy =
+        pool.policy.preferred_account_id.as_deref().is_some_and(|id| all || pool.find(id).is_some_and(|a| lanes.contains(&a.lane))).then(
+            || {
+                let mut policy = pool.policy.writable();
+                policy.preferred_account_id = None;
+                policy
+            },
+        );
+    pool.commit_overrides_and_policy(next, next_policy).map_err(|_| disk())?;
     Ok(())
 }
 
-async fn set_override(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Map<String, Value>>) -> Reply {
+async fn set_override(
+    State(proxy): State<Arc<Proxy>>,
+    headers: HeaderMap,
+    Json(raw): Json<Map<String, Value>>,
+) -> Result<Response, Failure> {
+    let expected = parse_expected_revision(&headers)?;
     let raw = Value::Object(raw);
     let lane = text(&raw, &["provider"]).map(|kind| Lane::parse(kind).ok_or_else(|| bad("unknown provider"))).transpose()?;
     if raw.get("provider").is_none()
@@ -314,12 +470,19 @@ async fn set_override(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Map<Strin
     }
     let id = text(&raw, &["auth_index", "account_id", "preferred_account_id"]);
     let mut state = proxy.state.write().await;
+    if let Some(expected) = expected
+        && state.pool.config_revision != expected
+    {
+        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+    }
     override_account(&mut state.pool, lane, id)?;
-    ok(preferred(&state.pool))
+    proxy.notify_hub_sync();
+    ok_with_revision(preferred(&state.pool), state.pool.config_revision)
 }
 
-async fn get_override(State(proxy): State<Arc<Proxy>>) -> Reply {
-    ok(preferred(&proxy.state.read().await.pool))
+async fn get_override(State(proxy): State<Arc<Proxy>>) -> Result<Response, Failure> {
+    let state = proxy.state.read().await;
+    ok_with_revision(preferred(&state.pool), state.pool.config_revision)
 }
 
 fn preferred(pool: &Pool) -> Value {
@@ -393,7 +556,7 @@ async fn model_eligibility(State(proxy): State<Arc<Proxy>>, query: Result<Query<
     ok(proxy.state.read().await.pool.model_eligibility_summary(lane, model, Utc::now()))
 }
 
-async fn windows(State(proxy): State<Arc<Proxy>>, query: Result<Query<WindowsQuery>, QueryRejection>) -> Reply {
+async fn windows(State(proxy): State<Arc<Proxy>>, query: Result<Query<WindowsQuery>, QueryRejection>) -> Result<Response, Failure> {
     let Query(query) = query.map_err(|_| bad("invalid usage windows query"))?;
     match (query.lane.as_deref(), query.model.as_deref()) {
         (Some(lane), Some(model)) => {
@@ -401,17 +564,18 @@ async fn windows(State(proxy): State<Arc<Proxy>>, query: Result<Query<WindowsQue
             let state = proxy.state.read().await;
             let evaluation =
                 state.pool.evaluate_model_eligibility(lane, model, None, Utc::now()).ok_or_else(|| bad("invalid wire model"))?;
-            return ok(json!({"model_eligibility":evaluation}));
+            return ok_with_revision(json!({"model_eligibility":evaluation}), state.pool.config_revision);
         }
         (None, None) => {}
         _ => return Err(bad("lane and model must be provided together")),
     }
-    let mut response = usage(&proxy.state.read().await.pool);
+    let state = proxy.state.read().await;
+    let mut response = usage(&state.pool);
     response["hub_sync_configured"] = json!(proxy.hub_sync_configured);
-    ok(response)
+    ok_with_revision(response, state.pool.config_revision)
 }
 
-pub(crate) async fn refresh_selected(proxy: &Proxy, id: Option<&str>, family: Option<&str>) -> Result<Map<String, Value>, Failure> {
+pub(crate) async fn refresh_selected(proxy: &Arc<Proxy>, id: Option<&str>, family: Option<&str>) -> Result<Map<String, Value>, Failure> {
     if id.is_none() && family.is_none_or(|f| f == "antigravity") {
         proxy.refresh_local_commands(Duration::from_secs(15)).await;
     }
@@ -457,13 +621,14 @@ async fn refresh(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Map<String, Va
 #[derive(Default, Deserialize)]
 struct Name {
     name: Option<String>,
+    expected_account_id: Option<String>,
 }
 
 async fn upload(State(proxy): State<Arc<Proxy>>, Query(query): Query<Name>, Json(raw): Json<Value>) -> Reply {
     let name = query.name.as_deref().ok_or_else(|| bad("credential file name required"))?;
     let mut accounts = parse_credentials(name, &raw, false).map_err(|_| bad("unsupported credential document"))?;
     let hydrate_google = accounts.iter().any(Account::needs_google_metadata);
-    let credential_guard = proxy.oauth_refresh.lock().await;
+    let credential_guard = proxy.credential_changes.write().await;
     let is_codex = |a: &Account| a.lane == Lane::Codex && !a.api_key;
     if accounts.iter().any(is_codex) {
         if proxy.state.read().await.pool.suppression_unavailable() {
@@ -555,9 +720,22 @@ fn scrub_saved_label(field: Option<&mut Value>, pool: &Pool, accounts: &[Account
     *field = json!(crate::error_classify::scrub_label(label, &secrets));
 }
 
-// Callers editing credential fields hold oauth_refresh before taking the pool write lock.
+// Callers editing credential fields hold credential_changes before taking the pool write lock.
 pub(crate) fn change(proxy: &Proxy, pool: &mut Pool, id: &str, changes: Changes) -> Result<(), Failure> {
-    let found = pool.find(id).or_else(|| pool.accounts.values().find(|a| a.name == id)).cloned().ok_or_else(missing)?;
+    let found = match pool.find(id) {
+        Some(account) => account.clone(),
+        None => {
+            let mut by_name = pool.accounts.values().filter(|a| a.name == id);
+            let first = by_name.next().ok_or_else(missing)?;
+            if by_name.next().is_some() {
+                return Err(Failure(
+                    StatusCode::CONFLICT,
+                    "multiple accounts share this credential file; specify account_id or auth_index",
+                ));
+            }
+            first.clone()
+        }
+    };
     let edits_auth = changes.edits_auth_fields();
     let note = match changes.note.as_ref() {
         Some(Value::String(s)) if s.len() <= 4096 => Some(Some(s.clone())),
@@ -689,12 +867,12 @@ pub(crate) fn change(proxy: &Proxy, pool: &mut Pool, id: &str, changes: Changes)
 
 async fn edit_credential(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Map<String, Value>>) -> Reply {
     let raw = Value::Object(raw);
-    let id = text(&raw, &["name", "auth_index", "account_id"]).ok_or_else(|| bad("credential name required"))?;
+    let id = text(&raw, &["account_id", "auth_index", "name"]).ok_or_else(|| bad("credential name required"))?;
     let mut changes: Changes = serde_json::from_value(raw.clone()).map_err(|_| bad("invalid credential fields"))?;
     changes.note = raw.get("note").cloned();
     changes.plan = raw.get("plan").cloned();
     changes.tier_multiplier = raw.get("tier_multiplier").cloned();
-    let _credential_guard = if changes.edits_auth_fields() { Some(proxy.oauth_refresh.lock().await) } else { None };
+    let _credential_guard = if changes.edits_auth_fields() { Some(proxy.credential_changes.write().await) } else { None };
     let mut state = proxy.state.write().await;
     change(&proxy, &mut state.pool, id, changes)?;
     ok(json!({"status":"ok"}))
@@ -703,7 +881,7 @@ async fn edit_credential(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Map<St
 async fn delete_credential(State(proxy): State<Arc<Proxy>>, Query(query): Query<Name>) -> Reply {
     let name = query.name.as_deref().filter(|name| filename(name)).ok_or_else(|| bad("valid file name required"))?;
     {
-        let _credential_guard = proxy.oauth_refresh.lock().await;
+        let _credential_guard = proxy.credential_changes.write().await;
         let mut state = proxy.state.write().await;
         let mut candidates = state.pool.accounts.values().filter(|a| a.name == name).peekable();
         if candidates.peek().is_none() {
@@ -713,6 +891,13 @@ async fn delete_credential(State(proxy): State<Arc<Proxy>>, Query(query): Query<
             return Err(Failure(StatusCode::CONFLICT, "discovered credentials are read-only"));
         }
         let ids = state.pool.accounts.values().filter(|a| a.name == name).map(|a| a.id.clone()).collect::<Vec<_>>();
+        // A143: enforce receiver-side single-account precondition under the mutation lock
+        // so a file that gained another account after preflight cannot delete both.
+        if let Some(expected) = query.expected_account_id.as_deref()
+            && (ids.len() != 1 || ids[0] != expected)
+        {
+            return Err(Failure(StatusCode::CONFLICT, "credential file does not uniquely match expected_account_id"));
+        }
         state
             .pool
             .remove_account_overrides(&proxy.config.state_dir, &ids, || Ok(fs::remove_file(proxy.config.auth_dir.join(name))?))
@@ -725,24 +910,60 @@ async fn delete_credential(State(proxy): State<Arc<Proxy>>, Query(query): Query<
 }
 
 async fn renew_credentials(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Map<String, Value>>) -> Reply {
-    let raw = Value::Object(raw);
-    let name = text(&raw, &["name"]);
-    if name.is_none() && raw["all"] == true {
+    // A158 + A167 + A177: strictly validate presence, JSON type, and non-empty string values for
+    // every supplied selector. Only a missing key is optional; explicit JSON `null`, empty strings,
+    // or wrong types return 400 so a malformed selector can never silently broaden renewal.
+    let parse_optional_nonempty_str = |key: &str| -> Result<Option<&str>, Failure> {
+        match raw.get(key) {
+            None => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+            Some(Value::String(_)) => Err(bad("selector must be a non-empty string")),
+            Some(_) => Err(bad("selector must be a string")),
+        }
+    };
+    let name = parse_optional_nonempty_str("name")?;
+    let expected_account_id = parse_optional_nonempty_str("expected_account_id")?;
+    let all = match raw.get("all") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad("all must be a boolean")),
+    };
+    if name.is_some() && all {
+        return Err(bad("name and all are mutually exclusive"));
+    }
+    if expected_account_id.is_some() && name.is_none() {
+        return Err(bad("expected_account_id requires name"));
+    }
+    if name.is_none() && !all {
+        return Err(bad("name or all required"));
+    }
+    if all {
         proxy.refresh_local_commands(Duration::from_secs(15)).await;
     }
+    // A158: hold `credential_changes.read()` across BOTH the single-account ownership check and
+    // the renewal calls so no concurrent upload/delete/reload can swap or share the file in between.
+    let _credential_guard = proxy.credential_changes.read().await;
     let accounts = {
         let state = proxy.state.read().await;
+        if let Some(target_name) = name
+            && let Some(expected) = expected_account_id
+        {
+            let ids = state.pool.accounts.values().filter(|a| a.name == target_name).map(|a| a.id.as_str()).collect::<Vec<_>>();
+            if ids.is_empty() {
+                return Err(missing());
+            }
+            if ids.len() != 1 || ids[0] != expected {
+                return Err(Failure(StatusCode::CONFLICT, "credential file does not uniquely match expected_account_id"));
+            }
+        }
         state.pool.accounts.values().filter(|a| !a.disabled && name.is_none_or(|name| a.name == name)).cloned().collect::<Vec<_>>()
     };
     if name.is_some() && accounts.is_empty() {
         return Err(missing());
     }
-    if name.is_none() && raw["all"] != true {
-        return Err(bad("name or all required"));
-    }
     let mut results = Vec::new();
     for account in accounts {
-        let renewed = proxy.token(&account, true).await.is_ok();
+        let renewed = proxy.token_holding_credential_read(&account, true).await.is_ok();
         if name.is_some() && !renewed {
             return Err(upstream());
         }
@@ -1142,37 +1363,232 @@ async fn reset_credit(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Value>) -
 }
 
 async fn start_window(State(proxy): State<Arc<Proxy>>, Json(raw): Json<Value>) -> Reply {
+    let mut result = start_rolling_window(&proxy, raw, None).await?;
+    result["usage"] = usage(&proxy.state.read().await.pool);
+    ok(result)
+}
+
+fn matches_selector(lane: Lane, selector: &str) -> bool {
+    lane.family().eq_ignore_ascii_case(selector) || Lane::parse(selector) == Some(lane)
+}
+
+pub(crate) async fn start_rolling_window(proxy: &Arc<Proxy>, raw: Value, family: Option<&str>) -> Result<Value, Failure> {
     let _guard = proxy.quota_actions.lock().await;
-    let account = select(&proxy, &raw).await?;
-    let model = text(&raw, &["model"]).filter(|model| model.len() <= 192).ok_or_else(|| bad("model required"))?;
-    if account.api_key || !matches!(account.lane, Lane::Claude | Lane::Codex) {
+    let selected = select(proxy, &raw).await?;
+    if family.is_some_and(|family| !matches_selector(selected.lane, family)) {
+        return Err(missing());
+    }
+    if !rolling::supports_synthetic(selected.lane) {
+        return Err(bad("bounded synthetic rolling-window start unsupported for this lane; use live touches"));
+    }
+    if selected.api_key {
         return Err(bad("rolling-window start unsupported for this account"));
     }
-    let now = Utc::now();
-    if account.windows.iter().any(|w| {
-        w.kind == contracts::providers::QuotaWindowKind::Session
-            && w.scope_model.is_none()
-            && w.resets_at.is_some_and(|at| at > now)
-            && (w.cadence == contracts::providers::ResetCadence::RollingOnUse || account.lane == Lane::Codex)
-    }) {
-        return Err(Failure(StatusCode::CONFLICT, "rolling window is already running"));
-    }
-    let account = proxy.token_account(&account, false).await.map_err(|_| upstream())?;
-    let path = if account.lane == Lane::Claude { "/v1/messages" } else { "/backend-api/codex/responses" };
-    let url = crate::router::upstream(&proxy, &account, &axum::http::Uri::from_static(path)).ok_or_else(upstream)?;
-    let request = proxy.http.post(url).bearer_auth(&account.access);
-    let request = if account.lane == Lane::Claude {
-        request
-            .header("anthropic-version", "2023-06-01")
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .json(&json!({"model":model,"max_tokens":1,"messages":[{"role":"user","content":"Hi"}]}))
-    } else {
-        openai_account(request, &account).json(&json!({"model":model,"stream":true,"store":false,"instructions":"Reply with OK.",
-            "input":[{"role":"user","content":[{"type":"input_text","text":"Hi"}]}]}))
+    let optional =
+        |field| raw.get(field).filter(|v| !v.is_null()).map(|v| v.as_str().ok_or_else(|| bad("invalid model or scope"))).transpose();
+    let model = optional("model")?;
+    let model_scope = model.and_then(|model| crate::pool::model_cooldown_scope(selected.lane, model));
+    let scope = optional("scope")?.or(model_scope.as_deref()).unwrap_or(rolling::scopes(selected.lane)[0]);
+    let scope =
+        rolling::scopes(selected.lane).iter().copied().find(|&supported| supported == scope).ok_or_else(|| bad("unknown rolling scope"))?;
+    let selected = hydrate_start_project(proxy, selected).await?;
+    let (account, model, touch) = {
+        let state = proxy.state.read().await;
+        let pool = &state.pool;
+        let account = pool.accounts.get(&selected.id).filter(|a| a.same_credential(&selected)).ok_or_else(missing)?;
+        let now = Utc::now();
+        let model = rolling::model(&pool.rolling_starter, account, pool.accounts.values(), scope, model, now)
+            .ok_or_else(|| bad("no valid model for rolling scope"))?;
+        if !account.eligible(now, model) {
+            return Err(Failure(StatusCode::CONFLICT, "account is unavailable for the rolling-window model"));
+        }
+        let touch = pool
+            .rolling_touches
+            .reserve(account, scope, TouchMethod::Synthetic, None, &pool.rolling_starter, now)
+            .ok_or(Failure(StatusCode::CONFLICT, "rolling window is running or account is unavailable"))?;
+        (account.clone(), model.to_owned(), touch)
     };
-    crate::router::run_window_start(proxy.clone(), &account, model, request).await.map_err(|_| upstream())?;
-    let refresh_error = proxy.refresh_usage(&account).await.err().map(|e| e.summary());
-    ok(json!({"usage":usage(&proxy.state.read().await.pool), "refresh_error":refresh_error}))
+    let refresh_error = synthetic_touch(proxy, &account, &model, touch).await?;
+    Ok(json!({"refresh_error":refresh_error, "scope":scope, "model":model}))
+}
+
+async fn hydrate_start_project(proxy: &Arc<Proxy>, account: Account) -> Result<Account, Failure> {
+    if account.lane != Lane::Google || account.project.is_some() || account.disabled {
+        return Ok(account);
+    }
+    let mut account = match proxy.token_account(&account, false).await {
+        Ok(account) => account,
+        Err(_) => {
+            let state = proxy.state.read().await;
+            let current = state.pool.accounts.get(&account.id).filter(|a| a.project.is_some()).ok_or_else(upstream)?;
+            let mut expected = account;
+            expected.project.clone_from(&current.project);
+            return current.same_credential(&expected).then(|| current.clone()).ok_or_else(missing);
+        }
+    };
+    let project = proxy.google_project_id(account.base.as_ref(), &account.access).await;
+    let mut state = proxy.state.write().await;
+    let current = state.pool.accounts.get_mut(&account.id).ok_or_else(missing)?;
+    account.project.clone_from(&current.project);
+    if !current.same_credential(&account) {
+        return Err(missing());
+    }
+    if current.project.is_none() && !current.disabled {
+        let project = project.filter(|project| !project.is_empty()).ok_or_else(upstream)?;
+        current.set_google_project(Some(project));
+        state.pool.rolling_touches.forget(&account.id);
+        state.pool.restore_discovered_cooldowns(Utc::now());
+        proxy.notify_hub_sync();
+    }
+    state.pool.accounts.get(&account.id).cloned().ok_or_else(missing)
+}
+
+async fn synthetic_touch(proxy: &Arc<Proxy>, account: &Account, model: &str, touch: TouchGuard) -> Result<Option<String>, Failure> {
+    let account = proxy.token_account(account, false).await.map_err(|_| upstream())?;
+    if !proxy
+        .state
+        .read()
+        .await
+        .pool
+        .accounts
+        .get(&account.id)
+        .is_some_and(|current| current.same_credential(&account) && current.eligible(Utc::now(), model))
+    {
+        return Err(Failure(StatusCode::CONFLICT, "account is unavailable for the rolling-window model"));
+    }
+    let path = match account.lane {
+        Lane::Claude => "/v1/messages",
+        Lane::Google => "/v1internal:generateContent",
+        Lane::Codex | Lane::Go => return Err(bad("bounded synthetic rolling-window start unsupported for this lane; use live touches")),
+    };
+    let url = crate::router::upstream(proxy, &account, &axum::http::Uri::from_static(path)).ok_or_else(upstream)?;
+    let request = |account: &Account| {
+        let request = proxy.http.post(url.clone()).bearer_auth(&account.access);
+        match account.lane {
+            Lane::Claude => request
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .json(&json!({"model":model,"max_tokens":1,"messages":[{"role":"user","content":"Hi"}]})),
+            Lane::Google => request
+                .header("user-agent", crate::router::ANTIGRAVITY_USER_AGENT)
+                .json(&json!({"model":model,"project":account.project,"request":{
+                    "generationConfig":{"maxOutputTokens":1},"contents":[{"role":"user","parts":[{"text":"Hi"}]}]}})),
+            Lane::Codex | Lane::Go => unreachable!("unsupported lane cannot build a synthetic touch"),
+        }
+    };
+    let refreshed = crate::router::run_window_start(proxy.clone(), &account, model, request).await.map_err(|_| upstream())?;
+    let touched_at = std::time::Instant::now();
+    touch.succeed();
+    let refresh_error = proxy.refresh_usage_after(refreshed.as_ref().unwrap_or(&account), touched_at).await.err().map(|e| e.summary());
+    Ok(refresh_error)
+}
+
+#[derive(Default, serde::Serialize)]
+pub(crate) struct SweepResult {
+    attempted: usize,
+    succeeded: usize,
+    refresh_errors: usize,
+}
+
+pub(crate) async fn sweep_rolling_windows(proxy: &Arc<Proxy>, manual: bool, family: Option<&str>) -> SweepResult {
+    let _guard = if manual {
+        proxy.quota_actions.lock().await
+    } else if let Ok(guard) = proxy.quota_actions.try_lock() {
+        guard
+    } else {
+        return SweepResult::default();
+    };
+    let active = |config: &RollingWindowStarterConfig, now| {
+        manual || (config.enabled && config.mode != RollingTouchMode::LiveOnly && rolling::active_hours(config, now))
+    };
+    let candidates: Vec<_> = {
+        let state = proxy.state.read().await;
+        if !active(&state.pool.rolling_starter, Utc::now()) {
+            return SweepResult::default();
+        }
+        state
+            .pool
+            .accounts
+            .values()
+            .filter(|a| {
+                !a.disabled
+                    && !a.api_key
+                    && rolling::supports_synthetic(a.lane)
+                    && family.is_none_or(|family| matches_selector(a.lane, family))
+                    && rolling::scopes(a.lane).iter().any(|scope| rolling::configured(&state.pool.rolling_starter, a.lane, scope))
+            })
+            .map(|a| a.id.clone())
+            .collect()
+    };
+    let mut result = SweepResult::default();
+    for id in candidates {
+        let selected = {
+            let state = proxy.state.read().await;
+            if !active(&state.pool.rolling_starter, Utc::now()) {
+                return result;
+            }
+            state.pool.accounts.get(&id).cloned()
+        };
+        let Some(selected) = selected else { continue };
+        let Ok(selected) = hydrate_start_project(proxy, selected).await else { continue };
+        for &scope in rolling::scopes(selected.lane) {
+            let (account, model, touch) = {
+                let state = proxy.state.read().await;
+                let pool = &state.pool;
+                let config = &pool.rolling_starter;
+                let now = Utc::now();
+                if !active(config, now) {
+                    return result;
+                }
+                let Some(account) =
+                    pool.accounts.get(&selected.id).filter(|a| a.same_credential(&selected) && rolling::configured(config, a.lane, scope))
+                else {
+                    continue;
+                };
+                let Some(model) = rolling::model(config, account, pool.accounts.values(), scope, None, now) else { continue };
+                // A129: automatic synthetic sweeps respect `touch_higher_tiers = false` under
+                // `tier_ascending` just like opportunistic live traffic.
+                if !manual && !config.touch_higher_tiers && pool.policy.strategy == RouteStrategy::TierAscending {
+                    let lowest_tier = pool
+                        .accounts
+                        .values()
+                        .filter(|a| !a.disabled && !a.api_key && a.lane == account.lane && a.eligible(now, model))
+                        .map(Account::tier_rank)
+                        .min_by(f64::total_cmp);
+                    if lowest_tier.is_some_and(|lowest| account.tier_rank() > lowest) {
+                        continue;
+                    }
+                }
+                let grace = if manual || config.mode == RollingTouchMode::Synthetic { 0 } else { config.opportunistic_grace_mins };
+                let Some(touch) = pool.rolling_touches.reserve(
+                    account,
+                    scope,
+                    TouchMethod::Synthetic,
+                    Some(chrono::TimeDelta::minutes(i64::from(grace))),
+                    config,
+                    now,
+                ) else {
+                    continue;
+                };
+                (account.clone(), model.to_owned(), touch)
+            };
+            result.attempted += 1;
+            if let Ok(refresh_error) = synthetic_touch(proxy, &account, &model, touch).await {
+                result.succeeded += 1;
+                result.refresh_errors += usize::from(refresh_error.is_some());
+            }
+        }
+    }
+    result
+}
+
+#[derive(Deserialize)]
+struct SweepQuery {
+    family: Option<String>,
+}
+
+async fn sweep_windows(State(proxy): State<Arc<Proxy>>, Query(query): Query<SweepQuery>) -> Reply {
+    ok(json!(sweep_rolling_windows(&proxy, true, query.family.as_deref()).await))
 }
 
 #[derive(Deserialize)]

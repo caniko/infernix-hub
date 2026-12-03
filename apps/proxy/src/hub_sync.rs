@@ -8,7 +8,7 @@ use std::{
 use chrono::Utc;
 use contracts::{client::HubClient, providers::*};
 use serde_json::json;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::{
     Proxy,
@@ -17,7 +17,6 @@ use crate::{
 };
 
 const FAMILIES: [&str; 3] = ["claude", "antigravity", "opencode"];
-const ROUTER_ID: &str = "fleetix-proxy";
 const DEADLINE: Duration = Duration::from_secs(10);
 
 pub async fn poll_quota(proxy: Arc<Proxy>) {
@@ -26,6 +25,7 @@ pub async fn poll_quota(proxy: Arc<Proxy>) {
     loop {
         ticks.tick().await;
         let _ = management::refresh_selected(&proxy, None, None).await;
+        management::sweep_rolling_windows(&proxy, false, None).await;
     }
 }
 
@@ -44,12 +44,20 @@ pub async fn run(proxy: Arc<Proxy>, url: String, token: String) {
     let hub = HubClient::new(url, token);
     let host = proxy.source_host.clone();
     let user = proxy.source_user.clone();
-    let claim =
-        ClaimOperationsIn { host: host.clone(), unix_user: user.clone(), provider_ids: FAMILIES.map(str::to_owned).into(), limit: 10 };
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
+    let claim = ClaimOperationsIn {
+        host: host.clone(),
+        unix_user: user.clone(),
+        provider_ids: FAMILIES.map(str::to_owned).into(),
+        router_id: Some(router_id),
+        limit: 10,
+    };
     let mut receipts = VecDeque::new();
     let mut tick = interval(Duration::from_secs(3));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut observation_due = true;
+    let mut observation_retry_at = Instant::now();
+    let mut observation_backoff = Duration::from_secs(3);
     let mut count = 0_u8;
     loop {
         tokio::select! {
@@ -62,15 +70,33 @@ pub async fn run(proxy: Arc<Proxy>, url: String, token: String) {
                 observation_due = true;
             }
         }
-        if observation_due || count == 0 {
+        observation_due |= count == 0;
+        if observation_due && Instant::now() >= observation_retry_at {
             let batches = observations(&proxy, &host, &user).await;
             let results = futures_util::future::join_all(
                 batches.iter().map(|batch| timeout(DEADLINE, hub.ingest_provider_observations(&batch.provider_id, batch))),
             )
             .await;
-            observation_due = results.iter().any(|r| !matches!(r, Ok(Ok(_))));
+            observation_due = false;
+            for (batch, result) in batches.iter().zip(results) {
+                let failure = match result {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(_)) => "request_failed",
+                    Err(_) => "timeout",
+                };
+                observation_due = true;
+                tracing::warn!(
+                    provider = batch.provider_id,
+                    failure,
+                    retry_secs = observation_backoff.as_secs(),
+                    "hub observation delivery failed"
+                );
+            }
             if observation_due {
-                proxy.log("warn", "hub observation delivery failed").await;
+                observation_retry_at = Instant::now() + observation_backoff;
+                observation_backoff = (observation_backoff * 2).min(Duration::from_secs(60));
+            } else {
+                observation_backoff = Duration::from_secs(3);
             }
         }
 
@@ -125,7 +151,7 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
     FAMILIES
         .into_iter()
         .map(|family| {
-            let capabilities: BTreeSet<_> = [
+            let mut capabilities: BTreeSet<_> = [
                 RefreshQuota,
                 SetEnabled,
                 SetPriority,
@@ -143,8 +169,12 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                 UndoClientWiring,
             ]
             .into();
+            capabilities.insert(ConfigureRollingStarter);
             let lanes =
                 [Lane::Claude, Lane::Codex, Lane::Google, Lane::Go].into_iter().filter(|lane| lane.family() == family).collect::<Vec<_>>();
+            if lanes.iter().copied().any(crate::rolling::supports_synthetic) {
+                capabilities.insert(TriggerRollingStart);
+            }
             let picks: BTreeSet<_> = lanes.iter().filter_map(|lane| pool.preview(*lane)).collect();
             let mut enabled = 0;
             let mut unavailable = 0;
@@ -164,12 +194,16 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                     if !a.can_probe_quota() {
                         account_caps.remove(&RefreshQuota);
                     }
+                    if a.api_key || !crate::rolling::supports_synthetic(a.lane) {
+                        account_caps.remove(&TriggerRollingStart);
+                    }
                     let is_next = picks.contains(&a.id);
                     ModelAccount {
                         id: a.hub_id_for(host, user),
                         provider_id: family.into(),
                         source_account_id: a.id.clone(),
                         lane: Some(a.lane.name().to_owned()),
+                        lane_observed: true,
                         display_name: crate::error_classify::safe_label(a),
                         email: None,
                         masked_email: a.email.as_deref().map(mask_email),
@@ -194,6 +228,7 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                         last_error_observed: true,
                         is_active: false,
                         is_preferred: pool.preferred(a.lane) == Some(a.id.as_str()),
+                        is_preferred_observed: true,
                         is_next_pick: is_next,
                         enrollment_state: if a.observed.is_some() { EnrollmentState::Verified } else { EnrollmentState::Deployed },
                         host: Some(host.into()),
@@ -206,16 +241,39 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                         failure_count: a.failure,
                         windows: a.windows.clone(),
                         reset_grant: a.grants.iter().max_by_key(|g| (g.applicable, g.available_count)).cloned(),
-                        rolling_starter: None,
+                        rolling_starter: pool.rolling_touches.account_status(a, &pool.rolling_starter, at),
                     }
                 })
                 .collect();
             let models: BTreeSet<_> = pool.accounts.values().filter(|a| a.lane.family() == family).flat_map(|a| a.models.iter()).collect();
             let mut policy = pool.policy.clone();
-            policy.preferred_account_id = accounts.iter().find(|a| a.is_preferred).map(|a| a.id.clone());
+            // A146: distinguish an intentional `None` from an unresolved configured preference;
+            // withhold full policy certification when the configured account is missing while
+            // still certifying all other policy fields and `rolling_starter`.
+            let (resolved_pref, policy_resolved) = match pool.policy.preferred_account_id.as_deref() {
+                Some(id) => match pool.find(id) {
+                    Some(a) => (Some(a.hub_id_for(host, user)), true),
+                    None => (None, false),
+                },
+                None => (None, true),
+            };
+            policy.preferred_account_id = resolved_pref;
+            let observed_policy_fields = (!policy_resolved).then(|| {
+                contracts::providers::ObservedPolicyField::ALL
+                    .into_iter()
+                    .filter(|f| *f != contracts::providers::ObservedPolicyField::PreferredAccountId)
+                    .collect()
+            });
+            let router_id = pool.router_instance_id.clone();
             policy.applied_preferred_by_lane =
                 accounts.iter().filter(|a| a.is_preferred).filter_map(|a| Some((a.lane.clone()?, a.id.clone()))).collect();
-            policy.last_used_account_id = accounts.iter().filter_map(|a| Some((a.last_used_at?, &a.id))).max().map(|(_, id)| id.clone());
+            if let Some((at, id)) = accounts.iter().filter_map(|a| Some((a.last_used_at?, &a.id))).max() {
+                policy.last_used_account_id = Some(id.clone());
+                policy.last_used_at = Some(at);
+            } else {
+                policy.last_used_account_id = None;
+                policy.last_used_at = None;
+            }
             let (last_used_by_lane, last_used_at_by_lane) = family_lanes(family)
                 .filter_map(|lane| {
                     let (at, id) = accounts
@@ -251,7 +309,8 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                 account_inventory_complete: true,
                 health,
                 status_message,
-                router_id: Some(ROUTER_ID.into()),
+                router_id: Some(router_id.clone()),
+                replace_router_owner: false,
                 capabilities,
                 evidence_kinds: [
                     EvidenceKind::AccountInventory,
@@ -280,12 +339,13 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                     .collect(),
                 routing_status: Some(RoutingView {
                     provider_id: family.into(),
-                    router_id: Some(ROUTER_ID.into()),
-                    revision: pool.revision,
+                    router_id: Some(router_id.clone()),
+                    revision: pool.config_revision,
+                    cas_revision: None,
                     policy,
                     clients: clients.clone(),
                     runtime: Some(ProxyRuntimeStatus {
-                        router_id: ROUTER_ID.into(),
+                        router_id,
                         running: true,
                         endpoint: Some(proxy.config.url.clone()),
                         port: Some(proxy.config.bind.port()),
@@ -301,7 +361,20 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                     }),
                     lockouts: vec![],
                     recent_logs: state.logs.iter().cloned().collect(),
-                    rolling_starter: RollingWindowStarterConfig::default(),
+                    rolling_starter: pool.rolling_starter.clone(),
+                    provenance_version: contracts::providers::ROUTING_PROVENANCE_VERSION,
+                    revision_observed: true,
+                    policy_revision: policy_resolved.then_some(pool.config_revision),
+                    rolling_starter_revision: Some(pool.config_revision),
+                    preferences_revision: Some(pool.config_revision),
+                    preferences_observed: true,
+                    observed_policy_fields,
+                    unresolvable_policy_fields: if policy_resolved {
+                        std::collections::BTreeSet::new()
+                    } else {
+                        std::collections::BTreeSet::from([contracts::providers::ObservedPolicyField::PreferredAccountId])
+                    },
+                    rolling_starter_observed: true,
                 }),
                 proxy_logs: vec![],
             }
@@ -324,11 +397,39 @@ fn applied_preferences(pool: &Pool, family: &str) -> BTreeMap<String, String> {
     family_lanes(family).filter_map(|lane| Some((lane.name().to_owned(), pool.hub_id(pool.find(pool.preferred(lane)?)?)))).collect()
 }
 
+fn hub_policy(pool: &Pool) -> Option<contracts::providers::RoutingPolicy> {
+    let mut policy = pool.policy.writable();
+    match pool.policy.preferred_account_id.as_deref() {
+        Some(id) => {
+            policy.preferred_account_id = Some(pool.hub_id(pool.find(id)?));
+            Some(policy)
+        }
+        None => Some(policy),
+    }
+}
+
+// A197: when the router retains a `preferred_account_id` that no longer resolves in its pool,
+// report `unresolvable_policy_fields: ["preferred_account_id"]` explicitly on the receipt instead
+// of silently omitting `policy`, so Hub never infers a false clear certification.
+fn attach_policy_receipt(receipt: &mut serde_json::Value, policy: Option<contracts::providers::RoutingPolicy>) {
+    if let Some(policy) = policy {
+        receipt["policy"] = json!(policy);
+    } else {
+        receipt["unresolvable_policy_fields"] = json!([contracts::providers::ObservedPolicyField::PreferredAccountId]);
+    }
+}
+
 pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result<serde_json::Value, Failure> {
     use axum::http::StatusCode;
     let family = op.provider_id.as_str();
     if !FAMILIES.contains(&family) {
         return Err(Failure(StatusCode::NOT_FOUND, "unknown provider"));
+    }
+    // A134 + R20: fence execution unconditionally against missing or mismatched router bindings
+    // BEFORE mutating any local state or sweeping this proxy's pool.
+    let actual_router = proxy.state.read().await.pool.router_instance_id.clone();
+    if op.target_router_id.as_deref() != Some(actual_router.as_str()) {
+        return Err(Failure(StatusCode::CONFLICT, "operation targets a different or unbound router instance"));
     }
     match &op.command {
         ProviderCommand::Quota(QuotaCommand::RefreshQuota { account_id }) => {
@@ -338,25 +439,74 @@ pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result
                 return Err(Failure(StatusCode::BAD_GATEWAY, "one or more quota probes failed"));
             }
         }
+        ProviderCommand::Quota(QuotaCommand::ConfigureRollingStarter { config }) => {
+            let (view, policy, revision) = management::configure_starter(&proxy, Some(config.clone()), op.expected_revision).await?;
+            let mut receipt = json!({"config": view["config"], "rolling_starter": view["config"], "revision": revision});
+            attach_policy_receipt(&mut receipt, policy);
+            return Ok(receipt);
+        }
+        ProviderCommand::Quota(QuotaCommand::ResetRollingStarter) => {
+            let (view, policy, revision) = management::configure_starter(&proxy, None, op.expected_revision).await?;
+            let mut receipt = json!({"config": view["config"], "rolling_starter": view["config"], "revision": revision});
+            attach_policy_receipt(&mut receipt, policy);
+            return Ok(receipt);
+        }
+        ProviderCommand::Quota(QuotaCommand::TriggerRollingStart { account_id, model_id, scope }) => {
+            return management::start_rolling_window(&proxy, json!({"account_id":account_id,"model":model_id,"scope":scope}), Some(family))
+                .await;
+        }
+        ProviderCommand::Quota(QuotaCommand::SweepRollingStarts) => {
+            return Ok(json!(management::sweep_rolling_windows(&proxy, true, Some(family)).await));
+        }
+        ProviderCommand::Routing(RoutingCommand::ResetRoutePolicy) => {
+            let (_, policy, starter, revision) = management::reset_routing_policy(&proxy, op.expected_revision).await?;
+            let mut receipt = json!({"rolling_starter": starter, "revision": revision});
+            attach_policy_receipt(&mut receipt, policy);
+            return Ok(receipt);
+        }
         ProviderCommand::Routing(RoutingCommand::ApplyClientWiring { client_id } | RoutingCommand::ReapplyClientWiring { client_id }) => {
             management::wire_client(proxy, client_id, false).await?
         }
         ProviderCommand::Routing(RoutingCommand::UndoClientWiring { client_id }) => management::wire_client(proxy, client_id, true).await?,
         command => {
             let _credential_guard = if matches!(command, ProviderCommand::Account(c) if !matches!(c, AccountCommand::SetCapacity { .. })) {
-                Some(proxy.oauth_refresh.lock().await)
+                Some(proxy.credential_changes.write().await)
             } else {
                 None
             };
             let pool = &mut proxy.state.write().await.pool;
             match command {
                 ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) => {
-                    if let Some(id) = policy.preferred_account_id.as_deref() {
+                    if let Some(expected) = op.expected_revision
+                        && pool.config_revision != expected
+                    {
+                        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+                    }
+                    if let Some(id) = policy.preferred_account_id.as_deref()
+                        && !pool
+                            .policy
+                            .preferred_account_id
+                            .as_deref()
+                            .zip(pool.find(id))
+                            .is_some_and(|(current, account)| pool.find(current).is_some_and(|preferred| preferred.id == account.id))
+                    {
                         scope(pool, family, id)?;
                     }
                     management::update_policy(pool, policy.clone())?;
+                    let mut receipt = json!({
+                        "applied": true,
+                        "rolling_starter": pool.rolling_starter,
+                        "revision": pool.config_revision
+                    });
+                    attach_policy_receipt(&mut receipt, hub_policy(pool));
+                    return Ok(receipt);
                 }
                 ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id, lane }) => {
+                    if let Some(expected) = op.expected_revision
+                        && pool.config_revision != expected
+                    {
+                        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+                    }
                     if account_id.is_none() && lane.is_some() {
                         return Err(Failure(StatusCode::BAD_REQUEST, "use clear_lane_override to clear a lane"));
                     }
@@ -380,20 +530,41 @@ pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result
                         management::clear_overrides(pool, &family_lanes(family).collect::<Vec<_>>(), false)?;
                         None
                     };
-                    let mut receipt = json!({"ok": true, "applied": true, "applied_account_id": applied,
-                        "applied_preferred_by_lane": applied_preferences(pool, family)});
+                    let mut receipt = json!({
+                        "ok": true,
+                        "applied": true,
+                        "applied_account_id": applied,
+                        "applied_preferred_by_lane": applied_preferences(pool, family),
+                        "rolling_starter": pool.rolling_starter,
+                        "revision": pool.config_revision
+                    });
+                    attach_policy_receipt(&mut receipt, hub_policy(pool));
                     if let Some(lane) = lane {
                         receipt["lane"] = json!(lane.name());
                     }
                     return Ok(receipt);
                 }
                 ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+                    if let Some(expected) = op.expected_revision
+                        && pool.config_revision != expected
+                    {
+                        return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+                    }
                     let lane = Lane::parse(lane)
                         .filter(|lane| lane.family() == family)
                         .ok_or(Failure(StatusCode::BAD_REQUEST, "lane does not belong to provider"))?;
                     management::override_account(pool, Some(lane), None)?;
-                    return Ok(json!({"ok": true, "applied": true, "lane": lane.name(), "applied_account_id": null,
-                        "applied_preferred_by_lane": applied_preferences(pool, family)}));
+                    let mut receipt = json!({
+                        "ok": true,
+                        "applied": true,
+                        "lane": lane.name(),
+                        "applied_account_id": null,
+                        "applied_preferred_by_lane": applied_preferences(pool, family),
+                        "rolling_starter": pool.rolling_starter,
+                        "revision": pool.config_revision
+                    });
+                    attach_policy_receipt(&mut receipt, hub_policy(pool));
+                    return Ok(receipt);
                 }
                 ProviderCommand::Routing(RoutingCommand::MoveConversation { session_id, target_account_id, include_subagents }) => {
                     scope(pool, family, target_account_id)?;

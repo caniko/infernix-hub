@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Read,
     net::IpAddr,
@@ -166,6 +166,10 @@ fn str_field(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn quota_scope_field(v: &Value) -> Option<&str> {
+    v.as_str().map(trim_quota_scope).filter(|s| !s.is_empty())
+}
+
 fn datetime(v: &Value) -> Option<DateTime<Utc>> {
     str_field(v)?.parse().ok()
 }
@@ -237,12 +241,17 @@ pub(super) async fn run(client: &HubClient, options: Options) -> Result<()> {
         }
     }
     if options.claim_ops && !supported.is_empty() {
-        let input =
-            ClaimOperationsIn { host: collector.host.clone(), unix_user: collector.user.clone(), provider_ids: supported, limit: 10 };
+        let input = ClaimOperationsIn {
+            host: collector.host.clone(),
+            unix_user: collector.user.clone(),
+            router_id: None,
+            provider_ids: supported,
+            limit: 10,
+        };
         for op in client.claim_provider_operations(&input).await? {
             let result = collector.execute(client, &op).await;
             let receipt = match result {
-                Ok(()) => OperationReceiptIn { status: OperationStatus::Succeeded, receipt: Some(json!({"applied": true})), error: None },
+                Ok(receipt) => OperationReceiptIn { status: OperationStatus::Succeeded, receipt: Some(receipt), error: None },
                 Err((status, reason)) => OperationReceiptIn { status, receipt: None, error: Some(reason.into()) },
             };
             let reported = client.report_provider_operation_receipt(op.id, &receipt).await?;
@@ -410,6 +419,7 @@ impl Collector {
                 let mut a = model_account(provider, id, entry.label.as_deref().unwrap_or(id));
                 let deployed = entry.deployments.iter().any(|d| d.host == self.host && d.user == self.user);
                 a.is_preferred = Some(id.as_str()) == selected;
+                a.is_preferred_observed = selected.is_some();
                 a.enrollment_state = if a.is_preferred {
                     EnrollmentState::Selected
                 } else if deployed {
@@ -424,6 +434,7 @@ impl Collector {
         for mut a in local.into_iter().chain(proxy_accounts) {
             if let Some(catalogued) = accounts.get(&a.id) {
                 a.is_preferred |= catalogued.is_preferred;
+                a.is_preferred_observed |= catalogued.is_preferred_observed;
                 a.display_name.clone_from(&catalogued.display_name);
             }
             accounts.insert(a.id.clone(), a);
@@ -452,6 +463,7 @@ impl Collector {
             health,
             status_message: None,
             router_id: None,
+            replace_router_owner: false,
             capabilities,
             evidence_kinds: [EvidenceKind::AccountInventory, EvidenceKind::QuotaWindows, EvidenceKind::ResetGrants].into(),
             accounts,
@@ -496,36 +508,305 @@ impl Collector {
         Some(format!("{provider}:{}:{}:{id}", self.host, self.user))
     }
 
-    fn proxy_accounts(&self, provider: &str, rows: &[Value], now: DateTime<Utc>) -> Vec<ModelAccount> {
-        rows.iter()
-            .filter_map(|row| {
-                let id = self.proxy_id(provider, row)?;
-                let source_id = id.strip_prefix(provider)?.strip_prefix(':')?;
-                let mut a = model_account(provider, source_id, str_field(&row["label"]).unwrap_or("Local proxy account"));
-                a.lane = proxy_family(provider, row).map(|name| {
-                    match name {
-                        "openai" => "codex",
-                        "opencode" => "opencode-go",
-                        name => name,
-                    }
-                    .to_owned()
-                });
-                a.masked_email = str_field(&row["email"]).map(mask_email);
-                a.plan = str_field(&row["plan"]["label"]).map(str::to_owned);
-                a.enabled = row["disabled"].as_bool() != Some(true);
-                a.priority = row["priority"].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(0);
-                a.weight = row["weight"].as_u64().and_then(|n| i32::try_from(n).ok()).map_or(1, |n| n as u32);
-                a.is_preferred = row["preferred"].as_bool() == Some(true);
-                a.is_next_pick = row["next_pick"].as_bool() == Some(true);
-                a.cooldown_until = datetime(&row["cooldown_until"]);
-                a.last_observed_at = datetime(&row["observed_at"]);
-                a.enrollment_state = if a.last_observed_at.is_some() { EnrollmentState::Verified } else { EnrollmentState::Deployed };
-                a.last_error = serde_json::from_value::<AccountError>(row["last_error"].clone()).ok().map(AccountError::sanitized);
-                a.last_error_observed = a.last_error.is_some() || row.get("last_error").is_some_and(Value::is_null);
-                let legacy_error = a.last_error.is_none() && matches!(row["status"].as_str(), Some("error" | "unavailable"));
-                if legacy_error {
-                    a.enrollment_state = EnrollmentState::Error;
+    fn row_selectors(&self, row: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        for key in ["id", "name", "auth_index", "enrollment", "provenance_enrollment", "hub_id"] {
+            if let Some(val) = str_field(&row[key]) {
+                out.push(val.to_owned());
+            }
+        }
+        if let Some(raw_id) = str_field(&row["id"]).or_else(|| str_field(&row["name"])) {
+            let raw_prov = str_field(&row["provider"]).or_else(|| str_field(&row["type"]));
+            let raw_lane = str_field(&row["lane"]);
+            // R57.4: synthesize ONLY the actual native proxy `Account::hub_id()` short alias
+            // (`Lane::family():<id>`, where Codex/OpenCode-Go use `"opencode"`, never `"codex"`),
+            // matching `Pool::find` and `SpillwayProxyProvider::row_native_short_alias_prefix`.
+            let lane_to_family = |name: &str| match name {
+                "claude" | "anthropic" => Some("claude"),
+                "antigravity" | "google" | "gemini" => Some("antigravity"),
+                "opencode" | "opencode-go" | "go" | "codex" | "openai" | "openai_compat" => Some("opencode"),
+                _ => None,
+            };
+            if let Some(prefix) = raw_lane.and_then(lane_to_family).or_else(|| raw_prov.and_then(lane_to_family)) {
+                out.push(format!("{prefix}:{raw_id}"));
+                if str_field(&row["hub_id"]).is_none() {
+                    out.push(format!("{prefix}:{}:{}:{raw_id}", self.host, self.user));
                 }
+            }
+        }
+        out
+    }
+
+    fn analyze_proxy_inventory(&self, provider: &str, rows: &[Value]) -> AnalyzedProxyInventory {
+        let mut ambiguous_ids: BTreeSet<String> = BTreeSet::new();
+        let mut meta: BTreeMap<String, CliAccountMeta> = BTreeMap::new();
+        let mut selector_owners: BTreeMap<String, SelectorOwner> = BTreeMap::new();
+        for row in rows {
+            let id = self.proxy_id(provider, row);
+            // R46.1 + R46.13: index every selector recognized by native proxy `Pool::find` in a
+            // single O(N log N) pass so collision checks never rescan the inventory quadratically.
+            for sel in self.row_selectors(row) {
+                match selector_owners.get_mut(&sel) {
+                    Some(SelectorOwner::One(prev)) if *prev != id => {
+                        *selector_owners.get_mut(&sel).unwrap() = SelectorOwner::Conflict;
+                    }
+                    None => {
+                        selector_owners.insert(sel, SelectorOwner::One(id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(id) = id else {
+                continue;
+            };
+            let idx = str_field(&row["auth_index"]).map(str::to_owned);
+            let disabled = row["disabled"].as_bool() == Some(true);
+            let is_api_key = row["api_key"].is_object();
+            let row_pref = row["preferred"].as_bool();
+            if let Some(existing) = meta.get_mut(&id) {
+                if let Some(ref i) = idx {
+                    if existing.auth_index.as_deref().is_some_and(|prev| prev != i) {
+                        ambiguous_ids.insert(id.clone());
+                    } else if existing.auth_index.is_none() {
+                        existing.auth_index = Some(i.clone());
+                    }
+                }
+                if existing.disabled != disabled || existing.is_api_key != is_api_key {
+                    ambiguous_ids.insert(id.clone());
+                }
+                // R46.8: aggregate explicit `preferred` evidence across compatible rows
+                // independently of row order, rejecting contradictory booleans as ambiguous.
+                if let Some(p) = row_pref {
+                    if existing.preferred.is_some_and(|prev| prev != p) {
+                        ambiguous_ids.insert(id.clone());
+                    } else {
+                        existing.preferred = Some(p);
+                    }
+                }
+                if existing.lane.observe(provider, row).is_err() || existing.lane.is_ambiguous() {
+                    ambiguous_ids.insert(id);
+                }
+            } else {
+                let mut lane = CliAccountLaneAgg::default();
+                if lane.observe(provider, row).is_err() || lane.is_ambiguous() {
+                    ambiguous_ids.insert(id.clone());
+                }
+                meta.insert(id, CliAccountMeta { auth_index: idx, disabled, is_api_key, lane, preferred: row_pref });
+            }
+        }
+        for (id, m) in &meta {
+            if let Some(idx) = m.auth_index.as_deref()
+                && selector_owners.get(idx) != Some(&SelectorOwner::One(Some(id.clone())))
+            {
+                ambiguous_ids.insert(id.clone());
+            }
+        }
+        AnalyzedProxyInventory { meta, ambiguous_ids }
+    }
+
+    fn proxy_accounts(&self, provider: &str, rows: &[Value], now: DateTime<Utc>) -> Vec<ModelAccount> {
+        let analyzed = self.analyze_proxy_inventory(provider, rows);
+        let mut merged: BTreeMap<String, (ModelAccount, Option<String>, bool)> = BTreeMap::new();
+        for row in rows {
+            let Some(id) = self.proxy_id(provider, row) else {
+                continue;
+            };
+            if analyzed.ambiguous_ids.contains(&id) {
+                continue;
+            }
+            let Some(meta) = analyzed.meta.get(&id) else {
+                continue;
+            };
+            let Some(source_id) = id.strip_prefix(provider).and_then(|rest| rest.strip_prefix(':')) else {
+                continue;
+            };
+            let (lane, lane_observed) = meta.lane.resolved();
+            let row_label = str_field(&row["label"]);
+            let row_email = str_field(&row["email"]).map(mask_email);
+            let row_plan = str_field(&row["plan"]["label"]).map(str::to_owned);
+            let row_mult =
+                row["tier_multiplier"].as_f64().or_else(|| row["plan"]["multiplier"].as_f64()).filter(|m| m.is_finite() && *m > 0.0);
+            let row_priority = row["priority"].as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or(0);
+            let row_weight = row["weight"].as_u64().and_then(|n| i32::try_from(n).ok()).map_or(1, |n| n as u32);
+            let row_next_pick = row["next_pick"].as_bool() == Some(true);
+            let row_cooldown = datetime(&row["cooldown_until"]);
+            let row_observed = datetime(&row["observed_at"]);
+            let row_error = serde_json::from_value::<AccountError>(row["last_error"].clone()).ok().map(AccountError::sanitized);
+            let row_error_observed = row_error.is_some() || row.get("last_error").is_some_and(Value::is_null);
+            let row_legacy_error = row_error.is_none() && matches!(row["status"].as_str(), Some("error" | "unavailable"));
+            let row_windows: Vec<QuotaWindow> = row["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|w| {
+                    let key = str_field(&w["key"])?;
+                    let used = w["used_percent"].as_f64().filter(|v| v.is_finite()).map(|n| n.clamp(0.0, 100.0));
+                    let remaining = w["remaining_percent"]
+                        .as_f64()
+                        .filter(|v| v.is_finite())
+                        .map(|n| n.clamp(0.0, 100.0))
+                        .or_else(|| used.map(|n| 100.0 - n));
+                    let used_amount = w["used_amount"].as_f64().filter(|v| v.is_finite());
+                    let limit_amount = w["limit_amount"].as_f64().filter(|v| v.is_finite());
+                    let currency = str_field(&w["currency"]).map(str::to_owned);
+                    let explicit_kind = serde_json::from_value::<QuotaWindowKind>(w["kind"].clone()).ok();
+                    let explicit_unit = serde_json::from_value::<QuotaUnit>(w["unit"].clone()).ok();
+                    let stale = w["stale"].as_bool() == Some(true);
+                    let minutes = w["duration_seconds"].as_u64().and_then(|n| u32::try_from(n / 60).ok()).filter(|n| *n > 0);
+                    let scope_model = quota_scope_field(&w["scope_model"]).or_else(|| quota_scope_field(&w["model"])).map(str::to_owned);
+                    let is_model_scoped =
+                        scope_model.is_some() || explicit_kind == Some(QuotaWindowKind::ModelScoped) || w["scoped"].as_bool() == Some(true);
+                    let status = match w["status"].as_str() {
+                        Some("allowed") => QuotaStatus::Allowed,
+                        Some("warning" | "allowed_warning") => QuotaStatus::Warning,
+                        Some("rejected") => QuotaStatus::Rejected,
+                        _ => QuotaStatus::Unknown,
+                    };
+                    let has_measurement = used.is_some() || remaining.is_some() || used_amount.is_some() || limit_amount.is_some();
+                    Some(QuotaWindow {
+                        window_key: key.into(),
+                        label: quota_scope_field(&w["label"])
+                            .unwrap_or(if is_model_scoped && scope_model.is_none() { "" } else { key })
+                            .into(),
+                        kind: explicit_kind.unwrap_or_else(|| {
+                            if is_model_scoped {
+                                QuotaWindowKind::ModelScoped
+                            } else {
+                                match minutes {
+                                    Some(300) => QuotaWindowKind::Session,
+                                    Some(1440) => QuotaWindowKind::Daily,
+                                    Some(10080) => QuotaWindowKind::Weekly,
+                                    _ => QuotaWindowKind::Custom,
+                                }
+                            }
+                        }),
+                        unit: explicit_unit.unwrap_or(QuotaUnit::Percent),
+                        used_percent: used,
+                        remaining_percent: remaining,
+                        used_amount,
+                        limit_amount,
+                        currency,
+                        resets_at: datetime(&w["resets_at"]),
+                        window_duration_mins: minutes,
+                        cadence: match w["reset_cadence"].as_str() {
+                            Some("on_use") => ResetCadence::RollingOnUse,
+                            Some("fixed") => ResetCadence::Fixed,
+                            _ => ResetCadence::Unknown,
+                        },
+                        scope_model,
+                        status,
+                        observation_state: match (has_measurement, stale) {
+                            (true, true) => QuotaObservationState::StaleLastGood,
+                            (true, false) => QuotaObservationState::Measured,
+                            (false, _) => QuotaObservationState::Unavailable,
+                        },
+                        observed_at: datetime(&w["observed_at"]).or(row_observed),
+                        stale,
+                        error_reason: None,
+                    })
+                })
+                .collect();
+
+            let (a, explicit_label, legacy_error) = merged.entry(id.clone()).or_insert_with(|| {
+                let mut a = model_account(provider, source_id, "Local proxy account");
+                a.lane = lane;
+                a.lane_observed = lane_observed;
+                a.enabled = !meta.disabled;
+                if let Some(pref) = meta.preferred {
+                    a.is_preferred = pref;
+                    a.is_preferred_observed = true;
+                } else {
+                    a.is_preferred = false;
+                }
+                if meta.auth_index.is_some() && !meta.is_api_key {
+                    a.capabilities.extend([REFRESH, OVERRIDE, ProviderCapability::ClearLaneOverride]);
+                }
+                a.priority = row_priority;
+                a.weight = row_weight;
+                (a, None, false)
+            });
+
+            if let Some(label) = row_label
+                && explicit_label.as_deref().is_none_or(|cur| label < cur)
+            {
+                *explicit_label = Some(label.to_owned());
+            }
+            if let Some(email) = row_email
+                && a.masked_email.as_deref().is_none_or(|cur| email.as_str() < cur)
+            {
+                a.masked_email = Some(email);
+            }
+            if let Some(plan) = row_plan
+                && a.plan.as_deref().is_none_or(|cur| plan.as_str() < cur)
+            {
+                a.plan = Some(plan);
+            }
+            if let Some(mult) = row_mult {
+                a.tier_multiplier = Some(a.tier_multiplier.map_or(mult, |prev| prev.min(mult)));
+            }
+            a.priority = a.priority.max(row_priority);
+            a.weight = a.weight.max(row_weight);
+            a.is_next_pick |= row_next_pick;
+            if let Some(cd) = row_cooldown
+                && a.cooldown_until.is_none_or(|cur| cd > cur)
+            {
+                a.cooldown_until = Some(cd);
+            }
+            if let Some(obs) = row_observed
+                && a.last_observed_at.is_none_or(|cur| obs > cur)
+            {
+                a.last_observed_at = Some(obs);
+            }
+            a.last_error_observed |= row_error_observed;
+            if let Some(err) = row_error {
+                let replace = a.last_error.as_ref().is_none_or(|cur| {
+                    (
+                        err.blocks_routing(now),
+                        err.occurred_at,
+                        err.backoff_until,
+                        err.consecutive_count,
+                        err.kind.as_str(),
+                        err.source.as_str(),
+                        err.http_status,
+                        err.provider_code.as_deref(),
+                        err.message.as_str(),
+                        err.action_hint.as_deref(),
+                        err.action_url.as_deref(),
+                    ) > (
+                        cur.blocks_routing(now),
+                        cur.occurred_at,
+                        cur.backoff_until,
+                        cur.consecutive_count,
+                        cur.kind.as_str(),
+                        cur.source.as_str(),
+                        cur.http_status,
+                        cur.provider_code.as_deref(),
+                        cur.message.as_str(),
+                        cur.action_hint.as_deref(),
+                        cur.action_url.as_deref(),
+                    )
+                });
+                if replace {
+                    a.last_error = Some(err);
+                }
+            }
+            *legacy_error |= row_legacy_error;
+            merge_quota_windows(&mut a.windows, row_windows);
+        }
+        merged
+            .into_values()
+            .map(|(mut a, explicit_label, raw_legacy_error)| {
+                if let Some(label) = explicit_label {
+                    a.display_name = label;
+                }
+                let legacy_error = a.last_error.is_none() && raw_legacy_error;
+                a.enrollment_state = if legacy_error {
+                    EnrollmentState::Error
+                } else if a.last_observed_at.is_some() {
+                    EnrollmentState::Verified
+                } else {
+                    EnrollmentState::Deployed
+                };
                 a.status = AccountStatus::resolve_with_error(
                     a.enabled,
                     a.cooldown_until,
@@ -539,60 +820,92 @@ impl Collector {
                     .as_ref()
                     .map(AccountError::summary)
                     .or_else(|| legacy_error.then(|| "Local proxy reports an account error".into()));
-                if str_field(&row["auth_index"]).is_some() && !row["api_key"].is_object() {
-                    a.capabilities.extend([REFRESH, OVERRIDE, ProviderCapability::ClearLaneOverride]);
-                }
-                a.windows = row["windows"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|w| {
-                        let key = str_field(&w["key"])?;
-                        let used = w["used_percent"].as_f64().map(|n| n.clamp(0.0, 100.0));
-                        let stale = w["stale"].as_bool() == Some(true);
-                        let minutes = w["duration_seconds"].as_u64().and_then(|n| u32::try_from(n / 60).ok()).filter(|n| *n > 0);
-                        Some(QuotaWindow {
-                            window_key: key.into(),
-                            label: str_field(&w["label"]).unwrap_or(key).into(),
-                            kind: match (w["scoped"].as_bool(), minutes) {
-                                (Some(true), _) => QuotaWindowKind::ModelScoped,
-                                (_, Some(300)) => QuotaWindowKind::Session,
-                                (_, Some(1440)) => QuotaWindowKind::Daily,
-                                (_, Some(10080)) => QuotaWindowKind::Weekly,
-                                _ => QuotaWindowKind::Custom,
-                            },
-                            unit: QuotaUnit::Percent,
-                            used_percent: used,
-                            remaining_percent: used.map(|n| 100.0 - n),
-                            used_amount: None,
-                            limit_amount: None,
-                            currency: None,
-                            resets_at: datetime(&w["resets_at"]),
-                            window_duration_mins: minutes,
-                            cadence: match w["reset_cadence"].as_str() {
-                                Some("on_use") => ResetCadence::RollingOnUse,
-                                Some("fixed") => ResetCadence::Fixed,
-                                _ => ResetCadence::Unknown,
-                            },
-                            scope_model: None,
-                            status: QuotaStatus::Unknown,
-                            observation_state: match (used, stale) {
-                                (Some(_), true) => QuotaObservationState::StaleLastGood,
-                                (Some(_), false) => QuotaObservationState::Measured,
-                                (None, _) => QuotaObservationState::Unavailable,
-                            },
-                            observed_at: datetime(&w["observed_at"]).or(a.last_observed_at),
-                            stale,
-                            error_reason: None,
-                        })
-                    })
-                    .collect();
-                Some(a)
+                a
             })
             .collect()
     }
 
-    async fn execute(&self, client: &HubClient, op: &ProviderOperation) -> Result<(), (OperationStatus, &'static str)> {
+    fn resolve_refresh_indices(
+        &self,
+        provider: &str,
+        credentials: &[Value],
+        target: Option<&str>,
+    ) -> Result<Vec<String>, (OperationStatus, &'static str)> {
+        let failed = |message| (OperationStatus::Failed, message);
+        let analyzed = self.analyze_proxy_inventory(provider, credentials);
+        if let Some(target_id) = target {
+            if analyzed.ambiguous_ids.contains(target_id) {
+                return Err(failed("Account identity is ambiguous on the local proxy"));
+            }
+            // R47.1: a targeted refresh for a local OAuth account (not present in proxy
+            // credentials, e.g. when no management proxy is configured) must proceed to `batch()`
+            // with zero proxy POSTs rather than failing early.
+            let Some(meta) = analyzed.meta.get(target_id) else {
+                return Ok(Vec::new());
+            };
+            if meta.disabled || meta.is_api_key {
+                return Ok(Vec::new());
+            }
+            return Ok(meta.auth_index.clone().into_iter().collect());
+        }
+        let mut indices = Vec::new();
+        for (id, meta) in &analyzed.meta {
+            if analyzed.ambiguous_ids.contains(id) || meta.disabled || meta.is_api_key {
+                continue;
+            }
+            if let Some(idx) = &meta.auth_index {
+                indices.push(idx.clone());
+            }
+        }
+        Ok(indices)
+    }
+
+    fn resolve_pool_override_target(
+        &self,
+        provider: &str,
+        credentials: &[Value],
+        target: &str,
+        requested_lane: Option<&str>,
+    ) -> Result<(String, Option<String>), (OperationStatus, &'static str)> {
+        let failed = |message| (OperationStatus::Failed, message);
+        let requested_lane = requested_lane.map(canonical_cli_lane);
+        if let Some(req_l) = requested_lane.as_deref()
+            && !cli_lane_belongs_to_provider(provider, req_l)
+        {
+            return Err(failed("Requested lane does not belong to provider"));
+        }
+        let analyzed = self.analyze_proxy_inventory(provider, credentials);
+        if analyzed.ambiguous_ids.contains(target) {
+            return Err(failed("Account identity is ambiguous on the local proxy"));
+        }
+        let Some(meta) = analyzed.meta.get(target) else {
+            return Err(failed("Account is not switchable on the local proxy"));
+        };
+        if meta.disabled || meta.is_api_key {
+            return Err(failed("Account is not switchable on the local proxy"));
+        }
+        let Some(index) = meta.auth_index.clone() else {
+            return Err(failed("Account is not switchable on the local proxy"));
+        };
+        let (row_lane, _) = meta.lane.resolved();
+        if let (Some(req_l), Some(actual_l)) = (requested_lane.as_deref(), row_lane.as_deref())
+            && req_l != actual_l
+        {
+            return Err(failed("Account does not belong to requested lane"));
+        }
+        let effective_lane = requested_lane.or(row_lane);
+        if let Some(eff_l) = effective_lane.as_deref()
+            && !cli_lane_belongs_to_provider(provider, eff_l)
+        {
+            return Err(failed("Account lane does not belong to provider"));
+        }
+        if provider == "opencode" && effective_lane.is_none() {
+            return Err(failed("Account lane could not be determined"));
+        }
+        Ok((index, effective_lane))
+    }
+
+    async fn execute(&self, client: &HubClient, op: &ProviderOperation) -> Result<Value, (OperationStatus, &'static str)> {
         let failed = |message| (OperationStatus::Failed, message);
         let ambiguous = (OperationStatus::Ambiguous, "Local proxy write outcome is unknown");
         let provider = op.provider_id.as_str();
@@ -608,20 +921,17 @@ impl Collector {
         match &op.command {
             ProviderCommand::Quota(QuotaCommand::RefreshQuota { account_id }) => {
                 let target = account_id.as_ref().or(op.target_account_id.as_ref());
-                for row in &proxy.credentials {
-                    if let Some(id) = self.proxy_id(provider, row)
-                        && target.is_none_or(|target| target == &id)
-                        && row["disabled"].as_bool() != Some(true)
-                        && !row["api_key"].is_object()
-                        && let Some(index) = str_field(&row["auth_index"])
-                    {
-                        let result = self
-                            .proxy_request(Method::POST, "usage/refresh", Some(json!({"auth_index": index})))
-                            .await
-                            .map_err(|_| ambiguous)?;
-                        if result["errors"].as_object().is_some_and(|errors| !errors.is_empty()) {
-                            return Err(failed("Local proxy reported a refresh failure"));
-                        }
+                // R46.2: validate refresh targets through the same collision-checked inventory
+                // analyzer used by collection and pool override so a colliding `auth_index` never
+                // probes a different account.
+                let indices = self.resolve_refresh_indices(provider, &proxy.credentials, target.map(String::as_str))?;
+                for index in indices {
+                    let result = self
+                        .proxy_request(Method::POST, "usage/refresh", Some(json!({"auth_index": index})))
+                        .await
+                        .map_err(|_| ambiguous)?;
+                    if result["errors"].as_object().is_some_and(|errors| !errors.is_empty()) {
+                        return Err(failed("Local proxy reported a refresh failure"));
                     }
                 }
                 let proxy = self.proxy_inventory().await.map_err(|_| failed("Could not read refreshed proxy inventory"))?;
@@ -641,28 +951,26 @@ impl Collector {
                     .map_err(|_| failed("Hub did not accept refreshed observations"))?;
             }
             ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some(target), lane }) => {
+                if op.target_router_id.is_some() || op.expected_revision.is_some() {
+                    return Err(failed("Local CLI collector cannot execute router-bound or revision-guarded routing operations"));
+                }
                 if op.target_host.as_deref() != Some(&self.host) || op.target_user.as_deref() != Some(&self.user) {
                     return Err(failed("Local proxy switching requires an explicit host and user"));
                 }
-                let (family, index) = proxy
-                    .credentials
-                    .iter()
-                    .find_map(|row| {
-                        (self.proxy_id(provider, row)?.as_str() == target
-                            && row["disabled"].as_bool() != Some(true)
-                            && !row["api_key"].is_object())
-                        .then_some((proxy_family(provider, row)?, str_field(&row["auth_index"])?))
-                    })
-                    .ok_or_else(|| failed("Account is not switchable on the local proxy"))?;
+                let (index, effective_lane) = self.resolve_pool_override_target(provider, &proxy.credentials, target, lane.as_deref())?;
                 self.proxy_request(
                     Method::PUT,
                     "routing/preferred-auth",
-                    Some(json!({"provider": lane.as_deref().unwrap_or(family), "auth_index": index})),
+                    Some(json!({"provider": effective_lane.as_deref().unwrap_or(provider), "auth_index": index})),
                 )
                 .await
                 .map_err(|_| ambiguous)?;
+                return Ok(json!({"applied": true, "lane": effective_lane, "applied_account_id": target}));
             }
             ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane }) => {
+                if op.target_router_id.is_some() || op.expected_revision.is_some() {
+                    return Err(failed("Local CLI collector cannot execute router-bound or revision-guarded routing operations"));
+                }
                 if op.target_host.as_deref() != Some(&self.host) || op.target_user.as_deref() != Some(&self.user) {
                     return Err(failed("Local proxy switching requires an explicit host and user"));
                 }
@@ -672,11 +980,125 @@ impl Collector {
                 self.proxy_request(Method::PUT, "routing/preferred-auth", Some(json!({"provider":lane,"auth_index":""})))
                     .await
                     .map_err(|_| ambiguous)?;
+                return Ok(json!({"applied": true, "lane": canonical_cli_lane(lane), "applied_account_id": Value::Null}));
             }
             _ => return Err(failed("This operation has no supported local implementation")),
         }
+        Ok(json!({"applied": true}))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum SelectorOwner {
+    One(Option<String>),
+    Conflict,
+}
+
+struct CliAccountMeta {
+    auth_index: Option<String>,
+    disabled: bool,
+    is_api_key: bool,
+    lane: CliAccountLaneAgg,
+    preferred: Option<bool>,
+}
+
+struct AnalyzedProxyInventory {
+    meta: BTreeMap<String, CliAccountMeta>,
+    ambiguous_ids: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct CliAccountLaneAgg {
+    explicit_named_lanes: std::collections::BTreeSet<String>,
+    inferred_lanes: std::collections::BTreeSet<String>,
+    declared_child_lanes: std::collections::BTreeSet<String>,
+    explicit_null_lane: bool,
+}
+
+impl CliAccountLaneAgg {
+    fn observe(&mut self, provider: &str, row: &Value) -> Result<(), &'static str> {
+        let (row_lane, _) = proxy_row_lane(provider, row)?;
+        if let Some(declared) = proxy_family(provider, row)
+            && !declared.eq_ignore_ascii_case("opencode")
+        {
+            self.declared_child_lanes.insert(canonical_cli_lane(declared));
+        }
+        if row.get("lane").is_some_and(Value::is_null) {
+            self.explicit_null_lane = true;
+        } else if row.get("lane").is_some() {
+            if let Some(l) = row_lane {
+                self.explicit_named_lanes.insert(l);
+            }
+        } else if let Some(l) = row_lane {
+            self.inferred_lanes.insert(l);
+        }
         Ok(())
     }
+
+    fn is_ambiguous(&self) -> bool {
+        self.declared_child_lanes.len() > 1
+            || self.explicit_named_lanes.len() > 1
+            || (self.explicit_null_lane && !self.explicit_named_lanes.is_empty())
+            || (!self.explicit_null_lane && self.explicit_named_lanes.union(&self.inferred_lanes).count() > 1)
+    }
+
+    fn resolved(&self) -> (Option<String>, bool) {
+        if self.explicit_null_lane {
+            (None, true)
+        } else if let Some(l) = self.explicit_named_lanes.iter().next().or_else(|| self.inferred_lanes.iter().next()) {
+            (Some(l.clone()), true)
+        } else {
+            (None, false)
+        }
+    }
+}
+
+fn canonical_cli_lane(name: &str) -> String {
+    match name {
+        "openai" | "openai_compat" => "codex",
+        "opencode" | "go" => "opencode-go",
+        "anthropic" => "claude",
+        "google" | "gemini" => "antigravity",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn cli_lane_belongs_to_provider(provider: &str, lane: &str) -> bool {
+    match provider {
+        "claude" => lane == "claude",
+        "antigravity" => lane == "antigravity",
+        "opencode" => matches!(lane, "opencode-go" | "codex"),
+        _ => false,
+    }
+}
+
+fn proxy_row_lane(provider: &str, row: &Value) -> Result<(Option<String>, bool), &'static str> {
+    if let Some(raw_lane) = row.get("lane") {
+        if raw_lane.is_null() {
+            return Ok((None, true));
+        }
+        let Some(raw_str) = str_field(raw_lane) else {
+            return Err("Account lane is invalid");
+        };
+        let lane = canonical_cli_lane(raw_str);
+        if !cli_lane_belongs_to_provider(provider, &lane) {
+            return Err("Account lane does not belong to provider");
+        }
+        if let Some(declared) = proxy_family(provider, row)
+            && !declared.eq_ignore_ascii_case("opencode")
+            && canonical_cli_lane(declared) != lane
+        {
+            return Err("Account lane contradicts declared provider");
+        }
+        return Ok((Some(lane), true));
+    }
+    // R44.8: an umbrella `"opencode"` declaration without an explicit `"lane"` does not
+    // distinguish Codex from Go; mirror Spillway and leave its lane unknown instead of guessing.
+    let declared = proxy_family(provider, row);
+    let lane = declared.filter(|d| !d.eq_ignore_ascii_case("opencode")).map(canonical_cli_lane);
+    let observed = lane.is_some();
+    Ok((lane, observed))
 }
 
 fn proxy_family<'a>(provider: &str, row: &'a Value) -> Option<&'a str> {
@@ -777,5 +1199,320 @@ mod tests {
         }
         assert!(loopback("http://127.0.0.1:8080").is_ok());
         assert!(loopback("http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn explicit_null_lane_overrides_provider_inference() {
+        let collector = Collector {
+            http: Client::new(),
+            host: "host-a".into(),
+            user: "operator".into(),
+            uid: 1000,
+            home: PathBuf::from("/nonexistent"),
+            catalog: Catalog::default(),
+            proxy: None,
+            meridian: None,
+        };
+        let rows = vec![
+            json!({"id": "c1", "auth_index": "idx-1", "provider": "codex", "lane": null}),
+            json!({"id": "c2", "auth_index": "idx-2", "provider": "codex"}),
+        ];
+        let accounts = collector.proxy_accounts("opencode", &rows, Utc::now());
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].lane, None, "A310: explicit lane:null must not fall back to provider inference");
+        assert!(accounts[0].lane_observed, "A310: explicit lane:null must set lane_observed=true");
+        assert_eq!(accounts[1].lane.as_deref(), Some("codex"));
+        assert!(accounts[1].lane_observed);
+        // A314: multi-lane override dispatch must use the same lane resolution and reject when no
+        // target lane is established on an explicit-null row.
+        let err = collector.resolve_pool_override_target("opencode", &rows, &accounts[0].id, None);
+        assert!(err.is_err(), "A314: unscoped opencode override on explicit lane:null row must reject, got {err:?}");
+        let ok = collector.resolve_pool_override_target("opencode", &rows, &accounts[1].id, None).unwrap();
+        assert_eq!(ok, ("idx-2".into(), Some("codex".into())));
+
+        // R43.9: foreign/contradictory lane `{provider:"codex", lane:"claude"}` must be rejected
+        // before dispatch and omitted from collection.
+        let foreign_rows = vec![json!({"id": "bad", "auth_index": "idx-bad", "provider": "codex", "lane": "claude"})];
+        assert!(collector.proxy_accounts("opencode", &foreign_rows, Utc::now()).is_empty());
+        let foreign_err = collector.resolve_pool_override_target("opencode", &foreign_rows, "opencode:host-a:operator:bad", None);
+        assert!(foreign_err.is_err(), "R43.9: foreign lane row must reject before PUT");
+
+        // R43.10: duplicate rows with the same Hub ID and differing `auth_index` values must be
+        // rejected as ambiguous before dispatch and omitted from collection.
+        let dup_rows = vec![
+            json!({"id": "dup", "auth_index": "idx-a", "provider": "codex"}),
+            json!({"id": "dup", "auth_index": "idx-b", "provider": "codex"}),
+        ];
+        assert!(collector.proxy_accounts("opencode", &dup_rows, Utc::now()).is_empty());
+        let dup_err = collector.resolve_pool_override_target("opencode", &dup_rows, "opencode:host-a:operator:dup", None);
+        assert!(dup_err.is_err(), "R43.10: duplicate Hub ID with different auth_index must reject as ambiguous");
+
+        // R44.6: distinct IDs A and B sharing one `auth_index` must be rejected by both dispatch
+        // and collection so a PUT for B cannot silently switch A.
+        let shared_idx_rows = vec![
+            json!({"id": "acct-a", "auth_index": "idx-shared", "provider": "codex"}),
+            json!({"id": "acct-b", "auth_index": "idx-shared", "provider": "codex"}),
+        ];
+        assert!(collector.proxy_accounts("opencode", &shared_idx_rows, Utc::now()).is_empty());
+        let shared_err = collector.resolve_pool_override_target("opencode", &shared_idx_rows, "opencode:host-a:operator:acct-b", None);
+        assert!(shared_err.is_err(), "R44.6: shared auth_index across distinct IDs must reject before PUT");
+
+        // R44.7: mixed-switchability duplicate rows (same ID, index, lane, one disabled/api-key)
+        // must be omitted from collection as well as rejected by dispatch.
+        let mixed_rows = vec![
+            json!({"id": "mix", "auth_index": "idx-mix", "provider": "codex", "disabled": true}),
+            json!({"id": "mix", "auth_index": "idx-mix", "provider": "codex", "disabled": false}),
+        ];
+        assert!(
+            collector.proxy_accounts("opencode", &mixed_rows, Utc::now()).is_empty(),
+            "R44.7: mixed-switchability duplicate must be omitted from collection"
+        );
+        assert!(collector.resolve_pool_override_target("opencode", &mixed_rows, "opencode:host-a:operator:mix", None).is_err());
+
+        // R44.8: lone umbrella `{provider:"opencode", id:"X", auth_index:"i"}` without `lane`
+        // must keep `lane = None` and reject unscoped multi-lane override instead of guessing Go.
+        let umbrella_rows = vec![json!({"id": "u1", "auth_index": "idx-u1", "provider": "opencode"})];
+        let umbrella_accts = collector.proxy_accounts("opencode", &umbrella_rows, Utc::now());
+        assert_eq!(umbrella_accts.len(), 1);
+        assert_eq!(umbrella_accts[0].lane, None, "R44.8: umbrella opencode row without lane must not guess opencode-go");
+        assert!(!umbrella_accts[0].lane_observed);
+        assert!(
+            collector.resolve_pool_override_target("opencode", &umbrella_rows, &umbrella_accts[0].id, None).is_err(),
+            "R44.8: unscoped override on umbrella opencode row must reject"
+        );
+
+        // R45.1: A(auth_index=K) colliding with B(id=K, auth_index=J) must be rejected because
+        // Pool::find resolves account IDs before auth_index; B remains safely switchable via J.
+        let id_collide_rows = vec![
+            json!({"id": "acct-a", "auth_index": "key-k", "provider": "codex"}),
+            json!({"id": "key-k", "auth_index": "key-j", "provider": "codex"}),
+        ];
+        let id_collide_accts = collector.proxy_accounts("opencode", &id_collide_rows, Utc::now());
+        assert_eq!(id_collide_accts.len(), 1, "R45.1: colliding acct-a must be omitted while B remains");
+        assert_eq!(id_collide_accts[0].id, "opencode:host-a:operator:key-k");
+        assert!(
+            collector.resolve_pool_override_target("opencode", &id_collide_rows, "opencode:host-a:operator:acct-a", None).is_err(),
+            "R45.1: override targeting acct-a whose auth_index equals B's id must reject"
+        );
+        assert_eq!(
+            collector.resolve_pool_override_target("opencode", &id_collide_rows, "opencode:host-a:operator:key-k", None).unwrap(),
+            ("key-j".into(), Some("codex".into())),
+            "R45.1: non-colliding B must remain switchable via key-j"
+        );
+
+        // R45.11: contradictory declared child providers with explicit lane:null must be rejected
+        // by BOTH collection and dispatch (even with a caller-supplied lane).
+        let contra_null_rows = vec![
+            json!({"id": "c-bad", "auth_index": "idx-cbad", "provider": "codex", "lane": null}),
+            json!({"id": "c-bad", "auth_index": "idx-cbad", "provider": "opencode-go", "lane": null}),
+        ];
+        assert!(
+            collector.proxy_accounts("opencode", &contra_null_rows, Utc::now()).is_empty(),
+            "R45.11: contradictory child providers with lane:null must be omitted from collection"
+        );
+        assert!(
+            collector.resolve_pool_override_target("opencode", &contra_null_rows, "opencode:host-a:operator:c-bad", Some("codex")).is_err(),
+            "R45.11: contradictory child providers with lane:null must reject dispatch even with caller lane"
+        );
+
+        // R45.12: valid umbrella + child pair (`provider:"opencode"` + `provider:"codex"`, no lane)
+        // must be accepted by BOTH collection and dispatch with unified lane `"codex"`.
+        let umbrella_child_rows = vec![
+            json!({"id": "pair-1", "auth_index": "idx-pair", "provider": "opencode"}),
+            json!({"id": "pair-1", "auth_index": "idx-pair", "provider": "codex"}),
+        ];
+        let pair_accts = collector.proxy_accounts("opencode", &umbrella_child_rows, Utc::now());
+        assert_eq!(pair_accts.len(), 1, "R45.12: umbrella+child pair must collect as one account");
+        assert_eq!(pair_accts[0].lane.as_deref(), Some("codex"), "R45.12: umbrella+child pair must resolve lane=codex");
+        assert!(pair_accts[0].lane_observed);
+        assert_eq!(
+            collector.resolve_pool_override_target("opencode", &umbrella_child_rows, &pair_accts[0].id, None).unwrap(),
+            ("idx-pair".into(), Some("codex".into())),
+            "R45.12: umbrella+child pair must dispatch cleanly to codex"
+        );
+
+        // R46.1 + R46.2: A(auth_index=E) colliding with B(enrollment=E, auth_index=J) must be
+        // rejected for collection, override, AND refresh; bulk refresh probes only non-colliding B.
+        let enroll_collide_rows = vec![
+            json!({"id": "acct-a", "auth_index": "enr-k", "provider": "codex"}),
+            json!({"id": "acct-b", "auth_index": "idx-b", "enrollment": "enr-k", "provider": "codex"}),
+        ];
+        let enroll_accts = collector.proxy_accounts("opencode", &enroll_collide_rows, Utc::now());
+        assert_eq!(enroll_accts.len(), 1, "R46.1: enrollment-colliding acct-a must be omitted");
+        assert_eq!(enroll_accts[0].id, "opencode:host-a:operator:acct-b");
+        assert!(
+            collector.resolve_pool_override_target("opencode", &enroll_collide_rows, "opencode:host-a:operator:acct-a", None).is_err(),
+            "R46.1: override targeting acct-a whose auth_index equals B's enrollment must reject"
+        );
+        assert!(
+            collector.resolve_refresh_indices("opencode", &enroll_collide_rows, Some("opencode:host-a:operator:acct-a")).is_err(),
+            "R46.2: targeted refresh of colliding acct-a must reject before POST"
+        );
+        assert_eq!(
+            collector.resolve_refresh_indices("opencode", &enroll_collide_rows, None).unwrap(),
+            vec!["idx-b".to_owned()],
+            "R46.2: bulk refresh must probe only non-colliding acct-b once"
+        );
+        assert!(
+            collector.resolve_refresh_indices("opencode", &id_collide_rows, Some("opencode:host-a:operator:acct-a")).is_err(),
+            "R46.2: targeted refresh of ID-colliding acct-a must reject before POST"
+        );
+        assert_eq!(
+            collector.resolve_refresh_indices("opencode", &id_collide_rows, None).unwrap(),
+            vec!["key-j".to_owned()],
+            "R46.2: bulk refresh with ID collision must not probe B twice"
+        );
+
+        // R46.8: umbrella row omitting `preferred` + child row with `preferred: false` must
+        // yield `is_preferred: false, is_preferred_observed: true` in BOTH row orders.
+        let pref_order_1 = vec![
+            json!({"id": "p8", "auth_index": "idx-p8", "provider": "opencode"}),
+            json!({"id": "p8", "auth_index": "idx-p8", "provider": "codex", "preferred": false}),
+        ];
+        let pref_order_2 = vec![
+            json!({"id": "p8", "auth_index": "idx-p8", "provider": "codex", "preferred": false}),
+            json!({"id": "p8", "auth_index": "idx-p8", "provider": "opencode"}),
+        ];
+        for rows in [&pref_order_1, &pref_order_2] {
+            let accts = collector.proxy_accounts("opencode", rows, Utc::now());
+            assert_eq!(accts.len(), 1);
+            assert!(
+                !accts[0].is_preferred && accts[0].is_preferred_observed,
+                "R46.8: preferred:false must be observed regardless of row order"
+            );
+        }
+
+        // R47.1: targeted refresh for a local OAuth account (not in proxy inventory, e.g. no
+        // management proxy configured) must return Ok(empty) so `batch()` can run the local probe.
+        assert_eq!(
+            collector.resolve_refresh_indices("claude", &[], Some("claude:host-a:operator:local")).unwrap(),
+            Vec::<String>::new(),
+            "R47.1: local OAuth account absent from proxy inventory must not fail before batch()"
+        );
+
+        // R52.7: compatible duplicate proxy rows merge windows, status, scope_model, and
+        // tier_multiplier deterministically regardless of row order!
+        let r52_row_a = json!({
+            "id": "m52", "auth_index": "idx-m52", "provider": "opencode", "tier_multiplier": 5.0,
+            "windows": [
+                {"key": "weekly", "label": "Weekly", "used_percent": 30.0, "duration_seconds": 604800, "status": "allowed"},
+                {"key": "model_cap", "label": "Model A", "used_percent": 10.0, "scoped": true, "scope_model": "model-a"}
+            ]
+        });
+        let r52_row_b = json!({
+            "id": "m52", "auth_index": "idx-m52", "provider": "codex", "tier_multiplier": 1.0,
+            "windows": [
+                {"key": "weekly", "label": "Weekly", "used_percent": 30.0, "duration_seconds": 604800, "status": "rejected"},
+                {"key": "five_hour", "label": "5h", "used_percent": 15.0, "duration_seconds": 18000},
+                {"key": "model_cap", "label": "Model B", "used_percent": 40.0, "scoped": true, "scope_model": "model-b"}
+            ]
+        });
+        let merged_1 = collector.proxy_accounts("opencode", &[r52_row_a.clone(), r52_row_b.clone()], Utc::now());
+        let merged_2 = collector.proxy_accounts("opencode", &[r52_row_b, r52_row_a], Utc::now());
+        assert_eq!(merged_1.len(), 1);
+        assert_eq!(merged_1, merged_2, "R52.7: CLI proxy_accounts merge must be strictly order-independent");
+        let win_keys: Vec<(&str, Option<&str>, QuotaStatus)> =
+            merged_1[0].windows.iter().map(|w| (w.window_key.as_str(), w.scope_model.as_deref(), w.status)).collect();
+        assert_eq!(
+            win_keys,
+            vec![
+                ("five_hour", None, QuotaStatus::Unknown),
+                ("model_cap", Some("model-a"), QuotaStatus::Unknown),
+                ("model_cap", Some("model-b"), QuotaStatus::Unknown),
+                ("weekly", None, QuotaStatus::Rejected),
+            ],
+            "R52.7: CLI collector must preserve distinct scope_model windows and Rejected status"
+        );
+        assert_eq!(merged_1[0].tier_multiplier, Some(1.0), "R52.7: CLI collector must merge conservative min tier_multiplier");
+
+        // R53.8 + R53.9: native `"allowed_warning"` status maps to Warning; duplicate error rows
+        // with differing `backoff_until` deterministically prefer the blocking error (Status::Error);
+        // explicit label `"Local proxy account"` vs `"Zulu"` yields identical display_name in both orders!
+        let now = Utc::now();
+        let future_backoff = now + chrono::Duration::minutes(30);
+        let r53_row_a = json!({
+            "id": "e53", "auth_index": "idx-e53", "provider": "codex",
+            "label": "Local proxy account",
+            "last_error": {"kind": "other", "source": "inference", "message": "oops", "occurred_at": now, "consecutive_count": 1},
+            "windows": [{"key": "five_hour", "label": "5h", "used_percent": 82.0, "duration_seconds": 18000, "status": "allowed_warning"}]
+        });
+        let r53_row_b = json!({
+            "id": "e53", "auth_index": "idx-e53", "provider": "codex",
+            "label": "Zulu",
+            "last_error": {"kind": "other", "source": "inference", "message": "oops", "occurred_at": now, "consecutive_count": 1, "backoff_until": future_backoff},
+            "windows": []
+        });
+        let m53_1 = collector.proxy_accounts("opencode", &[r53_row_a.clone(), r53_row_b.clone()], now);
+        let m53_2 = collector.proxy_accounts("opencode", &[r53_row_b, r53_row_a], now);
+        assert_eq!(m53_1, m53_2, "R53.9: duplicate errors and explicit labels must merge identically in both row orders");
+        assert_eq!(m53_1[0].status, AccountStatus::Error, "R53.9: error with future backoff_until must win and block routing");
+        assert_eq!(m53_1[0].display_name, "Local proxy account", "R53.9: explicit label must not be treated as fallback default");
+        assert_eq!(m53_1[0].windows[0].status, QuotaStatus::Warning, "R53.8: native allowed_warning must map to QuotaStatus::Warning");
+
+        // R55.8: CLI collector must preserve leading NBSP (`\u{00a0}`) on scope_model/label while
+        // trimming ASCII whitespace identically to `trim_quota_scope` and SQL `btrim(..., E' \t\n\r\f')`.
+        let r55_8_row = json!({
+            "id": "nbsp55", "auth_index": "idx-nbsp55", "provider": "codex",
+            "windows": [
+                {"key": "model_cap", "label": "\u{00a0}Model A", "used_percent": 10.0, "scoped": true, "scope_model": "\u{00a0}model-a"},
+                {"key": "model_cap", "label": " Model A ", "used_percent": 20.0, "scoped": true, "scope_model": " model-a "},
+                {"key": "weekly", "label": " \t", "used_percent": 30.0, "scoped": true}
+            ]
+        });
+        let m55_8 = collector.proxy_accounts("opencode", &[r55_8_row], now);
+        let s55_8: Vec<(Option<&str>, &str)> = m55_8[0].windows.iter().map(|w| (w.scope_model.as_deref(), w.label.as_str())).collect();
+        assert!(
+            s55_8.contains(&(Some("\u{00a0}model-a"), "\u{00a0}Model A")) && s55_8.contains(&(Some("model-a"), "Model A")),
+            "R55.8: CLI collector must preserve NBSP while trimming ASCII whitespace, got {:?}",
+            s55_8
+        );
+        let blank_cli = m55_8[0].windows.iter().find(|w| w.window_key == "weekly").expect("blank scoped window");
+        assert_eq!(blank_cli.label, "", "R56.6: CLI collector must not substitute window_key into blank scoped label");
+        assert_eq!(quota_window_scope_key(blank_cli), "", "R56.6: CLI collector must preserve empty scope key");
+
+        // R57.4: CLI collector must match Spillway/Pool::find on native short aliases — `codex:x`
+        // does NOT collide with Codex row `x` (whose native alias is `opencode:x`), so `cx-short`
+        // is accepted while `cx-collide` (`opencode:x`) is rejected as ambiguous!
+        let r57_4_rows = vec![
+            json!({"id": "cx-short", "auth_index": "codex:x", "provider": "codex", "windows": []}),
+            json!({"id": "cx-collide", "auth_index": "opencode:x", "provider": "codex", "windows": []}),
+            json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:host-a:operator:x", "provider": "codex", "windows": []}),
+        ];
+        let m57_4 = collector.proxy_accounts("opencode", &r57_4_rows, now);
+        let ids57_4: Vec<&str> = m57_4.iter().map(|a| a.source_account_id.as_str()).collect();
+        assert!(
+            ids57_4.contains(&"host-a:operator:cx-short") && !ids57_4.contains(&"host-a:operator:cx-collide"),
+            "R57.4: CLI collector must accept cx-short (codex:x) and reject cx-collide (opencode:x), got {:?}",
+            ids57_4
+        );
+
+        // R58.13 + R59.13: CLI collector must preserve explicit `kind: "spend"`, `unit: "currency"`,
+        // `used_amount`, `limit_amount`, `currency`, remaining-only percent windows, and `Measured` state.
+        let r58_13_row = json!({
+            "id": "cl-spend", "auth_index": "idx-cl-spend", "provider": "claude",
+            "windows": [
+                {
+                    "key": "extra_usage", "label": "Extra usage", "kind": "spend", "unit": "currency",
+                    "used_percent": 25.0, "used_amount": 12.5, "limit_amount": 50.0, "currency": "USD",
+                    "scoped": false, "stale": false, "status": "allowed"
+                },
+                {
+                    "key": "five_hour", "label": "5h", "kind": "session", "unit": "percent",
+                    "used_percent": null, "remaining_percent": 40.0,
+                    "scoped": false, "stale": false, "status": "allowed"
+                }
+            ]
+        });
+        let m58_13 = collector.proxy_accounts("claude", &[r58_13_row], now);
+        let w58_13 = m58_13[0].windows.iter().find(|w| w.window_key == "extra_usage").expect("spend window");
+        assert_eq!(w58_13.kind, QuotaWindowKind::Spend);
+        assert_eq!(w58_13.unit, QuotaUnit::Currency);
+        assert_eq!(w58_13.used_amount, Some(12.5));
+        assert_eq!(w58_13.limit_amount, Some(50.0));
+        assert_eq!(w58_13.currency.as_deref(), Some("USD"));
+        assert_eq!(w58_13.observation_state, QuotaObservationState::Measured);
+        let w59_13 = m58_13[0].windows.iter().find(|w| w.window_key == "five_hour").expect("remaining-only window");
+        assert_eq!(w59_13.remaining_percent, Some(40.0));
+        assert_eq!(w59_13.observation_state, QuotaObservationState::Measured);
     }
 }

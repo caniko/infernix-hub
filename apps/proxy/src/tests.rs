@@ -153,7 +153,7 @@ fn google_preview_uses_neon_reset_order_and_eligibility() {
         );
         pool.insert(accounts);
     }
-    let cooldown = pool::Cooldown { until: at(1), verified_reset: false };
+    let cooldown = pool::Cooldown::new(at(1), false, now);
     pool.accounts.get_mut("google-cooldown.json").unwrap().scoped_cooldowns.insert("gemini".into(), cooldown);
     pool.accounts.get_mut("google-z.json").unwrap().scoped_cooldowns.insert("3p".into(), cooldown);
 
@@ -791,7 +791,7 @@ async fn audit_google_transient_peer_only_shortens_a_verified_witness() {
             let mut error = local_error(AccountErrorKind::UpstreamUnavailable, AccountErrorSource::Inference, "fixture");
             error.backoff_until = Some(transient);
             state.pool.accounts.get_mut("google-a.json").unwrap().last_error = Some(error);
-            state.pool.accounts.get_mut("google-b.json").unwrap().cooldown = Some(pool::Cooldown { until: reset, verified_reset });
+            state.pool.accounts.get_mut("google-b.json").unwrap().cooldown = Some(pool::Cooldown::new(reset, verified_reset, Utc::now()));
         }
         let response = http
             .request("POST", "/v1internal:generateContent")
@@ -864,7 +864,7 @@ async fn audit_resetless_window_blocks_finite_non_google_retry() {
         let mut state = proxy.state.write().await;
         state.pool.accounts.get_mut("b.json").unwrap().disabled = true;
         let a = state.pool.accounts.get_mut("a.json").unwrap();
-        a.cooldown = Some(pool::Cooldown { until: now + TimeDelta::minutes(2), verified_reset: true });
+        a.cooldown = Some(pool::Cooldown::new(now + TimeDelta::minutes(2), true, now));
         a.windows = vec![capacity_window("weekly", 0.0, None, now)];
     }
     let response = Http::new(&server)
@@ -904,7 +904,7 @@ async fn audit_cooldown_restart_binds_credentials_and_waits_for_google_project()
     let mut original = Pool::load(&config).unwrap();
     let a = original.accounts.get_mut("google.json").unwrap();
     a.set_google_project(Some("audit-project".into()));
-    a.cooldown = Some(pool::Cooldown { until: reset, verified_reset: true });
+    a.cooldown = Some(pool::Cooldown::new(reset, true, now));
     let reader = a.begin_google_quota_read(model, None, Some(suppress), now);
     assert!(a.finish_google_quota_read(&reader, Some(suppress)));
     let path = config.state_dir.join(pool::COOLDOWN_STATE_FILE);
@@ -915,7 +915,7 @@ async fn audit_cooldown_restart_binds_credentials_and_waits_for_google_project()
     restored.finish_startup_discovery(now);
     assert!(restored.accounts["google.json"].cooldown.is_none());
     // Writing evidence for the temporary, unhydrated route must not erase the saved project.
-    restored.accounts.get_mut("google.json").unwrap().cooldown = Some(pool::Cooldown { until: suppress, verified_reset: false });
+    restored.accounts.get_mut("google.json").unwrap().cooldown = Some(pool::Cooldown::new(suppress, false, now));
     config::write_private(&path, &serde_json::to_vec(&restored.cooldown_state(now)).unwrap(), true).unwrap();
     let proxy = Proxy::new(fixture_config(&dir, &mock)).unwrap();
     proxy.hydrate_google_metadata().await;
@@ -942,8 +942,7 @@ async fn audit_cancelled_persistence_waiter_still_writes_the_snapshot() {
     let dir = Scratch::new();
     let proxy = fixture(&dir, &mock);
     let reset = Utc::now() + TimeDelta::minutes(10);
-    proxy.state.write().await.pool.accounts.get_mut("a.json").unwrap().cooldown =
-        Some(pool::Cooldown { until: reset, verified_reset: true });
+    proxy.state.write().await.pool.accounts.get_mut("a.json").unwrap().cooldown = Some(pool::Cooldown::new(reset, true, Utc::now()));
     let lock = proxy.cooldown_state_write.lock().await;
     let mut write = Box::pin(proxy.persist_cooldown_state());
     assert!(futures_util::poll!(&mut write).is_pending());
@@ -1022,7 +1021,7 @@ async fn audit_mixed_edit_persists_auth_before_capacity_and_never_duplicates_met
     config::write_private(&overrides, legacy.to_string().as_bytes(), true).unwrap();
     let mut restarted = Pool::load(&proxy.config).unwrap();
     assert_eq!(restarted.accounts["a.json"].priority, 7, "managed auth metadata wins even before cleanup");
-    let _guard = proxy.oauth_refresh.lock().await;
+    let _guard = proxy.credential_changes.write().await;
     management::change(&proxy, &mut restarted, "a.json", management::Changes { priority: Some(8), ..Default::default() }).unwrap();
     let cleaned: Value = serde_json::from_slice(&fs::read(&overrides).unwrap()).unwrap();
     assert_eq!(cleaned, saved, "only the duplicate metadata was removed");
@@ -1072,7 +1071,7 @@ async fn audit_persisted_state_follows_stable_credential_not_filename_or_access_
         let fingerprint = pool.accounts[&id].stable_credential_fingerprint();
         management::change(&proxy, &mut pool, &id, management::Changes { tier_multiplier: Some(json!(20.0)), ..Default::default() })
             .unwrap();
-        pool.accounts.get_mut(&id).unwrap().cooldown = Some(pool::Cooldown { until, verified_reset: true });
+        pool.accounts.get_mut(&id).unwrap().cooldown = Some(pool::Cooldown::new(until, true, Utc::now()));
         config::write_private(
             &config.state_dir.join(pool::COOLDOWN_STATE_FILE),
             &serde_json::to_vec(&pool.cooldown_state(now)).unwrap(),
@@ -1114,7 +1113,7 @@ async fn audit_persisted_state_follows_stable_credential_not_filename_or_access_
     let id = discover(&mut original, "first-provenance-access", now);
     let fingerprint = original.accounts[&id].stable_credential_fingerprint();
     management::change(&proxy, &mut original, &id, management::Changes { priority: Some(7), ..Default::default() }).unwrap();
-    original.accounts.get_mut(&id).unwrap().cooldown = Some(pool::Cooldown { until, verified_reset: true });
+    original.accounts.get_mut(&id).unwrap().cooldown = Some(pool::Cooldown::new(until, true, Utc::now()));
     config::write_private(
         &config.state_dir.join(pool::COOLDOWN_STATE_FILE),
         &serde_json::to_vec(&original.cooldown_state(now)).unwrap(),
@@ -1138,7 +1137,7 @@ fn audit_google_lane_summary_shares_bucket_and_reports_resetless_expiry() {
     let mut window = capacity_window("shared", 0.0, Some(reset), now);
     window.scope_model = Some("Claude & GPT (shared)".into());
     accounts[0].windows = vec![window];
-    accounts[0].scoped_cooldowns.insert("3p".into(), pool::Cooldown { until: now + TimeDelta::minutes(10), verified_reset: true });
+    accounts[0].scoped_cooldowns.insert("3p".into(), pool::Cooldown::new(now + TimeDelta::minutes(10), true, now));
     pool.insert(accounts);
     let summary = |pool: &Pool| pool.model_eligibility_summary(Lane::Google, None, now);
     assert_eq!(summary(&pool)["verified_next_reset_at"], json!(reset));
@@ -1256,6 +1255,272 @@ fn tier_test_pool(accounts: &[(&str, Option<f64>)]) -> Pool {
 }
 
 #[test]
+fn astra_a6_ultra_plan_only_changes_tier_ordering() {
+    let mut pool = tier_test_pool(&[("a-pro.json", None), ("b-ultra.json", None), ("c-explicit.json", Some(5.0))]);
+    pool.accounts.get_mut("a-pro.json").unwrap().plan = Some("pro".into());
+    pool.accounts.get_mut("b-ultra.json").unwrap().plan = Some("  Google AI ULTRA  ".into());
+    let now = Utc::now();
+    let pick = |pool: &mut Pool, tried: &[String]| pool.pick(Lane::Codex, (None, None), "", None, tried, now).unwrap().id;
+    pool.accounts.get_mut("c-explicit.json").unwrap().disabled = true;
+    pool.policy.strategy = WeightedRoundRobin;
+    assert_eq!([(); 4].map(|_| pick(&mut pool, &[])), ["a-pro.json", "b-ultra.json", "a-pro.json", "b-ultra.json"]);
+    pool.policy.strategy = CapacityBalanced;
+    assert_eq!(pick(&mut pool, &[]), "a-pro.json", "equal capacity leaves the tie to account ID");
+    pool.policy.strategy = TierAscending;
+    pool.accounts.get_mut("c-explicit.json").unwrap().disabled = false;
+    let lower_tiers = ["a-pro.json".into(), "c-explicit.json".into()];
+    assert_eq!(pick(&mut pool, &[]), "a-pro.json");
+    assert_eq!(pick(&mut pool, &lower_tiers[..1]), "c-explicit.json");
+    assert_eq!(pick(&mut pool, &lower_tiers), "b-ultra.json");
+}
+
+#[test]
+fn astra_a1_downgraded_quota_stays_unverified_when_merged_with_a_shorter_burst() {
+    let now = Utc::now();
+    let until = now + TimeDelta::minutes(10);
+    let legacy: pool::Cooldown = serde_json::from_value(json!({"until":until,"verified_reset":true})).unwrap();
+    for cooldown in [pool::Cooldown::new(until, true, now), legacy] {
+        let merged = cooldown.with_verified_reset(false).merge(pool::Cooldown::burst(now + TimeDelta::minutes(1), now));
+        assert_eq!(merged.until, until);
+        assert!(!merged.verified_reset);
+        assert_eq!(merged.quota_verified, Some(false));
+    }
+}
+
+#[tokio::test]
+async fn astra_a2_empty_passthrough_post_is_not_replayed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for status in [StatusCode::OK, StatusCode::ACCEPTED] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let path = "/v1internal/mutation";
+        let mock = serve(Router::new().route(
+            path,
+            post({
+                let calls = calls.clone();
+                move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    status
+                }
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        let server = serve(proxy.app()).await;
+        let reply = Http::new(&server)
+            .request("POST", path)
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gemini-flash"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), status);
+        assert!(reply.bytes().await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn astra_a3_input_only_responses_never_start_rolling_windows() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    let claude_body =
+        concat!("event: message_start\n", "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12}}}\n\n",);
+    let google_body = r#"{"response":{"usageMetadata":{"promptTokenCount":12,"totalTokenCount":12}}}"#;
+    for live in [false, true] {
+        let dir = Scratch::new();
+        let mock = serve(
+            Router::new()
+                .route("/v1/messages", post(move || async move { ([("content-type", "text/event-stream")], claude_body) }))
+                .route(GOOGLE_GENERATE_CONTENT, post(move || async move { ([("content-type", "application/json")], google_body) })),
+        )
+        .await;
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+            pool.accounts.get_mut("b.json").unwrap().disabled = true;
+            pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+            let now = Utc::now();
+            pool.accounts.get_mut("a.json").unwrap().windows =
+                integrations::providers::claude::parse_claude_oauth_usage(&json!({"five_hour":{"utilization":0}}), now);
+            let google = pool.accounts.get_mut("google-a.json").unwrap();
+            google.set_google_project(Some("fixture-project".into()));
+            google.windows = integrations::providers::antigravity::parse_antigravity_summary(
+                &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+                now,
+            );
+        }
+        let server = serve(proxy.clone().app()).await;
+        let http = Http::new(&server);
+        for (id, model, path, scope) in
+            [("a.json", "claude-fixture", "/v1/messages", "default"), ("google-a.json", "gemini-flash", GOOGLE_GENERATE_CONTENT, "gemini")]
+        {
+            let reply = if live {
+                http.request("POST", path).bearer_auth("inference-fixture").json(&json!({"model":model})).send().await.unwrap()
+            } else {
+                http.management("POST", "/v8/management/usage/start-window", Some(json!({"auth_index":id,"model":model}))).await
+            };
+            assert_eq!(reply.status(), if live { StatusCode::OK } else { StatusCode::BAD_GATEWAY }, "{id}");
+            reply.bytes().await.unwrap();
+            let state = proxy.state.read().await;
+            let pool = &state.pool;
+            let status = pool.rolling_touches.account_status(&pool.accounts[id], &pool.rolling_starter, Utc::now()).unwrap();
+            assert!(status.scopes[scope].last_started_at.is_none(), "{id} live={live}");
+            assert!(status.scopes[scope].backoff_until.is_some(), "a reserved {id} touch must fail: live={live}");
+            assert!(state.usage_refreshes.is_empty(), "failed touches cannot trigger a post-touch probe");
+        }
+    }
+}
+
+#[tokio::test]
+async fn astra_a7_a9_sweep_respects_lane_and_the_models_weekly_limit() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let generate = {
+        let sent = sent.clone();
+        move |axum::Json(body): axum::Json<Value>| async move {
+            sent.lock().unwrap().push(body["model"].as_str().unwrap().to_owned());
+            axum::Json(json!({"usage":{"output_tokens":1},"response":{"candidates":[{"finishReason":"STOP"}]}}))
+        }
+    };
+    let idle_google = json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]});
+    let mock = serve(
+        Router::new()
+            .route("/v1/messages", post(generate.clone()))
+            .route(GOOGLE_GENERATE_CONTENT, post(generate.clone()))
+            .route(CODEX_RESPONSES, post(generate))
+            .route(GOOGLE_LOAD_CODE_ASSIST, post(|| async { axum::Json(json!({"cloudaicompanionProject":"fixture-project"})) }))
+            .route(
+                GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                post({
+                    let idle_google = idle_google.clone();
+                    move || async move { axum::Json(idle_google) }
+                }),
+            )
+            .route(
+                "/api/oauth/usage",
+                get(|| async { axum::Json(json!({"five_hour":{"utilization":1,"resets_at": Utc::now()+TimeDelta::hours(5)}})) }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.rolling_starter = RollingWindowStarterConfig {
+            enabled: true,
+            mode: RollingTouchMode::Synthetic,
+            stagger_mins: 0,
+            model_id: Some("claude-opus-4".into()),
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let claude = pool.accounts.get_mut("a.json").unwrap();
+        claude.models = vec!["claude-opus-4".into(), "claude-sonnet-4".into()];
+        claude.windows = integrations::providers::claude::parse_claude_oauth_usage(
+            &json!({"five_hour":{"utilization":0},"seven_day_opus":{"utilization":100,"resets_at":now+TimeDelta::days(1)}}),
+            now,
+        );
+        pool.accounts.get_mut("b.json").unwrap().disabled = true;
+        pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+        let google = pool.accounts.get_mut("google-a.json").unwrap();
+        google.models = vec!["gemini-flash".into()];
+        google.windows = integrations::providers::antigravity::parse_antigravity_summary(&idle_google, now);
+        let mut codex = pool::parse_credentials("codex.json", &json!({"type":"codex","access_token":"codex"}), false).unwrap();
+        codex[0].windows = integrations::providers::opencode::parse_chatgpt_wham_usage(
+            &json!({"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000}}}),
+            now,
+        )
+        .1;
+        pool.insert(codex);
+    }
+    let result = management::sweep_rolling_windows(&proxy, false, Some("google")).await;
+    assert_eq!(json!(result)["attempted"], 0, "pre-hydration quota cannot start an automatic touch");
+    let google = proxy.state.read().await.pool.accounts["google-a.json"].clone();
+    assert_eq!(google.project.as_deref(), Some("fixture-project"));
+    proxy.refresh_usage(&google).await.unwrap();
+    let server = serve(proxy.app()).await;
+    let http = Http::new(&server);
+    let start =
+        http.management("POST", "/v8/management/usage/start-window", Some(json!({"auth_index":"a.json","model":"claude-opus-4"}))).await;
+    assert_eq!(start.status(), StatusCode::CONFLICT);
+    for (family, expected) in [("codex", vec![]), ("google", vec!["gemini-flash"]), ("anthropic", vec!["claude-sonnet-4"])] {
+        let path = format!("/v8/management/usage/start-window/sweep?family={family}");
+        let reply = http.management("POST", &path, None).await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let result: Value = reply.json().await.unwrap();
+        assert_eq!(result["attempted"], expected.len(), "{family}");
+        assert_eq!(result["succeeded"], expected.len(), "{family}");
+        assert_eq!(std::mem::take(&mut *sent.lock().unwrap()), expected, "{family}");
+    }
+}
+
+#[tokio::test]
+async fn astra_a8_google_403_expired_credentials_refresh_once_before_project_discovery() {
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/test/google-token",
+                post({
+                    let attempts = attempts.clone();
+                    move || async move {
+                        attempts.lock().unwrap().push("refresh".to_owned());
+                        axum::Json(json!({"access_token":"fresh-token","expires_in":3600}))
+                    }
+                }),
+            )
+            .route(
+                GOOGLE_GENERATE_CONTENT,
+                post({
+                    let attempts = attempts.clone();
+                    move |headers: HeaderMap| async move {
+                        let token = router::bearer(&headers).unwrap();
+                        attempts.lock().unwrap().push(token.to_owned());
+                        if token == "fresh-token" {
+                            axum::Json(json!({"response":{"candidates":[{"finishReason":"STOP"}]}})).into_response()
+                        } else {
+                            (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                GOOGLE_LOAD_CODE_ASSIST,
+                post({
+                    let attempts = attempts.clone();
+                    move || async move {
+                        attempts.lock().unwrap().push("project discovery".to_owned());
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let credentials = json!({"type":"google","access_token":"old-token","refresh_token":"fixture-refresh",
+        "client_id":"fixture","client_secret":"fixture-secret","project_id":"fixture-project","email":"a@example.test"});
+    fs::write(proxy.config.auth_dir.join("google.json"), credentials.to_string()).unwrap();
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google.json", &credentials, false).unwrap());
+    let server = serve(proxy.app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.json::<Value>().await.unwrap()["response"]["candidates"][0]["finishReason"], "STOP");
+    assert_eq!(&*attempts.lock().unwrap(), &["old-token", "refresh", "fresh-token"]);
+}
+
+#[test]
 fn tier_ascending_spills_up_and_immediately_downshifts() {
     let mut pool = tier_test_pool(&[("pro.json", Some(1.0)), ("max.json", Some(5.0)), ("ultra.json", Some(20.0))]);
     let now = Utc::now();
@@ -1287,7 +1552,7 @@ fn tier_ascending_uses_all_eligible_pros_before_idle_ultra() {
     assert_eq!(pick(&mut pool), "b.json");
     pool.accounts.get_mut("b.json").unwrap().windows.push(capacity_window("weekly", 0.0, Some(now + TimeDelta::days(7)), now));
     assert_eq!(pick(&mut pool), "c.json");
-    pool.accounts.get_mut("c.json").unwrap().cooldown = Some(pool::Cooldown { until: reset, verified_reset: false });
+    pool.accounts.get_mut("c.json").unwrap().cooldown = Some(pool::Cooldown::new(reset, false, now));
     assert_eq!(pick(&mut pool), "ultra.json");
 }
 
@@ -1496,12 +1761,242 @@ fn quota_matching_uses_bucket_keys_before_display_names() {
     w.window_key = "3p-weekly".into();
     assert!(applies(&w, "claude-opus-4") && applies(&w, "gpt-5") && !applies(&w, ""));
     w.scope_model = None;
+    assert!(!applies(&w, ""));
+    w.kind = QuotaWindowKind::Weekly;
     assert!(applies(&w, ""));
     w.unit = QuotaUnit::Credits;
     assert!(!applies(&w, ""));
     w.unit = QuotaUnit::Percent;
     w.kind = QuotaWindowKind::Spend;
     assert!(!applies(&w, "gpt-5"));
+
+    // R58.10 + R59.11 + R59.12: concrete Argon model scope (`gemini-4-argon-pro`) on a generic
+    // `weekly` window must match only exact or `-` variants (NOT `gemini-4-argon-flash` or
+    // `gemini-4-argon-prototype`), Argon family scopes match both, `3p-weekly` matches `o3-mini`,
+    // and `gemini-5h` rejects `not-gemini-flash`.
+    w.window_key = "3p-weekly".into();
+    w.kind = QuotaWindowKind::Weekly;
+    w.scope_model = Some("Claude & GPT (shared)".into());
+    assert!(applies(&w, "o3-mini") && applies(&w, "codex-mini") && !applies(&w, "my-o3-wrapper"));
+    // R60.9: `model_cooldown_scope`, `rolling::validate`, and `google_bucket` must agree with
+    // `window_applies` on `o3-mini` -> `3p` and reject `gptish` as non-`3p`.
+    assert_eq!(pool::model_cooldown_scope(Lane::Google, "o3-mini").as_deref(), Some("3p"));
+    assert_eq!(pool::model_cooldown_scope(Lane::Google, "gptish").as_deref(), Some("other"));
+    let mut cfg_r60 = contracts::providers::RollingWindowStarterConfig::default();
+    cfg_r60.scope_models.insert("3p".into(), "o3-mini".into());
+    assert!(rolling::validate(&cfg_r60).is_ok(), "R60.9: 3p -> o3-mini starter config must validate");
+    // R61.3: Google eligibility summary without a model catalog must keep distinct concrete
+    // OpenAI 3P models (`o3-mini` exhausted vs `o4-mini` healthy) separate instead of collapsing
+    // both into one blocked `3p` bucket.
+    let mut r61_pool = Pool::default();
+    let mut g61 =
+        pool::parse_credentials("r61-3.json", &json!({"type": "antigravity", "access_token": "tok", "refresh_token": "ref"}), false)
+            .unwrap()
+            .remove(0);
+    let now61 = Utc::now();
+    g61.models.clear();
+    g61.windows = vec![
+        QuotaWindow {
+            window_key: "model-o3".into(),
+            label: "o3-mini".into(),
+            kind: QuotaWindowKind::ModelScoped,
+            unit: QuotaUnit::Percent,
+            used_percent: Some(100.0),
+            remaining_percent: Some(0.0),
+            used_amount: None,
+            limit_amount: None,
+            currency: None,
+            resets_at: Some(now61 + chrono::Duration::hours(2)),
+            window_duration_mins: Some(300),
+            cadence: contracts::providers::ResetCadence::RollingOnUse,
+            scope_model: Some("o3-mini".into()),
+            status: contracts::providers::QuotaStatus::Rejected,
+            observation_state: contracts::providers::QuotaObservationState::Measured,
+            observed_at: Some(now61),
+            stale: false,
+            error_reason: None,
+        },
+        QuotaWindow {
+            window_key: "model-o4".into(),
+            label: "o4-mini".into(),
+            kind: QuotaWindowKind::ModelScoped,
+            unit: QuotaUnit::Percent,
+            used_percent: Some(0.0),
+            remaining_percent: Some(100.0),
+            used_amount: None,
+            limit_amount: None,
+            currency: None,
+            resets_at: None,
+            window_duration_mins: Some(300),
+            cadence: contracts::providers::ResetCadence::RollingOnUse,
+            scope_model: Some("o4-mini".into()),
+            status: contracts::providers::QuotaStatus::Allowed,
+            observation_state: contracts::providers::QuotaObservationState::Measured,
+            observed_at: Some(now61),
+            stale: false,
+            error_reason: None,
+        },
+    ];
+    r61_pool.accounts.insert(g61.id.clone(), g61.clone());
+    let summary61 = r61_pool.model_eligibility_summary(Lane::Google, None, now61);
+    assert_eq!(summary61["eligible_accounts"], json!(1), "R61.3: healthy o4-mini must keep account eligible despite exhausted o3-mini");
+    // R61.4: `google_quota_scope` must classify both `scope_model = "o3-mini"` and label-only
+    // `ModelScoped` `"o3-mini"` windows into `"3p"` so the rolling starter recognizes untouched
+    // and running windows consistently with `rolling::validate`.
+    let mut win_scope_o3 = g61.windows[1].clone();
+    win_scope_o3.scope_model = Some("o3-mini".into());
+    win_scope_o3.label = "Custom".into();
+    assert_eq!(google_quota_scope(&win_scope_o3).as_deref(), Some("3p"));
+    let mut win_label_o3 = g61.windows[1].clone();
+    win_label_o3.scope_model = None;
+    win_label_o3.label = "o3-mini".into();
+    assert_eq!(google_quota_scope(&win_label_o3).as_deref(), Some("3p"));
+    let mut cfg_roll61 = contracts::providers::RollingWindowStarterConfig::default();
+    cfg_roll61.enabled = true;
+    cfg_roll61.mode = contracts::providers::RollingTouchMode::Synthetic;
+    cfg_roll61.scopes = vec!["3p".into()];
+    cfg_roll61.scope_models.insert("3p".into(), "o3-mini".into());
+    g61.windows = vec![win_label_o3];
+    let roll_pool61 = Pool::default();
+    roll_pool61.rolling_touches.observe(&g61, now61);
+    let st_untouched = roll_pool61.rolling_touches.account_status(&g61, &cfg_roll61, now61).expect("rolling status");
+    assert_eq!(
+        st_untouched.scopes["3p"].first_untouched_seen_at,
+        Some(now61),
+        "R61.4: label-only o3-mini rolling window must be recognized as untouched for 3p starter"
+    );
+    let running_reset = now61 + chrono::Duration::hours(2);
+    g61.windows[0].resets_at = Some(running_reset);
+    roll_pool61.rolling_touches.observe(&g61, now61);
+    let st_running = roll_pool61.rolling_touches.account_status(&g61, &cfg_roll61, now61).expect("rolling status");
+    assert_eq!(
+        st_running.scopes["3p"].resets_at,
+        Some(running_reset),
+        "R61.4: label-only o3-mini rolling window must be recognized as running for 3p starter"
+    );
+    // R62.6: concrete `o3` window must match `o3` and `o3-2025-04-16` but NOT `o3-mini`, so an
+    // account with exhausted `o3` and healthy `o3-mini` (no catalog) stays eligible in summary.
+    let mut g62 =
+        pool::parse_credentials("r62-6.json", &json!({"type": "antigravity", "access_token": "tok", "refresh_token": "ref"}), false)
+            .unwrap()
+            .remove(0);
+    g62.models.clear();
+    let mut win_o3 = g61.windows[0].clone();
+    win_o3.window_key = "model-o3-base".into();
+    win_o3.label = "o3".into();
+    win_o3.scope_model = Some("o3".into());
+    win_o3.used_percent = Some(100.0);
+    win_o3.remaining_percent = Some(0.0);
+    win_o3.resets_at = None;
+    win_o3.status = contracts::providers::QuotaStatus::Rejected;
+    let mut win_o3_mini = win_o3.clone();
+    win_o3_mini.window_key = "model-o3-mini".into();
+    win_o3_mini.label = "o3-mini".into();
+    win_o3_mini.scope_model = Some("o3-mini".into());
+    win_o3_mini.used_percent = Some(0.0);
+    win_o3_mini.remaining_percent = Some(100.0);
+    win_o3_mini.status = contracts::providers::QuotaStatus::Allowed;
+    assert!(applies(&win_o3, "o3") && applies(&win_o3, "o3-2025-04-16") && !applies(&win_o3, "o3-mini"));
+    g62.windows = vec![win_o3, win_o3_mini.clone()];
+    let mut pool62 = Pool::default();
+    pool62.accounts.insert(g62.id.clone(), g62.clone());
+    assert_eq!(
+        pool62.model_eligibility_summary(Lane::Google, None, now61)["eligible_accounts"],
+        json!(1),
+        "R62.6: healthy o3-mini must remain eligible despite exhausted o3"
+    );
+    // R62.7: partial healthy probe for `o4-mini` must NOT drop a fresh resetless exhausted
+    // `o3-mini` window during `merge_probe_windows`.
+    let mut exh_o3_mini = win_o3_mini.clone();
+    exh_o3_mini.used_percent = Some(100.0);
+    exh_o3_mini.remaining_percent = Some(0.0);
+    exh_o3_mini.resets_at = None;
+    exh_o3_mini.status = contracts::providers::QuotaStatus::Rejected;
+    g62.windows = vec![exh_o3_mini];
+    let mut healthy_o4 = win_o3_mini;
+    healthy_o4.window_key = "model-o4-mini".into();
+    healthy_o4.label = "o4-mini".into();
+    healthy_o4.scope_model = Some("o4-mini".into());
+    merge_probe_windows(&mut g62, vec![healthy_o4], false, now61);
+    assert!(
+        g62.windows.iter().any(|w| w.window_key == "model-o3-mini" && w.status == contracts::providers::QuotaStatus::Rejected),
+        "R62.7: partial healthy probe for o4-mini must not erase exhausted o3-mini window"
+    );
+    w.window_key = "gemini-5h".into();
+    w.scope_model = Some("Gemini".into());
+    assert!(!applies(&w, "not-gemini-flash"));
+
+    w.window_key = "weekly".into();
+    w.kind = QuotaWindowKind::ModelScoped;
+    w.scope_model = Some("gemini-4-argon-pro".into());
+    assert!(applies(&w, "gemini-4-argon-pro"));
+    assert!(applies(&w, "gemini-4-argon-pro-001"));
+    assert!(!applies(&w, "gemini-4-argon-flash"));
+    assert!(!applies(&w, "gemini-4-argon-prototype"));
+    for family_scope in ["Gemini 4 Argon", "Argon Preview", "gemini-argon", "argon"] {
+        w.scope_model = Some(family_scope.into());
+        assert!(applies(&w, "gemini-4-argon-pro"), "{family_scope} must match argon-pro");
+        assert!(applies(&w, "gemini-4-argon-flash"), "{family_scope} must match argon-flash");
+        assert!(!applies(&w, "gemini-4-neon"), "{family_scope} must not match neon");
+    }
+
+    // R58.13 + R59.13: `Account::quota` must emit `kind`, `unit`, `remaining_percent`,
+    // `used_amount`, `limit_amount`, and `currency` so both `Spend`/`Currency` windows and
+    // remaining-only percent windows survive proxy JSON serialization intact.
+    let pool = Pool::default();
+    let mut a = pool::parse_credentials("r58-13.json", &json!({"type": "claude", "access_token": "tok"}), false).unwrap().remove(0);
+    a.windows = vec![
+        QuotaWindow {
+            window_key: "extra_usage".into(),
+            label: "Extra usage".into(),
+            kind: QuotaWindowKind::Spend,
+            unit: QuotaUnit::Currency,
+            used_percent: Some(25.0),
+            remaining_percent: Some(75.0),
+            used_amount: Some(12.5),
+            limit_amount: Some(50.0),
+            currency: Some("USD".into()),
+            resets_at: None,
+            window_duration_mins: None,
+            cadence: contracts::providers::ResetCadence::Unknown,
+            scope_model: None,
+            status: contracts::providers::QuotaStatus::Allowed,
+            observation_state: contracts::providers::QuotaObservationState::Measured,
+            observed_at: Some(Utc::now()),
+            stale: false,
+            error_reason: None,
+        },
+        QuotaWindow {
+            window_key: "five_hour".into(),
+            label: "5h".into(),
+            kind: QuotaWindowKind::Session,
+            unit: QuotaUnit::Percent,
+            used_percent: None,
+            remaining_percent: Some(40.0),
+            used_amount: None,
+            limit_amount: None,
+            currency: None,
+            resets_at: None,
+            window_duration_mins: Some(300),
+            cadence: contracts::providers::ResetCadence::Unknown,
+            scope_model: None,
+            status: contracts::providers::QuotaStatus::Allowed,
+            observation_state: contracts::providers::QuotaObservationState::Measured,
+            observed_at: Some(Utc::now()),
+            stale: false,
+            error_reason: None,
+        },
+    ];
+    let q = a.quota(&pool);
+    let win = &q["windows"][0];
+    assert_eq!(win["kind"], "spend");
+    assert_eq!(win["unit"], "currency");
+    assert_eq!(win["used_amount"], 12.5);
+    assert_eq!(win["limit_amount"], 50.0);
+    assert_eq!(win["currency"], "USD");
+    let rem_only = &q["windows"][1];
+    assert!(rem_only["used_percent"].is_null());
+    assert_eq!(rem_only["remaining_percent"], 40.0);
 }
 
 pub(super) struct Scratch(PathBuf);
@@ -1641,6 +2136,7 @@ fn fixture_config(dir: &Scratch, mock: &Server) -> Config {
         state_dir: dir.join("state"),
         account_defaults_file: None,
         auth_dir: dir.join("auth"),
+        routing_config_file: None,
         discover_local: false,
         exclude_local_lanes: Default::default(),
         provenance_oauth_dir: dir.join("provenance-oauth"),
@@ -1762,7 +2258,7 @@ async fn account_overrides_survive_managed_local_and_provenance_reload_with_expl
         );
     };
     let ids = {
-        let _credential_guard = proxy.oauth_refresh.lock().await;
+        let _credential_guard = proxy.credential_changes.write().await;
         let mut state = proxy.state.write().await;
         let pool = &mut state.pool;
         discover(pool, "first");
@@ -1848,6 +2344,7 @@ async fn hub_set_capacity_persists_and_reports_effective_capacity() {
     let mock = serve(Router::new()).await;
     let proxy = fixture(&dir, &mock);
     let now = Utc::now();
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
     let op = |tier_multiplier| ProviderOperation {
         id: Uuid::new_v4(),
         provider_id: "claude".into(),
@@ -1862,6 +2359,7 @@ async fn hub_set_capacity_persists_and_reports_effective_capacity() {
         target_account_id: None,
         target_host: None,
         target_user: None,
+        target_router_id: Some(router_id.clone()),
         expected_revision: None,
         status: OperationStatus::Dispatched,
         receipt: None,
@@ -2019,7 +2517,7 @@ async fn pool_quota_headers_cover_each_lane_and_mixed_transient_backoff() {
         {
             let mut state = proxy.state.write().await;
             let mut accounts = pool::parse_credentials("quota.json", &credential, false).unwrap();
-            accounts[0].cooldown = Some(pool::Cooldown { until: quota_reset, verified_reset: lane == Lane::Google });
+            accounts[0].cooldown = Some(pool::Cooldown::new(quota_reset, lane == Lane::Google, Utc::now()));
             state.pool.insert(accounts);
         }
         let server = serve(proxy.clone().app()).await;
@@ -2068,12 +2566,31 @@ async fn pool_quota_headers_cover_each_lane_and_mixed_transient_backoff() {
 async fn cooldown_state_survives_restart_and_drops_expired_evidence() {
     let now = Utc::now();
     let reset = now + TimeDelta::hours(2);
-    let mock = serve(
-        Router::new()
-            .route("/v1/messages", post(|| async { (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")]) }))
-            .route("/api/oauth/usage", get(move || async move { axum::Json(json!({"seven_day":{"utilization":60,"resets_at":reset}})) })),
-    )
-    .await;
+    let first_probe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let probe_requested = Arc::new(tokio::sync::Notify::new());
+    let release_probe = Arc::new(tokio::sync::Notify::new());
+    let mock =
+        serve(Router::new().route("/v1/messages", post(|| async { (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")]) })).route(
+            "/api/oauth/usage",
+            get({
+                let probe_requested = probe_requested.clone();
+                let release_probe = release_probe.clone();
+                move |headers: HeaderMap| {
+                    let first = router::bearer(&headers) == Some("upstream-fixture-a")
+                        && first_probe.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    let probe_requested = probe_requested.clone();
+                    let release_probe = release_probe.clone();
+                    async move {
+                        if first {
+                            probe_requested.notify_one();
+                            release_probe.notified().await;
+                        }
+                        axum::Json(json!({"seven_day":{"utilization":60,"resets_at":reset}}))
+                    }
+                }
+            }),
+        ))
+        .await;
     let dir = Scratch::new();
     let proxy = fixture(&dir, &mock);
     config::write_private(&proxy.config.auth_dir.join("google.json"), br#"{"type":"google","access_token":"google-fixture"}"#, true)
@@ -2081,8 +2598,8 @@ async fn cooldown_state_survives_restart_and_drops_expired_evidence() {
     let config = fixture_config(&dir, &mock);
     let mut pool = pool::Pool::load(&config).unwrap();
     let google = pool.accounts.get_mut("google.json").unwrap();
-    let active = pool::Cooldown { until: reset, verified_reset: true };
-    let expired = pool::Cooldown { until: now - TimeDelta::seconds(1), verified_reset: true };
+    let active = pool::Cooldown::new(reset, true, now);
+    let expired = pool::Cooldown::new(now - TimeDelta::seconds(1), true, now);
     google.scoped_cooldowns.extend([("gemini".into(), active), ("3p".into(), expired)]);
     google.grants = serde_json::from_value(json!([
         {"grant_id":"active","available_count":1,"applicable":true,"checked_at":now,"expires_at":reset},
@@ -2102,7 +2619,15 @@ async fn cooldown_state_survives_restart_and_drops_expired_evidence() {
         .await
         .unwrap();
     assert_eq!(response.status(), 429);
+    tokio::time::timeout(Duration::from_secs(2), probe_requested.notified()).await.unwrap();
+    let before_probe = pool::Pool::load(&config).unwrap();
+    assert!(
+        before_probe.accounts["a.json"]
+            .cooldown
+            .is_some_and(|cooldown| { cooldown.until > now && cooldown.recorded_at.is_some_and(|at| at >= now) })
+    );
     let account = proxy.state.read().await.pool.accounts["a.json"].clone();
+    release_probe.notify_one();
     proxy.refresh_usage(&account).await.unwrap();
     let path = config.state_dir.join("cooldown-state.json");
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
@@ -2120,7 +2645,7 @@ async fn cooldown_state_survives_restart_and_drops_expired_evidence() {
     config::write_private(&path, &serde_json::to_vec(&stored).unwrap(), true).unwrap();
     let reloaded = pool::Pool::load(&config).unwrap();
     let a = &reloaded.accounts["a.json"];
-    assert!(a.cooldown_until().is_some_and(|until| until > now));
+    assert!(a.cooldown_until().is_none(), "fresh healthy usage cleared the persisted inference cooldown");
     assert!(a.observed.is_some());
     assert_eq!(a.windows.len(), 1);
     assert_eq!(a.windows[0].resets_at, Some(reset));
@@ -2182,7 +2707,7 @@ async fn scoped_worker_requires_oauth_even_with_preferred_and_bound_api_key() {
                     "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"usage_limit_reached\"}}\n\n",
                 )
                     .into_response(),
-                _ => StatusCode::OK.into_response(),
+                _ => axum::Json(json!({"id":"resp-ok","status":"completed","output":[{"type":"message"}]})).into_response(),
             }
         }
     }))
@@ -2478,14 +3003,14 @@ async fn scoped_worker_tcp_accepts_only_the_dedicated_bearer() {
                 post(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
                     assert_eq!(headers["authorization"], "Bearer upstream-oauth");
                     assert_eq!(body["input"], json!([{"values":[true,null,"fixture",-1,2,0.5]}]));
-                    StatusCode::OK
+                    (StatusCode::OK, "{}")
                 }),
             )
             .route(
                 google_path,
                 post(|headers: HeaderMap| async move {
                     assert_eq!(headers["authorization"], format!("Bearer {PROVIDER_FIXTURE}"));
-                    StatusCode::OK
+                    (StatusCode::OK, "{}")
                 }),
             ),
     )
@@ -2571,7 +3096,7 @@ async fn scoped_worker_unix_permissions_and_stale_socket_handling() {
         CODEX_RESPONSES,
         post(|headers: HeaderMap| async move {
             assert_eq!(headers["authorization"], "Bearer upstream-oauth");
-            StatusCode::OK
+            (StatusCode::OK, "{}")
         }),
     ))
     .await;
@@ -2737,11 +3262,20 @@ async fn scoped_google_worker_uses_only_google_oauth_accounts_and_rewrites_proje
     }))
     .await;
     let calls = Arc::new(AtomicUsize::new(0));
+    let quota_calls = Arc::new(AtomicUsize::new(0));
     let seen_queries = Arc::new(tokio::sync::Mutex::new(Vec::<Option<String>>::new()));
     let mock = serve(Router::new().fallback({
         let calls = calls.clone();
+        let quota_calls = quota_calls.clone();
         let seen_queries = seen_queries.clone();
         move |uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
+            if uri.path() == GOOGLE_RETRIEVE_QUOTA_SUMMARY {
+                quota_calls.fetch_add(1, Ordering::SeqCst);
+                assert!(uri.query().is_none());
+                assert_eq!(headers["authorization"], "Bearer upstream-google-oauth");
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["project"], "real-upstream-project");
+                return axum::Json(json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95}]})).into_response();
+            }
             calls.fetch_add(1, Ordering::SeqCst);
             seen_queries.lock().await.push(uri.query().map(str::to_owned));
             assert_eq!(headers["authorization"], "Bearer upstream-google-oauth");
@@ -2846,8 +3380,19 @@ async fn scoped_google_worker_uses_only_google_oauth_accounts_and_rewrites_proje
     assert_eq!(calls.load(Ordering::SeqCst), 2, "must not fail over to API-key Google account");
     assert_eq!(post("quota").send().await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
-    assert_eq!(shared_calls.load(Ordering::SeqCst), 0);
-    assert!(proxy.state.read().await.usage_refreshes.is_empty(), "no ad-hoc probe may be scheduled");
+    let key = ("google-oauth.json".into(), Some(mock.0.clone()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if proxy.state.read().await.usage_refreshes.get(&key).is_some_and(|probe| !probe.running) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker 429 must complete an origin-scoped quota probe");
+    assert_eq!(quota_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(shared_calls.load(Ordering::SeqCst), 0, "the queued probe must not contact the shared upstream");
 }
 
 #[tokio::test]
@@ -3318,7 +3863,7 @@ async fn scoped_google_worker_hardening_regressions() {
             .get_mut("bool-api.json")
             .unwrap()
             .scoped_cooldowns
-            .insert("gemini".into(), pool::Cooldown { until: reset, verified_reset: true });
+            .insert("gemini".into(), pool::Cooldown::new(reset, true, Utc::now()));
         let filter = pool::AccountFilter {
             lane: Lane::Google,
             model: "gemini-4-neon-high",
@@ -3750,7 +4295,7 @@ async fn scoped_google_worker_round2_hardening_regressions() {
             .get_mut(&wrapped_id)
             .unwrap()
             .scoped_cooldowns
-            .insert("gemini".into(), pool::Cooldown { until: now + TimeDelta::minutes(5), verified_reset: true });
+            .insert("gemini".into(), pool::Cooldown::new(now + TimeDelta::minutes(5), true, now));
         assert_eq!(fresh_pool.verified_google_reset_at_for(&filter, now), None);
 
         // Round-3 P1-1: Provenance record whose SOLE API-key marker is `provider: "api_key"`
@@ -3823,7 +4368,7 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         );
         assert!(order_oauth_first.pick_for(&filter, (None, None), &[], now).is_none());
         for acc in order_oauth_first.accounts.values_mut() {
-            acc.scoped_cooldowns.insert("gemini".into(), pool::Cooldown { until: now + TimeDelta::minutes(5), verified_reset: true });
+            acc.scoped_cooldowns.insert("gemini".into(), pool::Cooldown::new(now + TimeDelta::minutes(5), true, now));
         }
         assert_eq!(order_oauth_first.verified_google_reset_at_for(&filter, now), None);
 
@@ -4485,7 +5030,7 @@ async fn scoped_google_worker_round2_hardening_regressions() {
             .get_mut(&id)
             .unwrap()
             .scoped_cooldowns
-            .insert("gemini".into(), pool::Cooldown { until: Utc::now() + TimeDelta::seconds(45), verified_reset: false });
+            .insert("gemini".into(), pool::Cooldown::new(Utc::now() + TimeDelta::seconds(45), false, Utc::now()));
     }
     let local_429 = http
         .request("POST", GOOGLE_GENERATE_CONTENT)
@@ -4631,7 +5176,7 @@ async fn cooldown_failover_stream_usage_and_capture() {
     let page: Value = http.management("GET", "/v8/management/observability/captures", None).await.json().await.unwrap();
     assert_eq!(page["records"], json!([]));
     proxy.state.write().await.pool.accounts.get_mut("b.json").unwrap().cooldown =
-        Some(pool::Cooldown { until: Utc::now() + TimeDelta::seconds(30), verified_reset: false });
+        Some(pool::Cooldown::new(Utc::now() + TimeDelta::seconds(30), false, Utc::now()));
     let limited = send().send().await.unwrap();
     assert_eq!(limited.status(), 429);
     assert_eq!(limited.headers()["anthropic-ratelimit-unified-status"], "rejected");
@@ -4679,7 +5224,7 @@ async fn usage_windows_validates_model_diagnostics_and_does_not_change_the_pool(
             pool.insert(pool::parse_credentials(name, &data, false).unwrap());
         }
         let a = pool.accounts.get_mut("google-a.json").unwrap();
-        a.scoped_cooldowns.insert("gemini".into(), Cooldown { until: reset, verified_reset: true });
+        a.scoped_cooldowns.insert("gemini".into(), Cooldown::new(reset, true, now));
         a.windows =
             parse_antigravity_summary(&json!({"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.0,"resetTime":reset}]}), now);
         pool.accounts.get_mut("google-b.json").unwrap().last_error = Some(route_auth_error(now + TimeDelta::minutes(2)));
@@ -4744,7 +5289,7 @@ async fn usage_windows_validates_model_diagnostics_and_does_not_change_the_pool(
     assert_eq!(state.pool.cursors, cursors);
     assert_eq!(state.pool.revision, revision);
     assert_eq!(state.pool.bound(Lane::Google, "test-session"), Some("google-b.json"));
-    assert_eq!(state.pool.accounts["google-a.json"].scoped_cooldowns["gemini"], Cooldown { until: reset, verified_reset: true });
+    assert_eq!(state.pool.accounts["google-a.json"].scoped_cooldowns["gemini"], Cooldown::new(reset, true, now));
     assert_eq!(state.pool.accounts["google-b.json"].last_error.as_ref().unwrap().backoff_until, Some(now + TimeDelta::minutes(2)));
     assert!(state.usage_refreshes.is_empty());
     assert!(state.activity.is_empty());
@@ -4876,7 +5421,7 @@ async fn management_wire_contracts_reject_cross_origin_and_manage_pool() {
     assert_eq!(refresh["credentials"][0]["windows"][0]["duration_seconds"], 18000);
     assert_eq!(refresh["credentials"][0]["windows"][0]["used_percent"], 42.0);
     proxy.state.write().await.pool.accounts.get_mut("a.json").unwrap().cooldown =
-        Some(pool::Cooldown { until: Utc::now() + TimeDelta::seconds(120), verified_reset: true });
+        Some(pool::Cooldown::new(Utc::now() + TimeDelta::seconds(120), true, Utc::now()));
     let reset: Value =
         http.management("POST", "/v0/management/reset-quota", Some(json!({"auth_index": index}))).await.json().await.unwrap();
     assert_eq!(reset["windows_reset"], 1);
@@ -5175,6 +5720,7 @@ async fn hub_sync_pushes_observations_activity_and_operation_receipt() {
         target_account_id: None,
         target_host: None,
         target_user: None,
+        target_router_id: None,
         expected_revision: None,
         status: OperationStatus::Dispatched,
         receipt: None,
@@ -5201,9 +5747,10 @@ async fn hub_sync_pushes_observations_activity_and_operation_receipt() {
             Json(json!({"accepted":1,"deduplicated":0,"recorded_at":Utc::now()}))
         }))
         .route("/v1/providers/operations/claim", post(move |Json(body): Json<ClaimOperationsIn>| {
-            let operation = claiming.clone();
+            let mut operation = claiming.clone();
             async move {
                 assert_eq!(body.provider_ids, ["claude","antigravity","opencode"]);
+                operation.target_router_id = body.router_id;
                 Json(vec![operation])
             }
         }))
@@ -6215,7 +6762,7 @@ async fn google_midstream_quota_keeps_native_delay_without_exporting_the_longer_
         .get_mut("google-a.json")
         .unwrap()
         .scoped_cooldowns
-        .insert("gemini".into(), pool::Cooldown { until: reset, verified_reset: true });
+        .insert("gemini".into(), pool::Cooldown::new(reset, true, Utc::now()));
     release.notify_one();
     let body = res.text().await.unwrap();
     let raw: Value = serde_json::from_str(body.lines().find_map(|line| line.strip_prefix("data: ")).unwrap()).unwrap();
@@ -6382,7 +6929,11 @@ async fn google_terminal_429_retains_an_expired_earlier_attempt_reset() {
     .await;
     let dir = Scratch::new();
     let proxy = google_routing_fixture(&dir, &mock).await;
-    proxy.state.write().await.pool.policy.first_byte_timeout_secs = 2;
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.policy.first_byte_timeout_secs = 2;
+        state.pool.policy.near_reset_wait_secs = 0;
+    }
     let server = serve(proxy.clone().app()).await;
     let response = Http::new(&server)
         .request("POST", "/v1internal:generateContent")
@@ -6423,7 +6974,7 @@ async fn google_first_byte_timeout_with_peer_cooldown_returns_504_not_429() {
             .get_mut("google-b.json")
             .unwrap()
             .scoped_cooldowns
-            .insert("gemini".into(), pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true });
+            .insert("gemini".into(), pool::Cooldown::new(Utc::now() + TimeDelta::days(2), true, Utc::now()));
     }
     let server = serve(proxy.clone().app()).await;
     let response = Http::new(&server)
@@ -6466,7 +7017,7 @@ async fn google_server_error_with_peer_cooldown_returns_503_not_429() {
             .get_mut("google-b.json")
             .unwrap()
             .scoped_cooldowns
-            .insert("gemini".into(), pool::Cooldown { until: Utc::now() + TimeDelta::days(2), verified_reset: true });
+            .insert("gemini".into(), pool::Cooldown::new(Utc::now() + TimeDelta::days(2), true, Utc::now()));
     }
     let server = serve(proxy.clone().app()).await;
     let response = Http::new(&server)
@@ -6511,8 +7062,7 @@ async fn google_terminal_429_retries_an_alternate_that_recovers_during_the_body_
     let server = serve(proxy.clone().app()).await;
     let http = Http::new(&server);
     let until = Utc::now() + TimeDelta::milliseconds(500);
-    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().cooldown =
-        Some(pool::Cooldown { until, verified_reset: true });
+    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().cooldown = Some(pool::Cooldown::new(until, true, Utc::now()));
     let send = http.request("POST", "/v1internal:generateContent").bearer_auth("inference-fixture").timeout(Duration::from_secs(3)).send();
     let recover = async {
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -6626,7 +7176,7 @@ async fn google_cancelled_429_body_blocks_a_longer_same_scope_witness() {
     let second = async {
         arrived.notified().await;
         let now = Utc::now();
-        let header = pool::Cooldown { until: now + TimeDelta::seconds(10), verified_reset: true };
+        let header = pool::Cooldown::new(now + TimeDelta::seconds(10), true, now);
         let reader = proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().begin_google_quota_read(
             model,
             Some(header),
@@ -6710,7 +7260,7 @@ async fn check_cancelled_headerless_429_body(window_starter: bool) {
         let mut second = Box::pin(async {
             if window_starter {
                 let account = proxy.state.read().await.pool.accounts["google-a.json"].clone();
-                let request = proxy.http.post(mock.0.join("/v1internal:generateContent").unwrap());
+                let request = |_: &Account| proxy.http.post(mock.0.join("/v1internal:generateContent").unwrap());
                 let _ = router::run_window_start(proxy.clone(), &account, model, request).await;
             } else {
                 drop(request(proxy.clone()).await);
@@ -6902,7 +7452,7 @@ async fn google_terminal_429_prefers_live_cooldown_over_retained_reset_for_the_s
         reply = &mut send => panic!("reply before alternate dispatch: {reply:?}"),
     }
     proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().cooldown =
-        Some(pool::Cooldown { until: Utc::now() + TimeDelta::seconds(120), verified_reset: false });
+        Some(pool::Cooldown::new(Utc::now() + TimeDelta::seconds(120), false, Utc::now()));
     release.notify_one();
     let response = send.await.unwrap();
     assert_eq!(response.status(), 429);
@@ -7010,54 +7560,6 @@ async fn assert_google_in_band_quota_after_accounts_disabled(retry_after: Option
 }
 
 #[tokio::test]
-async fn google_in_band_quota_survives_accounts_disabled_after_failover_preview() {
-    for retry_after in [Some("120"), None] {
-        let mock = serve(Router::new().route(
-            "/v1internal:generateContent",
-            post(move |headers: HeaderMap| async move {
-                assert_eq!(router::bearer(&headers), Some("google-a.json"));
-                let mut response = axum::Json(json!({"error":{"code":8}})).into_response();
-                if let Some(value) = retry_after {
-                    response.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static(value));
-                }
-                response
-            }),
-        ))
-        .await;
-        let dir = Scratch::new();
-        let proxy = google_routing_fixture(&dir, &mock).await;
-        let app = proxy.app().layer(axum::middleware::from_fn(|request, next: axum::middleware::Next| {
-            router::AFTER_FAILOVER_PREVIEW.scope(
-                |pool| {
-                    for account in pool.accounts.values_mut() {
-                        account.disabled = true;
-                    }
-                },
-                next.run(request),
-            )
-        }));
-        let server = serve(app).await;
-        let response = Http::new(&server)
-            .request("POST", "/v1internal:generateContent")
-            .bearer_auth("inference-fixture")
-            .json(&json!({"model":"gemini-4-neon-high"}))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 429, "upstream Retry-After: {retry_after:?}");
-        let delay: u64 = response.headers()["retry-after"].to_str().unwrap().parse().unwrap();
-        assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
-        assert_google_pool_body(&response.json().await.unwrap(), "gemini-4-neon-high");
-        if retry_after.is_some() {
-            assert!((119..=120).contains(&delay), "{delay}");
-        } else {
-            assert_eq!(delay, 5);
-        }
-    }
-}
-
-#[tokio::test]
 async fn google_in_band_quota_normalizes_after_pending_reader_outlasts_its_deadline() {
     let mock = serve(Router::new().route(
         "/v1internal:generateContent",
@@ -7077,6 +7579,7 @@ async fn google_in_band_quota_normalizes_after_pending_reader_outlasts_its_deadl
         let mut state = proxy.state.write().await;
         state.pool.policy.first_byte_timeout_secs = 3;
         state.pool.policy.failover_cooldown_secs = 1;
+        state.pool.policy.near_reset_wait_secs = 0;
     }
     let server = serve(proxy.clone().app()).await;
     let response = Http::new(&server)
@@ -7829,7 +8332,7 @@ async fn google_routing_witness_and_usage_windows_share_model_validation() {
     let proxy = google_routing_fixture(&dir, &mock).await;
     let until = Utc::now() + TimeDelta::minutes(2);
     for account in proxy.state.write().await.pool.accounts.values_mut().filter(|a| a.lane == Lane::Google) {
-        account.cooldown = Some(pool::Cooldown { until, verified_reset: true });
+        account.cooldown = Some(pool::Cooldown::new(until, true, Utc::now()));
     }
     let server = serve(proxy.app()).await;
     let http = Http::new(&server);
@@ -7923,7 +8426,7 @@ fn quota_decisions_agree_at_the_expiration_boundary() {
     let mut pool = Pool::default();
     pool.insert(pool::parse_credentials("a.json", &json!({"type":"google","access_token":"fixture"}), false).unwrap());
     let until = "2026-11-23T12:00:01Z".parse::<DateTime<Utc>>().unwrap();
-    pool.accounts.get_mut("a.json").unwrap().cooldown = Some(pool::Cooldown { until, verified_reset: true });
+    pool.accounts.get_mut("a.json").unwrap().cooldown = Some(pool::Cooldown::new(until, true, until - TimeDelta::seconds(1)));
     let model = "gemini-neon";
     for (now, reset) in [(until - TimeDelta::nanoseconds(1), Some(until)), (until, None)] {
         assert_eq!(pool.pick(Lane::Google, (None, None), model, None, &[], now).is_none(), reset.is_some());
@@ -7940,11 +8443,11 @@ fn dropped_google_quota_readers_release_only_their_own_scope() {
     pool.insert(pool::parse_credentials("a.json", &json!({"type":"google","access_token":"fixture"}), false).unwrap());
     let now = Utc::now();
     let until = now + TimeDelta::seconds(90);
-    let header = pool::Cooldown { until: now + TimeDelta::seconds(10), verified_reset: true };
+    let header = pool::Cooldown::new(now + TimeDelta::seconds(10), true, now);
     let model = "gemini-neon";
     let other = "gemini-argon";
     let a = pool.accounts.get_mut("a.json").unwrap();
-    a.cooldown = Some(pool::Cooldown { until, verified_reset: true });
+    a.cooldown = Some(pool::Cooldown::new(until, true, now));
     let scoped = a.begin_google_quota_read(model, Some(header), None, now);
     let global = a.begin_google_quota_read("", None, None, now);
 
@@ -7966,7 +8469,7 @@ fn failed_google_quota_read_blocks_witness_until_its_own_deadline() {
     let reset = now + TimeDelta::seconds(90);
     let failed_until = now + TimeDelta::seconds(10);
     let account = pool.accounts.get_mut("a.json").unwrap();
-    account.scoped_cooldowns.insert("gemini".into(), pool::Cooldown { until: reset, verified_reset: true });
+    account.scoped_cooldowns.insert("gemini".into(), pool::Cooldown::new(reset, true, now));
     let reader = account.begin_google_quota_read(model, None, None, now);
     assert!(account.finish_google_quota_read(&reader, Some(failed_until)));
 
@@ -7977,7 +8480,7 @@ fn failed_google_quota_read_blocks_witness_until_its_own_deadline() {
 
     let account = pool.accounts.get_mut("a.json").unwrap();
     account.clear_quota_cooldowns();
-    account.scoped_cooldowns.insert("gemini".into(), pool::Cooldown { until: reset, verified_reset: true });
+    account.scoped_cooldowns.insert("gemini".into(), pool::Cooldown::new(reset, true, now));
     assert_eq!(pool.verified_google_reset_at(model, None, now), Some(reset));
 }
 
@@ -7989,7 +8492,7 @@ fn verified_google_resets_require_complete_model_scoped_timing() {
     let mut pool = Pool::default();
     let now = Utc::now();
     let at = |mins| now + TimeDelta::minutes(mins);
-    let verified = |mins| Cooldown { until: at(mins), verified_reset: true };
+    let verified = |mins| Cooldown::new(at(mins), true, now);
     let accounts = |name| pool::parse_credentials(name, &json!({"type":"google","access_token":name}), false).unwrap();
     for name in ["a.json", "b.json", "disabled.json", "zero.json", "unsupported.json"] {
         pool.insert(accounts(name));
@@ -8058,7 +8561,7 @@ async fn google_quarantine_excludes_eligibility_and_quota_witnesses() {
     let http = Http::new(&server);
     let now = Utc::now();
     let model = "gemini-neon";
-    let cooldown = |minutes| pool::Cooldown { until: now + TimeDelta::minutes(minutes), verified_reset: true };
+    let cooldown = |minutes| pool::Cooldown::new(now + TimeDelta::minutes(minutes), true, now);
     for kind in [AccountErrorKind::VerificationRequired, AccountErrorKind::UpstreamUnavailable] {
         let mut error = local_error(kind, AccountErrorSource::Inference, "private fixture error");
         error.backoff_until = Some(now + TimeDelta::minutes(1));
@@ -8098,10 +8601,7 @@ fn invalid_duplicate_retry_after_preserves_fallback_delay_without_proof() {
     headers.append("retry-after", "invalid".parse().unwrap());
     headers.append("retry-after", "600".parse().unwrap());
     headers.insert("x-ratelimit-reset", "60".parse().unwrap());
-    assert_eq!(
-        router::header_cooldown(Lane::Google, &headers, now),
-        Some(pool::Cooldown { until: now + TimeDelta::seconds(60), verified_reset: false }),
-    );
+    assert_eq!(router::header_cooldown(Lane::Google, &headers, now), Some(pool::Cooldown::new(now + TimeDelta::seconds(60), false, now)),);
 }
 
 #[test]
@@ -8122,7 +8622,7 @@ fn cooldown_provenance_rejects_fallback_clamped_and_invalid_hints_and_survives_o
         (&(now - second).to_rfc3339(), now + second, false),
         (&(now + TimeDelta::days(8)).to_rfc3339(), now + TimeDelta::days(7), false),
     ] {
-        assert_eq!(hint("x-ratelimit-reset", value), Some(Cooldown { until, verified_reset: expected }), "{value}");
+        assert_eq!(hint("x-ratelimit-reset", value), Some(Cooldown::new(until, expected, now)), "{value}");
     }
     assert_eq!(hint("x-ratelimit-reset", "invalid"), None);
     let until = now + TimeDelta::minutes(1);
@@ -8133,18 +8633,18 @@ fn cooldown_provenance_rejects_fallback_clamped_and_invalid_hints_and_survives_o
         ("retry-after", &until.format("%a, %d %b %Y %H:%M:%S GMT").to_string(), true),
         ("retry-after", &until.to_rfc2822(), false),
     ] {
-        assert_eq!(hint(name, value), Some(Cooldown { until, verified_reset }), "{name}: {value}");
+        assert_eq!(hint(name, value), Some(Cooldown::new(until, verified_reset, now)), "{name}: {value}");
     }
     let body = |delay| json!({"error":{"details":[{"@type":"RetryInfo","retryDelay":delay}]}}).to_string();
     let parse = |body: &str| router::body_cooldown(Lane::Google, body.as_bytes(), 25, now);
     let valid = parse(&body("25s"));
     let fallback = parse(&body("invalid"));
     assert!(valid.verified_reset);
-    assert_eq!(fallback, Cooldown { until: valid.until, verified_reset: false });
+    assert_eq!(fallback, Cooldown::new(valid.until, false, now));
     assert_eq!(valid.merge(fallback), fallback);
     assert_eq!(fallback.merge(valid), fallback);
     assert_eq!(valid.merge(parse(&body("0s"))), valid);
-    assert_eq!(valid.merge(parse(&body("8d"))), Cooldown { until: now + TimeDelta::days(7), verified_reset: false });
+    assert_eq!(valid.merge(parse(&body("8d"))), Cooldown::new(now + TimeDelta::days(7), false, now));
     assert!(!parse(&body("0.99s")).verified_reset);
 
     let mut pool = Pool::default();
@@ -8169,7 +8669,7 @@ fn google_route_replacement_drops_cached_quota_and_cooldowns() {
     use integrations::providers::antigravity::parse_antigravity_summary;
     let now = Utc::now();
     let until = now + TimeDelta::minutes(5);
-    let cooldown = pool::Cooldown { until, verified_reset: true };
+    let cooldown = pool::Cooldown::new(until, true, Utc::now());
     for (credential, field, before, after) in
         [("access_token", "project_id", "project-a", "project-b"), ("key", "base_url", "https://a.example.test", "https://b.example.test")]
     {
@@ -8281,11 +8781,11 @@ async fn google_window_starter_preserves_provenance_and_quota_clear_removes_it()
     let account = {
         let mut state = proxy.state.write().await;
         let a = state.pool.accounts.get_mut("google-a.json").unwrap();
-        a.scoped_cooldowns.insert("3p".into(), Cooldown { until: Utc::now(), verified_reset: true });
+        a.scoped_cooldowns.insert("3p".into(), Cooldown::new(Utc::now(), true, Utc::now()));
         a.clone()
     };
     let model = "gemini-neon";
-    let request = proxy.http.post(mock.0.join("/v1internal:generateContent").unwrap());
+    let request = |_: &Account| proxy.http.post(mock.0.join("/v1internal:generateContent").unwrap());
     assert!(router::run_window_start(proxy.clone(), &account, model, request).await.is_err());
     {
         let state = proxy.state.read().await;
@@ -8440,7 +8940,11 @@ async fn oauth_file_reload_on_401_retries_once_and_fails_over_to_an_expired_toke
                 async move {
                     let token = router::bearer(&headers).unwrap();
                     hits.lock().unwrap().push(token.to_owned());
-                    if token == "b-fresh" { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+                    if token == "b-fresh" {
+                        (StatusCode::OK, axum::Json(json!({"ok":true}))).into_response()
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
                 }
             }
         }),
@@ -8686,11 +9190,11 @@ async fn google_in_band_auth_exhaustion_uses_the_same_project_reset_on_repeat() 
             state.pool.accounts.get_mut(id).unwrap().project = Some("alpha".into());
         }
         let b = state.pool.accounts.get_mut("google-b.json").unwrap();
-        b.cooldown = Some(pool::Cooldown { until: expected, verified_reset: true });
+        b.cooldown = Some(pool::Cooldown::new(expected, true, Utc::now()));
         let mut other = b.clone();
         other.id = "other-project.json".into();
         other.project = Some("beta".into());
-        other.cooldown = Some(pool::Cooldown { until: Utc::now() + TimeDelta::seconds(30), verified_reset: true });
+        other.cooldown = Some(pool::Cooldown::new(Utc::now() + TimeDelta::seconds(30), true, Utc::now()));
         state.pool.accounts.insert(other.id.clone(), other);
     }
     let server = serve(proxy.clone().app()).await;
@@ -8947,6 +9451,7 @@ async fn observe_only_google_renews_and_exports_quota_without_routing() {
     config::write_private(&config.auth_dir.join("observe.json"), &serde_json::to_vec(&raw).unwrap(), true).unwrap();
     let mut proxy = Proxy::new(config).unwrap();
     proxy.management_mock = Some(mock.0.clone());
+    let proxy = Arc::new(proxy);
     {
         let mut state = proxy.state.write().await;
         state.pool.overrides.insert(Lane::Google, "observe.json".into());
@@ -9272,7 +9777,7 @@ async fn late_google_probe_cannot_overwrite_a_newer_healthy_probe() {
     let mock = serve(Router::new().route(
         "/v1internal:retrieveUserQuotaSummary",
         post({
-            let (began, release) = (began.clone(), release.clone());
+            let (began, release, visits) = (began.clone(), release.clone(), visits.clone());
             move || {
                 let (began, release) = (began.clone(), release.clone());
                 let stale = visits.fetch_add(1, Relaxed) == 0;
@@ -9293,7 +9798,13 @@ async fn late_google_probe_cannot_overwrite_a_newer_healthy_probe() {
     let account = proxy.state.read().await.pool.accounts["google-a.json"].clone();
     let newer = async {
         began.notified().await;
-        let healthy = proxy.refresh_usage(&account).await;
+        let replacement = {
+            let mut state = proxy.state.write().await;
+            let current = state.pool.accounts.get_mut(&account.id).unwrap();
+            current.set_google_project(Some("replacement-project".into()));
+            current.clone()
+        };
+        let healthy = proxy.refresh_usage(&replacement).await;
         release.notify_one();
         healthy
     };
@@ -9303,7 +9814,8 @@ async fn late_google_probe_cannot_overwrite_a_newer_healthy_probe() {
     newer.unwrap();
     let state = proxy.state.read().await;
     let current = &state.pool.accounts[&account.id];
-    assert_eq!(current.probe_generation, 2);
+    assert_eq!(current.project.as_deref(), Some("replacement-project"));
+    assert_eq!(visits.load(Relaxed), 2);
     assert_eq!(current.windows[0].used_percent, Some(0.0));
     assert!(current.eligible(Utc::now(), "gemini-neon"));
 }
@@ -9374,7 +9886,7 @@ async fn editing_credential_metadata_preserves_renewed_token_and_quarantine() {
         account.google_client = Some("provenance-id".into());
         account.google_secret = Some("provenance-secret".into());
         account.expires = Some(Utc::now() + TimeDelta::hours(1));
-        account.cooldown = Some(pool::Cooldown { until: Utc::now() + TimeDelta::minutes(5), verified_reset: false });
+        account.cooldown = Some(pool::Cooldown::new(Utc::now() + TimeDelta::minutes(5), false, Utc::now()));
         account.record_error_once(&local_error(AccountErrorKind::VerificationRequired, AccountErrorSource::Inference, "Verify"));
         (account.source_fingerprint.clone(), account.last_error.clone(), account.cooldown, account.expires)
     };
@@ -9409,7 +9921,7 @@ async fn correcting_credential_email_preserves_renewed_token_and_quarantine() {
     let mut state = proxy.state.write().await;
     let account = state.pool.accounts.get_mut("a.json").unwrap();
     account.access = "renewed-in-memory".into();
-    account.cooldown = Some(pool::Cooldown { until: Utc::now() + TimeDelta::minutes(5), verified_reset: false });
+    account.cooldown = Some(pool::Cooldown::new(Utc::now() + TimeDelta::minutes(5), false, Utc::now()));
     account.record_error_once(&local_error(AccountErrorKind::VerificationRequired, AccountErrorSource::Inference, "Verify"));
     let (cooldown, error) = (account.cooldown, account.last_error.clone());
     let raw = json!({
@@ -9845,7 +10357,7 @@ async fn sse_quota_exhaustion_cools_only_the_requested_google_scope() {
         assert!(a.cooldown.is_none());
         assert!(!a.eligible(Utc::now(), "gemini-neon"));
         assert!(a.eligible(Utc::now(), "claude-sonnet"));
-        assert!(state.usage_refreshes.contains_key(&a.id));
+        assert!(state.usage_refreshes.contains_key(&(a.id.clone(), None)));
     }
     assert_eq!(infer("gemini-neon").send().await.unwrap().text().await.unwrap(), "alternate");
 }
@@ -9963,6 +10475,7 @@ async fn provenance_oauth_discovers_all_antigravity_enrollments_and_deduplicates
         t3code_home: dir.0.clone(),
         state_dir: dir.join("state"),
         account_defaults_file: None,
+        routing_config_file: None,
         auth_dir: dir.join("auth"),
         discover_local: true,
         exclude_local_lanes: Default::default(),
@@ -10107,6 +10620,7 @@ async fn provenance_oauth_reloads_new_enrollment_on_google_auth_miss_and_throttl
         t3code_home: dir.0.clone(),
         state_dir: dir.join("state"),
         account_defaults_file: None,
+        routing_config_file: None,
         auth_dir: dir.join("auth"),
         discover_local: true,
         exclude_local_lanes: Default::default(),
@@ -10815,7 +11329,7 @@ fn route_auth_error(until: DateTime<Utc>) -> AccountError {
 fn seed_old_google_route(account: &mut Account) {
     let now = Utc::now();
     let until = now + TimeDelta::minutes(10);
-    let cooldown = pool::Cooldown { until, verified_reset: true };
+    let cooldown = pool::Cooldown::new(until, true, Utc::now());
     account.cooldown = Some(cooldown);
     account.scoped_cooldowns.insert("gemini".into(), cooldown);
     account.last_error = Some(route_auth_error(until));
@@ -10984,6 +11498,7 @@ fn local_discovery_skips_expired_oauth_and_excluded_providers() {
         t3code_home: home.clone(),
         state_dir: home.join("state"),
         account_defaults_file: None,
+        routing_config_file: None,
         auth_dir: home.join("auth"),
         discover_local: true,
         exclude_local_lanes: Default::default(),
@@ -11252,7 +11767,11 @@ async fn provenance_codex_discovery_refresh_and_401_use_only_locked_access() {
                         let bearer = headers["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();
                         attempts.lock().unwrap().push(bearer.to_owned());
                         let accepted = if fallback_only.load(Ordering::SeqCst) { "fallback" } else { &rotated };
-                        if bearer == accepted { StatusCode::OK } else { StatusCode::UNAUTHORIZED }
+                        if bearer == accepted {
+                            (StatusCode::OK, axum::Json(json!({"ok":true}))).into_response()
+                        } else {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
                     }
                 }),
             ),
@@ -11293,7 +11812,8 @@ async fn provenance_codex_discovery_refresh_and_401_use_only_locked_access() {
     proxy.state.write().await.pool.accounts.get_mut(id).unwrap().success = 9;
 
     set_access(&rejected);
-    let guard = proxy.oauth_refresh.lock().await;
+    let lock = proxy.oauth_lock(id).await;
+    let guard = lock.lock().await;
     let locked_refresh = proxy.token_account(&enrolled, false);
     tokio::pin!(locked_refresh);
     assert!(futures_util::poll!(&mut locked_refresh).is_pending());
@@ -11413,7 +11933,7 @@ async fn provenance_codex_revoked_grant_evicts_cached_bearer_on_next_request() {
             let attempts = attempts.clone();
             move |headers: axum::http::HeaderMap| async move {
                 attempts.lock().unwrap().push(headers["authorization"].to_str().unwrap().to_owned());
-                StatusCode::OK
+                (StatusCode::OK, axum::Json(json!({"ok": true})))
             }
         }),
     ))
@@ -12436,7 +12956,7 @@ async fn provenance_codex_reconciles_only_exact_unsigned_bearers_and_persists_so
     enroll(&mut reloaded);
     reloaded.insert(pool::parse_credentials("backup.json", &credential("other", "operator"), true).unwrap());
     assert_eq!(reloaded.preview(Lane::Codex).as_deref(), Some(id));
-    reloaded.accounts.get_mut(id).unwrap().cooldown = Some(pool::Cooldown { until: at + TimeDelta::hours(1), verified_reset: false });
+    reloaded.accounts.get_mut(id).unwrap().cooldown = Some(pool::Cooldown::new(at + TimeDelta::hours(1), false, at));
     assert_eq!(reloaded.preview(Lane::Codex).as_deref(), Some("backup.json"));
     reloaded.accounts.get_mut(id).unwrap().cooldown = None;
     reloaded.accounts.get_mut(id).unwrap().disabled = true;
@@ -12523,6 +13043,7 @@ async fn hub_pool_override_clear_is_lane_scoped_and_reports_actual_use() {
         state.pool.accounts.get_mut("codex.json").unwrap().last_used = Some(now);
         go_hub_id = state.pool.hub_id(&state.pool.accounts["go.json"]);
     }
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
     let command = ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane: "codex".into() });
     let receipt = hub_sync::execute(
         proxy.clone(),
@@ -12536,6 +13057,7 @@ async fn hub_pool_override_clear_is_lane_scoped_and_reports_actual_use() {
             target_account_id: None,
             target_host: None,
             target_user: None,
+            target_router_id: Some(router_id),
             expected_revision: None,
             status: OperationStatus::Dispatched,
             receipt: None,
@@ -12770,4 +13292,3535 @@ fn opencode_v2_auth_export_parses_and_deduplicates_against_managed_codex_account
     assert_eq!(codex_accounts.len(), 2);
     assert!(codex_accounts.iter().any(|a| !a.local && a.chatgpt_id.as_deref() == Some("acct-shared")));
     assert!(codex_accounts.iter().any(|a| a.local && a.label == "Secondary" && a.chatgpt_id.as_deref() == Some("acct-second")));
+}
+
+#[test]
+fn batch_a_probe_reconciliation_preserves_exhausted_scopes_and_later_429s() {
+    let requested = Utc::now();
+    let measured = requested + TimeDelta::seconds(2);
+    let reset = requested + TimeDelta::hours(2);
+    let legacy: pool::Cooldown = serde_json::from_value(json!({"until":reset,"verified_reset":true})).unwrap();
+    assert_eq!(legacy.recorded_at, None);
+    let mut account = pool::parse_credentials("a.json", &json!({"type":"google","access_token":"a"}), false).unwrap().remove(0);
+    account.scoped_cooldowns.extend([
+        ("gemini".into(), legacy),
+        ("gemini-argon".into(), pool::Cooldown::new(reset, false, requested + TimeDelta::seconds(1))),
+        ("3p".into(), pool::Cooldown::new(reset, true, requested)),
+    ]);
+    let windows = integrations::providers::antigravity::parse_antigravity_summary(
+        &json!({"buckets":[
+            {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95,"resetTime":reset},
+            {"bucketId":"gemini-argon-5h","window":"5h","remainingFraction":0.99,"resetTime":reset},
+            {"bucketId":"3p-5h","window":"5h","remainingFraction":0.85,"resetTime":reset},
+            {"bucketId":"3p-weekly","window":"weekly","remainingFraction":0.0,"resetTime":reset},
+        ]}),
+        measured,
+    );
+    merge_probe_windows(&mut account, windows, true, measured);
+    assert!(reconcile_probe_cooldowns(&mut account, requested, measured));
+    assert!(!account.scoped_cooldowns.contains_key("gemini"));
+    assert!(account.scoped_cooldowns.contains_key("gemini-argon"));
+    assert!(account.scoped_cooldowns.contains_key("3p"));
+
+    let mut account = pool::parse_credentials("b.json", &json!({"type":"claude","access_token":"b"}), false).unwrap().remove(0);
+    account.cooldown = Some(pool::Cooldown::new(reset, true, requested));
+    account.windows.push(capacity_window("five_hour", 90.0, Some(reset), requested - TimeDelta::seconds(1)));
+    account.windows[0].kind = contracts::providers::QuotaWindowKind::Session;
+    assert!(!reconcile_probe_cooldowns(&mut account, requested, measured), "old data cannot clear a cooldown");
+    account.windows[0].observed_at = Some(measured);
+    account.windows[0].stale = true;
+    assert!(!reconcile_probe_cooldowns(&mut account, requested, measured), "stale data cannot clear a cooldown");
+    account.windows[0].stale = false;
+    assert!(reconcile_probe_cooldowns(&mut account, requested, measured));
+    assert!(account.cooldown.is_none());
+}
+
+#[test]
+fn batch_a_google_429_hints_distinguish_bursts_from_quota() {
+    let now = Utc::now();
+    let quota = |reason, delay, timestamp| {
+        json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":reason,"metadata":{"quotaResetTimeStamp":timestamp}},
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":delay}
+        ]}})
+        .to_string()
+    };
+    let weekly = now + TimeDelta::days(6);
+    let headers = HeaderMap::from_iter([
+        (header::RETRY_AFTER, "45".parse().unwrap()),
+        (axum::http::HeaderName::from_static("x-ratelimit-reset"), "3600s".parse().unwrap()),
+    ]);
+    for (reason, delay, time, headers, expected, verified) in [
+        ("MODEL_CAPACITY_EXHAUSTED", Some("200s"), weekly, headers.clone(), now + TimeDelta::seconds(60), false),
+        ("RATE_LIMIT_EXCEEDED", None, weekly, headers, now + TimeDelta::seconds(45), false),
+        ("RATE_LIMIT_EXCEEDED", None, weekly, HeaderMap::new(), now + TimeDelta::seconds(15), false),
+        ("QUOTA_EXHAUSTED", Some("3600s"), weekly, HeaderMap::new(), now + TimeDelta::hours(1), false),
+        ("QUOTA_EXHAUSTED", Some("3600s"), now + TimeDelta::seconds(3721), HeaderMap::new(), now + TimeDelta::hours(1), false),
+        ("QUOTA_EXHAUSTED", Some("3600s"), now + TimeDelta::seconds(3720), HeaderMap::new(), now + TimeDelta::seconds(3720), true),
+        ("QUOTA_EXHAUSTED", Some("bad"), weekly, HeaderMap::new(), weekly, true),
+    ] {
+        let body = quota(reason, delay, time);
+        let cooldown = if matches!(reason, "MODEL_CAPACITY_EXHAUSTED" | "RATE_LIMIT_EXCEEDED") {
+            pool::Cooldown::burst(expected, now)
+        } else {
+            pool::Cooldown::new(expected, verified, now)
+        };
+        assert_eq!(router::cooldown_at(Lane::Google, &headers, body.as_bytes(), 120, now), cooldown);
+    }
+}
+
+#[test]
+fn batch_a_tier_ascending_plan_fallback_spills_and_reverts_after_reset() {
+    let now = Utc::now();
+    let reset = now + TimeDelta::minutes(1);
+    let mut pool = Pool::default();
+    pool.policy.strategy = TierAscending;
+    for (id, plan, multiplier) in [("a-ultra.json", " ULTRA ", None), ("b-pro.json", "pro", None), ("c-explicit.json", "ultra", Some(2.0))]
+    {
+        pool.insert(
+            pool::parse_credentials(id, &json!({"type":"google","access_token":id,"plan":plan,"tier_multiplier":multiplier}), false)
+                .unwrap(),
+        );
+    }
+    let model = "gemini-neon";
+    let filter = AccountFilter::shared(Lane::Google, model, None);
+    let pick = |pool: &mut Pool, now| pool.pick_for(&filter, (Some("session"), None), &[], now).unwrap().id;
+    assert_eq!(pick(&mut pool, now), "b-pro.json");
+    for kind in ["5h", "weekly"] {
+        let mut window = capacity_window(&format!("gemini-{kind}"), 0.0, Some(reset), now);
+        window.scope_model = Some("Gemini".into());
+        pool.accounts.get_mut("b-pro.json").unwrap().windows = vec![window];
+        assert_eq!(pick(&mut pool, now), "c-explicit.json", "explicit numeric tier beats inferred 20x");
+        pool.accounts.get_mut("c-explicit.json").unwrap().disabled = true;
+        assert_eq!(pick(&mut pool, now), "a-ultra.json");
+        pool.bind(Lane::Google, "session", "a-ultra.json");
+        assert!(pool.post_reset_probes(&filter, now).is_empty());
+        assert_eq!(pool.post_reset_probes(&filter, reset), ["b-pro.json"]);
+        assert_eq!(pick(&mut pool, reset), "b-pro.json");
+        pool.accounts.get_mut("c-explicit.json").unwrap().disabled = false;
+    }
+}
+
+#[tokio::test]
+async fn batch_a_live_touch_borrows_ultra_once_without_rebinding() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reject_ultra = Arc::new(AtomicBool::new(true));
+    let mock = serve(Router::new().route(
+        "/v1internal:generateContent",
+        post({
+            let reject_ultra = reject_ultra.clone();
+            move |headers: HeaderMap| {
+                let reject_ultra = reject_ultra.clone();
+                async move {
+                    let token = router::bearer(&headers);
+                    if token == Some("google-b.json") && reject_ultra.load(Ordering::Relaxed) {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        axum::Json(json!({"token":token,"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}})).into_response()
+                    }
+                }
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    let now = Utc::now();
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.strategy = TierAscending;
+        pool.policy.switch_on_server_error = false;
+        pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+        let ultra = pool.accounts.get_mut("google-b.json").unwrap();
+        ultra.plan = Some("ultra".into());
+        ultra.windows = integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+            now,
+        );
+        pool.bind(Lane::Google, "fixture-session", "google-a.json");
+    }
+    let server = serve(proxy.clone().app()).await;
+    let http = Http::new(&server);
+    let send = async || {
+        http.request("POST", "/v1internal:generateContent")
+            .bearer_auth("inference-fixture")
+            .header("x-session-id", "fixture-session")
+            .json(&json!({"model":"gemini-flash"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let model = "gemini-flash";
+    let filter = AccountFilter::shared(Lane::Google, model, None);
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        let primary = pool.accounts["google-a.json"].clone();
+        let affinity = (Some("fixture-session"), None);
+        pool.rolling_starter.mode = RollingTouchMode::Synthetic;
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        pool.rolling_starter.mode = RollingTouchMode::Opportunistic;
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 65_537, now).is_none());
+        let pinned = AccountFilter::shared(Lane::Google, model, Some("project"));
+        assert!(pool.pick_live_touch(&pinned, affinity, &primary, 10, now).is_none());
+        pool.overrides.insert(Lane::Google, primary.id.clone());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        pool.overrides.clear();
+        pool.policy.preferred_account_id = Some(primary.id.clone());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        pool.policy.preferred_account_id = None;
+        let ultra = pool.accounts.get_mut("google-b.json").unwrap();
+        ultra.windows[0].resets_at = Some(now + TimeDelta::hours(5));
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        let ultra = pool.accounts.get_mut("google-b.json").unwrap();
+        ultra.windows[0].resets_at = None;
+        ultra.scoped_cooldowns.insert("gemini".into(), pool::Cooldown::new(now + TimeDelta::minutes(1), true, now));
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        pool.accounts.get_mut("google-b.json").unwrap().scoped_cooldowns.clear();
+        pool.accounts.get_mut("google-b.json").unwrap().plan = None;
+        let (untouched, guard, borrowed) = pool.pick_live_touch(&filter, (None, None), &primary, 65_537, now).unwrap();
+        assert_eq!(untouched.id, "google-b.json");
+        assert!(!borrowed);
+        drop(guard);
+        pool.rolling_touches.forget("google-b.json");
+        pool.accounts.get_mut("google-b.json").unwrap().plan = Some("ultra".into());
+        let (_, guard, borrowed) = pool.pick_live_touch(&filter, affinity, &primary, 10, now).unwrap();
+        assert!(borrowed);
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        drop(guard);
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        pool.rolling_touches.forget("google-b.json");
+        pool.rolling_starter.mode = RollingTouchMode::LiveOnly;
+    }
+    assert_eq!(send().await["token"], "google-a.json", "borrowed pre-output failure falls back to the bound account");
+    {
+        let state = proxy.state.read().await;
+        assert_eq!(state.activity.back().unwrap().attempts.len(), 2);
+        let status = state.pool.rolling_touches.view(&state.pool.accounts);
+        assert!(!status[0]["status"]["backoff_until"].is_null());
+        state.pool.rolling_touches.forget("google-b.json");
+    }
+    reject_ultra.store(false, Ordering::Relaxed);
+    assert_eq!(send().await["token"], "google-b.json");
+    assert_eq!(send().await["token"], "google-a.json");
+    let state = proxy.state.read().await;
+    assert_eq!(state.pool.bound(Lane::Google, "fixture-session"), Some("google-a.json"));
+    assert!(state.usage_refreshes.contains_key(&("google-b.json".into(), None)));
+    let status = state.pool.rolling_touches.view(&state.pool.accounts);
+    assert_eq!(status[0]["status"]["last_method"], "live");
+    assert!(!status[0]["status"]["last_success_at"].is_null());
+    assert_eq!(status[0]["status"]["touch_in_flight"], false);
+}
+
+#[tokio::test]
+async fn batch_a_google_start_window_chooses_scope_model_and_replays_401() {
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mock = serve(
+        Router::new()
+            .route("/v1internal:loadCodeAssist", post(|| async { axum::Json(json!({"cloudaicompanionProject":"fixture-project"})) }))
+            .route(
+                "/v1internal:retrieveUserQuotaSummary",
+                post(|| async {
+                    axum::Json(json!({"buckets":[
+                        {"bucketId":"gemini-argon-5h","window":"5h","remainingFraction":0.99,"resetTime":Utc::now()+TimeDelta::hours(5)}
+                    ]}))
+                }),
+            )
+            .route(
+                "/test/google-token",
+                post({
+                    let refreshes = refreshes.clone();
+                    move || async move {
+                        refreshes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        axum::Json(json!({"access_token":"fresh","expires_in":3600}))
+                    }
+                }),
+            )
+            .route(
+                "/v1internal:generateContent",
+                post({
+                    let hits = hits.clone();
+                    move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                        let token = router::bearer(&headers).unwrap();
+                        hits.lock().unwrap().push((token.to_owned(), body));
+                        if token == "fresh" {
+                            axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}})).into_response()
+                        } else {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let credentials = json!({"type":"google","access_token":"old","refresh_token":"fixture-refresh","client_id":"fixture",
+        "client_secret":"fixture-secret","email":"a@example.test","models":["gemini-argon-pro","gemini-flash","gemini-argon-flash-lite"]});
+    fs::write(proxy.config.auth_dir.join("google.json"), credentials.to_string()).unwrap();
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google.json", &credentials, false).unwrap());
+    let server = serve(proxy.clone().app()).await;
+    let http = Http::new(&server);
+    let start = "/v8/management/usage/start-window";
+    let wrong =
+        http.management("POST", start, Some(json!({"auth_index":"google.json","scope":"gemini-argon","model":"gemini-flash"}))).await;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let reply = http.management("POST", start, Some(json!({"auth_index":"google.json","scope":"gemini-argon"}))).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let reply: Value = reply.json().await.unwrap();
+    assert_eq!(reply["model"], "gemini-argon-flash-lite");
+    assert!(reply["refresh_error"].is_null(), "{reply}");
+    let expected = json!({"model":"gemini-argon-flash-lite","project":"fixture-project","request":{
+        "generationConfig":{"maxOutputTokens":1},"contents":[{"role":"user","parts":[{"text":"Hi"}]}]}});
+    assert_eq!(&*hits.lock().unwrap(), &[("old".into(), expected.clone()), ("fresh".into(), expected)]);
+    assert_eq!(refreshes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let pool = &proxy.state.read().await.pool;
+    assert_eq!(pool.accounts["google.json"].project.as_deref(), Some("fixture-project"));
+    assert!(pool.accounts["google.json"].windows[0].resets_at.is_some());
+    let status = pool.rolling_touches.account_status(&pool.accounts["google.json"], &pool.rolling_starter, Utc::now()).unwrap();
+    assert!(status.scopes["gemini-argon"].last_started_at.is_some(), "first touch must survive the post-touch probe");
+}
+
+#[tokio::test]
+async fn batch_a_routing_config_precedence_put_patch_delete_and_reload() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let mut config = fixture_config(&dir, &mock);
+    fs::create_dir_all(&config.state_dir).unwrap();
+    let load = |path| {
+        let mut config = fixture_config(&dir, &mock);
+        config.routing_config_file = path;
+        Pool::load(&config).unwrap()
+    };
+    assert_eq!(load(None).policy.near_reset_wait_secs, 15);
+    let startup = dir.join("routing.json");
+    fs::write(
+        &startup,
+        json!({"version":1,"routing_policy":{"strategy":"tier_ascending","near_reset_wait_secs":9},
+        "rolling_starter":{"enabled":true,"mode":"live_only","opportunistic_grace_mins":23}})
+        .to_string(),
+    )
+    .unwrap();
+    config.routing_config_file = Some(startup.clone());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    let server = serve(proxy.clone().app()).await;
+    let http = Http::new(&server);
+    let policy = "/v8/management/routing/policy";
+    let starter = "/v8/management/usage/rolling-starter";
+    let request = http.management("PUT", policy, Some(json!({"strategy":"round-robin","near_reset_wait_secs":0}))).await;
+    assert_eq!(request.status(), StatusCode::OK);
+    let tag = http.management("GET", "/v8/management/config", None).await.headers()[header::ETAG].clone();
+    let patch = http
+        .request("PATCH", "/v8/management/config/routing")
+        .bearer_auth("management-fixture")
+        .header(header::IF_MATCH, tag)
+        .json(&json!({"strategy":"fill-first"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status(), StatusCode::OK);
+    assert_eq!(http.management("PUT", starter, Some(json!({"enabled":true,"scopes":["unknown"]}))).await.status(), StatusCode::BAD_REQUEST);
+    let reply = http.management("PUT", starter, Some(json!({"enabled":true,"mode":"synthetic","stagger_mins":5}))).await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let runtime = load(Some(startup.clone()));
+    assert_eq!(runtime.policy.strategy, FillFirst);
+    assert_eq!(runtime.policy.near_reset_wait_secs, 0);
+    assert_eq!(runtime.rolling_starter.mode, contracts::providers::RollingTouchMode::Synthetic);
+    assert_eq!(runtime.rolling_starter.opportunistic_grace_mins, 15);
+    assert_eq!(fs::metadata(dir.join("state").join("routing-state.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    for path in [policy, starter] {
+        assert_eq!(http.management("DELETE", path, None).await.status(), StatusCode::OK);
+    }
+    let reset = load(Some(startup));
+    assert_eq!(reset.policy.strategy, TierAscending);
+    assert_eq!(reset.policy.near_reset_wait_secs, 9);
+    assert_eq!(reset.rolling_starter.opportunistic_grace_mins, 23);
+    assert_eq!(reset.rolling_starter.mode, contracts::providers::RollingTouchMode::LiveOnly);
+}
+
+#[tokio::test]
+async fn batch_a_sweep_honors_modes_grace_stagger_and_configured_scope() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/v1internal:generateContent",
+                post({
+                    let hits = hits.clone();
+                    move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                        hits.lock().unwrap().push((router::bearer(&headers).unwrap().to_owned(), body["model"].clone()));
+                        axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}))
+                    }
+                }),
+            )
+            .route(
+                "/v1internal:retrieveUserQuotaSummary",
+                post(|| async {
+                    axum::Json(json!({"buckets":[
+                        {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95,"resetTime":Utc::now()+TimeDelta::hours(5)}
+                    ]}))
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    let now = Utc::now();
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.rolling_starter = RollingWindowStarterConfig {
+            enabled: true,
+            mode: RollingTouchMode::LiveOnly,
+            scopes: vec!["gemini".into()],
+            scope_models: BTreeMap::from([("gemini".into(), "gemini-pro".into())]),
+            stagger_mins: 30,
+            ..Default::default()
+        };
+        for account in pool.accounts.values_mut().filter(|a| a.lane == Lane::Google) {
+            account.set_google_project(Some("fixture-project".into()));
+            account.models = vec!["gemini-flash".into(), "gemini-pro".into(), "gemini-argon-flash".into()];
+            account.windows = integrations::providers::antigravity::parse_antigravity_summary(
+                &json!({"buckets":[
+                    {"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0},
+                    {"bucketId":"gemini-argon-5h","window":"5h","remainingFraction":1.0}
+                ]}),
+                now,
+            );
+            pool.rolling_touches.observe(account, now);
+        }
+    }
+    let sweep = async || serde_json::to_value(management::sweep_rolling_windows(&proxy, false, None).await).unwrap();
+    assert_eq!(sweep().await["attempted"], 0);
+    proxy.state.write().await.pool.rolling_starter.mode = RollingTouchMode::Opportunistic;
+    assert_eq!(sweep().await["attempted"], 0, "grace begins on first observation");
+    proxy.state.write().await.pool.rolling_starter.mode = RollingTouchMode::Synthetic;
+    assert_eq!(sweep().await["succeeded"], 1, "synthetic does not wait for grace");
+    assert_eq!(sweep().await["attempted"], 0, "stagger applies across sweeps");
+    proxy.state.write().await.pool.rolling_starter.stagger_mins = 0;
+    let server = serve(proxy.clone().app()).await;
+    let reply: Value = Http::new(&server).management("POST", "/v8/management/usage/start-window/sweep", None).await.json().await.unwrap();
+    assert_eq!(reply["succeeded"], 1);
+    assert_eq!(&*hits.lock().unwrap(), &[("google-a.json".into(), json!("gemini-pro")), ("google-b.json".into(), json!("gemini-pro"))]);
+}
+
+#[tokio::test]
+async fn batch_b_google_prelude_auth_refreshes_and_replays_same_account_once() {
+    let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/test/google-token",
+                post({
+                    let tokens = tokens.clone();
+                    move |body: String| async move {
+                        assert!(body.contains("refresh_token=fixture-refresh"));
+                        tokens.lock().unwrap().push("refresh".to_owned());
+                        axum::Json(json!({"access_token":"fresh-token","expires_in":3600}))
+                    }
+                }),
+            )
+            .route(
+                "/v1internal:generateContent",
+                post({
+                    let tokens = tokens.clone();
+                    move |headers: HeaderMap| async move {
+                        let token = router::bearer(&headers).unwrap();
+                        tokens.lock().unwrap().push(token.to_owned());
+                        if token == "old-token" {
+                            axum::Json(json!({"error":{"status":"UNAUTHENTICATED","message":"expired credentials"}})).into_response()
+                        } else {
+                            "replayed".into_response()
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google-a.json", &json!({
+        "type":"google","access_token":"old-token","refresh_token":"fixture-refresh","client_id":"fixture","client_secret":"fixture-secret",
+    }), false).unwrap());
+    let server = serve(proxy.app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-neon"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.text().await.unwrap(), "replayed");
+    assert_eq!(*tokens.lock().unwrap(), ["old-token", "refresh", "fresh-token"]);
+}
+
+#[tokio::test]
+async fn batch_b_google_worker_body_timeout_and_429_fail_over() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let probed = Arc::new(Notify::new());
+    let mock = serve(Router::new()
+        .route(GOOGLE_GENERATE_CONTENT, post({
+            let requests = requests.clone();
+            move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                let token = router::bearer(&headers).unwrap();
+                requests.lock().unwrap().push(token.to_owned());
+                if token == "ya29.worker-a" {
+                    if body.pointer("/request/contents/0/parts/0/text").and_then(Value::as_str) == Some("quota") {
+                        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after","60")], axum::Json(json!({"error":{"code":429}}))).into_response();
+                    }
+                    use futures_util::StreamExt;
+                    let body = futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"{")) })
+                        .chain(futures_util::stream::pending());
+                    return ([("content-type","application/json")], Body::from_stream(body)).into_response();
+                }
+                axum::Json(json!({"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"alternate"}]}}]}})).into_response()
+            }
+        }))
+        .route(GOOGLE_RETRIEVE_QUOTA_SUMMARY, post({
+            let probed = probed.clone();
+            move |headers: HeaderMap| async move {
+                assert_eq!(router::bearer(&headers), Some("ya29.worker-a"));
+                probed.notify_one();
+                axum::Json(json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.0,"resetTime":Utc::now()+TimeDelta::hours(5)}]}))
+            }
+        }))).await;
+    let dir = Scratch::new();
+    let config = fixture_config(&dir, &mock);
+    let worker = GoogleWorkerOptions {
+        google_worker_unix_socket: Some(dir.join("worker-google.sock")),
+        google_worker_allowed_models: vec!["gemini-4-neon-high".into()],
+        ..Default::default()
+    }
+    .validate(&config, None)
+    .unwrap()
+    .unwrap()
+    .with_test_upstream(mock.0.clone());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.policy.first_byte_timeout_secs = 1;
+        state.pool.policy.switch_on_server_error = false;
+        state.pool.policy.preferred_account_id = Some("worker-a.json".into());
+        for id in ["worker-a", "worker-b"] {
+            state.pool.insert(
+                pool::parse_credentials(
+                    &format!("{id}.json"),
+                    &json!({
+                        "type":"google","access_token":format!("ya29.{id}"),"project_id":"fixture-project","email":"worker@example.test",
+                    }),
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let server = serve(worker.app(proxy.clone())).await;
+    let http = Http::new(&server);
+    for prompt in ["timeout", "quota"] {
+        let reply = http
+            .request("POST", GOOGLE_GENERATE_CONTENT)
+            .bearer_auth("worker-placeholder")
+            .json(&json!({
+                "model":"gemini-4-neon-high","project":"fixture-project","request":{"contents":[{"role":"user","parts":[{"text":prompt}]}]},
+            }))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200, "{prompt}");
+        assert!(reply.text().await.unwrap().contains("alternate"));
+    }
+    assert_eq!(*requests.lock().unwrap(), ["ya29.worker-a", "ya29.worker-b", "ya29.worker-a", "ya29.worker-b"]);
+    tokio::time::timeout(Duration::from_secs(2), probed.notified()).await.unwrap();
+    let recent = &proxy.state.read().await.recent_errors;
+    assert_eq!(recent[0].status, Some(429));
+    assert_eq!(recent[1].reason, "upstream_unavailable");
+    assert_eq!(recent[1].status, Some(504));
+}
+
+#[tokio::test]
+async fn batch_b_near_reset_wait_retries_only_within_policy() {
+    for (wait, retry, expected) in [(2, 1, 200), (0, 1, 429), (1, 10, 429)] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mock = serve(Router::new().route(
+            GOOGLE_GENERATE_CONTENT,
+            post({
+                let calls = calls.clone();
+                move || async move {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", retry.to_string())],
+                            axum::Json(json!({"error":{"code":429}})),
+                        )
+                            .into_response();
+                    }
+                    "recovered".into_response()
+                }
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let mut state = proxy.state.write().await;
+            state.pool.policy.near_reset_wait_secs = wait;
+            state.pool.policy.first_byte_timeout_secs = 3;
+            state.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+        }
+        let server = serve(proxy.app()).await;
+        let reply = Http::new(&server)
+            .request("POST", GOOGLE_GENERATE_CONTENT)
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gemini-neon"}))
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), expected, "wait={wait} retry-after={retry}");
+        if expected == 200 {
+            assert_eq!(reply.text().await.unwrap(), "recovered");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), if expected == 200 { 2 } else { 1 });
+    }
+}
+
+#[tokio::test]
+async fn batch_b_transient_transport_retries_once_and_empty_success_fails_over() {
+    for (empty, recovering) in [(false, true), (false, false), (true, true)] {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = serve(Router::new().route(
+            GOOGLE_GENERATE_CONTENT,
+            post({
+                let calls = calls.clone();
+                move |headers: HeaderMap| async move {
+                    let token = router::bearer(&headers).unwrap();
+                    let first = {
+                        let mut calls = calls.lock().unwrap();
+                        let first = calls.is_empty();
+                        calls.push(token.to_owned());
+                        first
+                    };
+                    if empty && first {
+                        return StatusCode::OK.into_response();
+                    }
+                    if !empty && (first || !recovering) {
+                        let body = futures_util::stream::once(async {
+                            Err::<Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                        });
+                        return Body::from_stream(body).into_response();
+                    }
+                    "recovered".into_response()
+                }
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let mut state = proxy.state.write().await;
+            state.pool.policy.switch_on_server_error = false;
+            if !empty {
+                state.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+            }
+        }
+        let server = serve(proxy.app()).await;
+        let reply = Http::new(&server)
+            .request("POST", GOOGLE_GENERATE_CONTENT)
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gemini-neon"}))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), if recovering { 200 } else { 502 });
+        if recovering {
+            assert_eq!(reply.text().await.unwrap(), "recovered");
+        }
+        assert_eq!(*calls.lock().unwrap(), ["google-a.json", if empty { "google-b.json" } else { "google-a.json" }]);
+    }
+}
+
+#[tokio::test]
+async fn batch_b_google_project_recovery_preserves_cache_pin_and_client_error() {
+    for (case, expected, redeploy, expected_accounts) in [
+        ("project", 200, true, &["google-a.json", "google-a.json"][..]),
+        ("not-found", 200, true, &["google-a.json", "google-a.json"][..]),
+        ("precondition", 200, true, &["google-a.json", "google-a.json"][..]),
+        ("empty", 200, false, &["google-a.json", "google-b.json"][..]),
+        ("model", 404, false, &["google-a.json"][..]),
+        ("cache", 503, false, &["google-a.json"][..]),
+    ] {
+        let projects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accounts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = serve(
+            Router::new()
+                .route(
+                    GOOGLE_LOAD_CODE_ASSIST,
+                    post({
+                        let projects = projects.clone();
+                        move || async move {
+                            projects.fetch_add(1, Ordering::Relaxed);
+                            axum::Json(json!({"cloudaicompanionProject":"new-project"}))
+                        }
+                    }),
+                )
+                .route(
+                    GOOGLE_GENERATE_CONTENT,
+                    post({
+                        let accounts = accounts.clone();
+                        move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                            let token = router::bearer(&headers).unwrap();
+                            accounts.lock().unwrap().push(token.to_owned());
+                            if token == "google-b.json" || body["project"] == "new-project" {
+                                return "ready".into_response();
+                            }
+                            match case {
+                                "empty" => StatusCode::FORBIDDEN.into_response(),
+                                "not-found" => (
+                                    StatusCode::NOT_FOUND,
+                                    axum::Json(json!({"error":{"status":"NOT_FOUND","message":"Cloud project not found."}})),
+                                )
+                                    .into_response(),
+                                "precondition" => (
+                                    StatusCode::BAD_REQUEST,
+                                    axum::Json(json!({"error":{"status":"FAILED_PRECONDITION","message":"Invalid project."}})),
+                                )
+                                    .into_response(),
+                                "model" => {
+                                    (StatusCode::NOT_FOUND, axum::Json(json!({"error":{"status":"NOT_FOUND","message":"Unknown model."}})))
+                                        .into_response()
+                                }
+                                _ => (
+                                    StatusCode::FORBIDDEN,
+                                    axum::Json(json!({"error":{"status":"PERMISSION_DENIED","message":"Permission on project denied.",
+                            "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_PROJECT_DENIED"}]}})),
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("old-project".into()));
+        let server = serve(proxy.app()).await;
+        let mut body = json!({"model":"gemini-neon","project":"old-project"});
+        if case == "cache" {
+            body["cachedContent"] = json!("projects/old-project/cachedContents/cache");
+        }
+        let reply =
+            Http::new(&server).request("POST", GOOGLE_GENERATE_CONTENT).bearer_auth("inference-fixture").json(&body).send().await.unwrap();
+        assert_eq!(reply.status(), expected, "{case}");
+        if expected == 200 {
+            assert_eq!(reply.text().await.unwrap(), "ready");
+        }
+        assert_eq!(projects.load(Ordering::Relaxed), usize::from(redeploy), "{case}");
+        assert_eq!(accounts.lock().unwrap().as_slice(), expected_accounts, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn batch_b_quota_probe_callers_share_in_flight_result() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mock = serve(Router::new().route(
+        "/api/oauth/usage",
+        get({
+            let (hits, entered, release) = (hits.clone(), entered.clone(), release.clone());
+            move || async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                entered.notify_one();
+                release.notified().await;
+                axum::Json(json!({"five_hour":{"utilization":0.25,"resets_at": Utc::now()+TimeDelta::hours(5)}}))
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let periodic = management::refresh_selected(&proxy, Some("a.json"), Some("claude"));
+    tokio::pin!(periodic);
+    assert!(futures_util::poll!(&mut periodic).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.unwrap();
+    let direct = management::refresh_selected(&proxy, Some("a.json"), None);
+    tokio::pin!(direct);
+    assert!(futures_util::poll!(&mut direct).is_pending());
+    let account = proxy.state.read().await.pool.accounts["a.json"].clone();
+    let demand = proxy.refresh_usage(&account);
+    tokio::pin!(demand);
+    assert!(futures_util::poll!(&mut demand).is_pending());
+    release.notify_one();
+    let (periodic, direct, demand) =
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(periodic, direct, demand) }).await.unwrap();
+    assert!(periodic.unwrap().is_empty() && direct.unwrap().is_empty());
+    assert_eq!(demand.unwrap(), QuotaRefreshOutcome::Updated);
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn batch_b_recent_errors_are_bounded_and_do_not_include_upstream_text() {
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|axum::Json(raw): axum::Json<Value>| async move {
+            if raw["quota"] == true {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "60")],
+                    axum::Json(json!({"error":{"code":429,"message":"secret-upstream-body"}})),
+                )
+                    .into_response()
+            } else {
+                (StatusCode::NOT_FOUND, "secret-upstream-body").into_response()
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+    proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().replace_access("fixture-token".into());
+    let server = serve(proxy.app()).await;
+    let http = Http::new(&server);
+    for quota in std::iter::repeat_n(false, 51).chain([true]) {
+        let reply = http
+            .request("POST", GOOGLE_GENERATE_CONTENT)
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gemini-neon","quota":quota}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), if quota { 429 } else { 404 });
+        reply.bytes().await.unwrap();
+    }
+    let recent = http.management("GET", "/v8/management/errors/recent", None).await.text().await.unwrap();
+    assert!(!recent.contains("secret-upstream-body"));
+    let data: Value = serde_json::from_str(&recent).unwrap();
+    let errors = data["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 50);
+    let quota = &errors[0];
+    assert_eq!(quota["status"], 429);
+    assert_eq!(quota["reason"], "quota_exhausted");
+    assert_eq!(quota["scope"], "gemini");
+    assert_eq!(quota["parsed_delay_secs"], 60);
+    assert_eq!(quota["account_id"], "google-a.json");
+    assert!(!quota["chosen_until"].is_null());
+    assert_eq!(errors.iter().filter(|e| e["status"] == 404).count(), 49);
+}
+
+#[tokio::test]
+async fn batch_b_hub_starter_commands_publish_account_scope_status() {
+    use contracts::providers::{
+        OperationStatus, ProviderCapability, ProviderCommand, ProviderOperation, QuotaCommand, RollingWindowStarterConfig,
+    };
+    let mock = serve(Router::new()
+        .route(GOOGLE_GENERATE_CONTENT, post(|axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(body["model"], "gemini-flash");
+            axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}))
+        }))
+        .route(GOOGLE_RETRIEVE_QUOTA_SUMMARY, post(|| async {
+            axum::Json(json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.9,"resetTime":Utc::now()+TimeDelta::hours(5)}]}))
+        }))).await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("fixture-project".into()));
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
+    let op = |command: QuotaCommand| {
+        let command = ProviderCommand::Quota(command);
+        ProviderOperation {
+            id: Uuid::new_v4(),
+            provider_id: "antigravity".into(),
+            actor: "fixture".into(),
+            idempotency_key: Uuid::new_v4().to_string(),
+            command_kind: command.kind_name().into(),
+            command,
+            target_account_id: None,
+            target_host: None,
+            target_user: None,
+            target_router_id: Some(router_id.clone()),
+            expected_revision: None,
+            status: OperationStatus::Dispatched,
+            receipt: None,
+            error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    };
+    let config = RollingWindowStarterConfig {
+        enabled: true,
+        scopes: vec!["gemini".into()],
+        scope_models: BTreeMap::from([("gemini".into(), "gemini-flash".into())]),
+        ..Default::default()
+    };
+    hub_sync::execute(proxy.clone(), &op(QuotaCommand::ConfigureRollingStarter { config: config.clone() })).await.unwrap();
+    let trigger = QuotaCommand::TriggerRollingStart { account_id: "google-a.json".into(), model_id: None, scope: Some("gemini".into()) };
+    let receipt = hub_sync::execute(proxy.clone(), &op(trigger)).await.unwrap();
+    assert_eq!(receipt["model"], "gemini-flash");
+    let batch = hub_sync::observations(&proxy, "host", "user").await.into_iter().find(|b| b.provider_id == "antigravity").unwrap();
+    assert!(batch.capabilities.contains(&ProviderCapability::ConfigureRollingStarter));
+    assert!(batch.capabilities.contains(&ProviderCapability::TriggerRollingStart));
+    assert_eq!(batch.routing_status.unwrap().rolling_starter, config);
+    let scopes = &batch.accounts.iter().find(|a| a.source_account_id == "google-a.json").unwrap().rolling_starter.as_ref().unwrap().scopes;
+    assert!(scopes["gemini"].enabled && scopes["gemini"].last_started_at.is_some());
+    assert!(!scopes["3p"].enabled && scopes["3p"].last_started_at.is_none());
+    let server = serve(proxy.app()).await;
+    let usage: Value = Http::new(&server).management("GET", "/v8/management/usage/windows", None).await.json().await.unwrap();
+    let row = usage["credentials"].as_array().unwrap().iter().find(|r| r["id"] == "google-a.json").unwrap();
+    assert_eq!(row["rolling_starter"]["scopes"], json!(scopes));
+}
+
+#[tokio::test]
+async fn sol_s1_s2_automatic_touch_resolves_models_and_backs_off_on_empty_success() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    for (peer_enabled, empty, expected_model) in
+        [(false, false, "gemini-3.1-flash-lite"), (true, false, "gemini-peer-flash-lite"), (false, true, "gemini-3.1-flash-lite")]
+    {
+        let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = serve(
+            Router::new()
+                .route(
+                    GOOGLE_GENERATE_CONTENT,
+                    post({
+                        let hits = hits.clone();
+                        move |axum::Json(body): axum::Json<Value>| async move {
+                            hits.lock().unwrap().push(body["model"].clone());
+                            if empty {
+                                "".into_response()
+                            } else {
+                                axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}})).into_response()
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                    post(|| async { axum::Json(json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]})) }),
+                ),
+        )
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::Synthetic, ..Default::default() };
+            let peer = pool.accounts.get_mut("google-b.json").unwrap();
+            peer.disabled = !peer_enabled;
+            peer.models = ["gemini-peer-pro", "gemini-peer-flash-lite", "gemini-4-argon-low"].map(String::from).to_vec();
+            let target = pool.accounts.get_mut("google-a.json").unwrap();
+            target.set_google_project(Some("fixture-project".into()));
+            assert!(target.models.is_empty());
+            target.windows = integrations::providers::antigravity::parse_antigravity_summary(
+                &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+                Utc::now(),
+            );
+        }
+        let sweep = async || json!(management::sweep_rolling_windows(&proxy, false, None).await);
+        let result = sweep().await;
+        assert_eq!(result["attempted"], 1);
+        assert_eq!(result["succeeded"], usize::from(!empty));
+        assert_eq!(sweep().await["attempted"], 0);
+        assert_eq!(&*hits.lock().unwrap(), &[json!(expected_model)]);
+        let state = proxy.state.read().await;
+        let pool = &state.pool;
+        let status = pool.rolling_touches.account_status(&pool.accounts["google-a.json"], &pool.rolling_starter, Utc::now()).unwrap();
+        assert_eq!(status.scopes["gemini"].backoff_until.is_some(), empty);
+        assert_eq!(status.scopes["gemini"].last_started_at.is_some(), !empty);
+    }
+}
+
+#[tokio::test]
+async fn sol_s3_worker_json_array_refreshes_only_before_output() {
+    for after_output in [false, true] {
+        let tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = serve(
+            Router::new()
+                .route(
+                    "/test/google-token",
+                    post({
+                        let tokens = tokens.clone();
+                        move || async move {
+                            tokens.lock().unwrap().push("refresh".to_owned());
+                            axum::Json(json!({"access_token":"ya29.fresh","expires_in":3600}))
+                        }
+                    }),
+                )
+                .route(
+                    GOOGLE_GENERATE_CONTENT,
+                    post({
+                        let tokens = tokens.clone();
+                        move |headers: HeaderMap| async move {
+                            let token = router::bearer(&headers).unwrap();
+                            tokens.lock().unwrap().push(token.to_owned());
+                            let output = json!({"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]}}]}});
+                            let error = json!({"error":{"code":401,"status":"UNAUTHENTICATED","message":"expired credentials"}});
+                            axum::Json(if token == "ya29.fresh" {
+                                json!([output])
+                            } else if after_output {
+                                json!([output, error])
+                            } else {
+                                json!([error, output])
+                            })
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let dir = Scratch::new();
+        let config = fixture_config(&dir, &mock);
+        let worker = GoogleWorkerOptions {
+            google_worker_unix_socket: Some(dir.join("worker-google.sock")),
+            google_worker_allowed_models: vec!["gemini-4-neon-high".into()],
+            ..Default::default()
+        }
+        .validate(&config, None)
+        .unwrap()
+        .unwrap()
+        .with_test_upstream(mock.0.clone());
+        let mut proxy = Proxy::new(config).unwrap();
+        proxy.management_mock = Some(mock.0.clone());
+        let proxy = Arc::new(proxy);
+        proxy.state.write().await.pool.insert(
+            pool::parse_credentials(
+                "worker.json",
+                &json!({
+                    "type":"google","access_token":"ya29.old","refresh_token":"fixture-refresh","client_id":"fixture",
+                    "client_secret":"fixture-secret","project_id":"fixture-project","email":"worker@example.test",
+                }),
+                false,
+            )
+            .unwrap(),
+        );
+        let server = serve(worker.app(proxy)).await;
+        let reply = Http::new(&server)
+            .request("POST", GOOGLE_GENERATE_CONTENT)
+            .bearer_auth("worker-placeholder")
+            .json(&json!({
+                "model":"gemini-4-neon-high","project":"fixture-project","request":{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        let output: Value = reply.json().await.unwrap();
+        assert_eq!(output[0].pointer("/response/candidates/0/content/parts/0/text"), Some(&json!("answer")));
+        let expected: &[_] = if after_output { &["ya29.old"] } else { &["ya29.old", "refresh", "ya29.fresh"] };
+        assert_eq!(&*tokens.lock().unwrap(), expected);
+    }
+}
+
+#[test]
+fn sol_s4_bare_google_rate_limit_caps_an_unrelated_reset_header() {
+    let now = Utc::now();
+    let headers = HeaderMap::from_iter([(axum::http::HeaderName::from_static("x-ratelimit-reset"), "10800s".parse().unwrap())]);
+    let burst = json!({"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]});
+    for body in [burst.clone(), json!([burst])] {
+        assert_eq!(
+            router::cooldown_at(Lane::Google, &headers, body.to_string().as_bytes(), 120, now),
+            pool::Cooldown::burst(now + TimeDelta::seconds(15), now),
+        );
+    }
+}
+
+#[test]
+fn sol_s5_spend_credits_and_custom_windows_do_not_clear_inference_cooldowns() {
+    use contracts::providers::{QuotaUnit, QuotaWindowKind};
+    let now = Utc::now();
+    let reset = now + TimeDelta::hours(2);
+    for (provider, kind, unit) in [
+        ("claude", QuotaWindowKind::Spend, QuotaUnit::Currency),
+        ("codex", QuotaWindowKind::Session, QuotaUnit::Credits),
+        ("claude", QuotaWindowKind::Custom, QuotaUnit::Percent),
+    ] {
+        let mut account = pool::parse_credentials("a.json", &json!({"type":provider,"access_token":"a"}), false).unwrap().remove(0);
+        let cooldown = pool::Cooldown::new(reset, true, now);
+        account.cooldown = Some(cooldown);
+        let mut window = capacity_window("non_quota", 80.0, Some(reset), now);
+        window.kind = kind;
+        window.unit = unit;
+        account.windows.push(window);
+        assert!(!reconcile_probe_cooldowns(&mut account, now, now));
+        assert_eq!(account.cooldown, Some(cooldown));
+    }
+}
+
+#[tokio::test]
+async fn sol_s6_clearing_preference_survives_reload_from_startup_and_runtime() {
+    let mock = serve(Router::new()).await;
+    for runtime in [false, true] {
+        let dir = Scratch::new();
+        let fixture = fixture(&dir, &mock);
+        let mut config = fixture_config(&dir, &mock);
+        let startup = dir.join("routing.json");
+        config::write_private(&startup, br#"{"version":1,"routing_policy":{"preferred_account_id":"a.json"}}"#, true).unwrap();
+        config.routing_config_file = Some(startup);
+        let mut pool = Pool::load(&config).unwrap();
+        if runtime {
+            let policy = contracts::providers::RoutingPolicy { preferred_account_id: Some("b.json".into()), ..pool.policy.clone() };
+            pool.set_policy(Some(policy)).unwrap();
+        }
+        assert_eq!(pool.preferred(Lane::Claude), Some(if runtime { "b.json" } else { "a.json" }));
+        {
+            fixture.state.write().await.pool = pool;
+        }
+        let server = serve(fixture.app()).await;
+        let reply = Http::new(&server)
+            .management("PUT", "/v8/management/routing/preferred-auth", Some(json!({"provider":"claude","auth_index":""})))
+            .await;
+        assert_eq!(reply.status(), 200);
+        assert!(Pool::load(&config).unwrap().policy.preferred_account_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn sol_s8_direct_hub_projection_separates_policy_and_lane_override() {
+    let mock = serve(Router::new()).await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        let policy = contracts::providers::RoutingPolicy { preferred_account_id: Some("a.json".into()), ..Default::default() };
+        pool.set_policy(Some(policy)).unwrap();
+        pool.set_overrides(BTreeMap::from([(Lane::Claude, "b.json".into())])).unwrap();
+    }
+    let batch = hub_sync::observations(&proxy, "host", "user").await.into_iter().find(|b| b.provider_id == "claude").unwrap();
+    let policy = batch.routing_status.unwrap().policy;
+    assert_eq!(policy.preferred_account_id.as_deref(), Some("claude:host:user:a.json"));
+    assert_eq!(policy.applied_preferred_by_lane["claude"], "claude:host:user:b.json");
+}
+
+#[tokio::test]
+async fn sol_s10_failover_reaches_the_thirty_third_account() {
+    let seen = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let mock = serve(Router::new().route(
+        "/v1/messages",
+        post({
+            let seen = seen.clone();
+            move |headers: HeaderMap| async move {
+                let mut seen = seen.lock().unwrap();
+                assert!(seen.insert(router::bearer(&headers).unwrap().to_owned()));
+                if seen.len() == 33 { "reached".into_response() } else { StatusCode::INTERNAL_SERVER_ERROR.into_response() }
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = Arc::new(Proxy::new(fixture_config(&dir, &mock)).unwrap());
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        for id in 0..33 {
+            pool.insert(
+                pool::parse_credentials(
+                    &format!("account-{id}.json"),
+                    &json!({"type":"claude","access_token":format!("token-{id}")}),
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let server = serve(proxy.app()).await;
+    let reply = Http::new(&server)
+        .request("POST", "/v1/messages")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"claude-fixture"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.text().await.unwrap(), "reached");
+    assert_eq!(seen.lock().unwrap().len(), 33);
+}
+
+#[tokio::test]
+async fn sol_s11_s12_window_start_requires_output_and_preserves_embedded_google_429_hint() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    for (label, content_type, body) in [
+        ("whitespace", "application/json", "   \n"),
+        ("empty-object", "application/json", "{}"),
+        ("sse-keepalive", "text/event-stream", ": keepalive\n\n"),
+        ("prompt-only", "application/json", r#"{"response":{"usageMetadata":{"promptTokenCount":12,"totalTokenCount":12}}}"#),
+    ] {
+        let mock = serve(Router::new().route(
+            GOOGLE_GENERATE_CONTENT,
+            post(move || async move {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::Synthetic, ..Default::default() };
+            pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+            let account = pool.accounts.get_mut("google-a.json").unwrap();
+            account.set_google_project(Some("fixture-project".into()));
+            account.windows = integrations::providers::antigravity::parse_antigravity_summary(
+                &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+                Utc::now(),
+            );
+        }
+        let server = serve(proxy.clone().app()).await;
+        let reply: Value =
+            Http::new(&server).management("POST", "/v8/management/usage/start-window/sweep", None).await.json().await.unwrap();
+        assert_eq!((reply["attempted"].as_u64(), reply["succeeded"].as_u64()), (Some(1), Some(0)), "{label}: {reply}");
+        let state = proxy.state.read().await;
+        let pool = &state.pool;
+        let status = pool.rolling_touches.account_status(&pool.accounts["google-a.json"], &pool.rolling_starter, Utc::now()).unwrap();
+        assert!(status.scopes["gemini"].last_started_at.is_none(), "{label} must not mark touch succeeded");
+        assert!(status.scopes["gemini"].backoff_until.is_some(), "{label} must back off failed touch");
+    }
+
+    let quota_body = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "rate limited",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "RATE_LIMIT_EXCEEDED"},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "15s"}
+            ]
+        }
+    });
+    for (label, content_type, body) in
+        [("json", "application/json", quota_body.to_string()), ("sse", "text/event-stream", format!("data: {quota_body}\n\n"))]
+    {
+        let mock = serve(Router::new().route(
+            GOOGLE_GENERATE_CONTENT,
+            post(move || {
+                let body = body.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.policy.failover_cooldown_secs = 120;
+            pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("fixture-project".into()));
+        }
+        let server = serve(proxy.clone().app()).await;
+        let reply = Http::new(&server)
+            .management(
+                "POST",
+                "/v8/management/usage/start-window",
+                Some(json!({"auth_index":"google-a.json","scope":"gemini","model":"gemini-flash"})),
+            )
+            .await;
+        assert_eq!(reply.status(), StatusCode::BAD_GATEWAY, "{label}");
+        let remaining =
+            (proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until - Utc::now()).num_seconds();
+        assert!((5..=20).contains(&remaining), "{label} expected ~15s burst cooldown, got {remaining}s");
+    }
+
+    // S11: Codex SSE event type without payload must not count as completion; with payload it must.
+    for (body, expected) in [
+        ("data: {\"type\":\"response.completed\"}\n\n", false),
+        ("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n", true),
+    ] {
+        let mock = serve(Router::new().route(
+            "/backend-api/codex/responses",
+            post(move || async move {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let proxy = fixture(&dir, &mock);
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+            pool.insert(
+                pool::parse_credentials("codex.json", &json!({"type":"codex","access_token":"tok","account_id":"acct-1"}), false).unwrap(),
+            );
+            pool.accounts.get_mut("codex.json").unwrap().windows = integrations::providers::opencode::parse_chatgpt_wham_usage(
+                &json!({"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000}}}),
+                Utc::now(),
+            )
+            .1;
+        }
+        let server = serve(proxy.clone().app()).await;
+        let http = Http::new(&server);
+        let reply = http
+            .management("POST", "/v8/management/usage/start-window", Some(json!({"auth_index":"codex.json","model":"gpt-5.1-codex-mini"})))
+            .await;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let reply = http
+            .request("POST", CODEX_RESPONSES)
+            .bearer_auth("inference-fixture")
+            .json(&json!({"model":"gpt-5.1-codex-mini","stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.text().await.unwrap(), body);
+        let pool = &proxy.state.read().await.pool;
+        let status = pool.rolling_touches.account_status(&pool.accounts["codex.json"], &pool.rolling_starter, Utc::now()).unwrap();
+        assert_eq!(status.last_started_at.is_some(), expected, "{body}");
+        assert_eq!(status.scopes["default"].backoff_until.is_some(), !expected, "{body}");
+    }
+
+    // S12: Google SSE numeric gRPC code 8 without `status` still classifies as QuotaExhausted with 15s hint.
+    let rpc8_sse = format!(
+        "data: {}\n\n",
+        json!({"error":{"code":8,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"15s"}]}})
+    );
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(move || {
+            let rpc8_sse = rpc8_sse.clone();
+            async move {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(axum::body::Body::from(rpc8_sse))
+                    .unwrap()
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.failover_cooldown_secs = 120;
+        pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("fixture-project".into()));
+    }
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-a.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    let remaining = (proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until - Utc::now()).num_seconds();
+    assert!((5..=20).contains(&remaining), "expected ~15s hint from code 8 SSE, got {remaining}s");
+}
+
+#[tokio::test]
+async fn sol_s13_s14_s15_s16_reset_projection_live_evidence_burst_preserve_and_catalog_scope() {
+    use contracts::providers::{
+        OperationStatus, ProviderCommand, ProviderOperation, RollingTouchMode, RollingWindowStarterConfig, RoutingCommand,
+    };
+    // S13: hub_sync ResetRoutePolicy projects startup preferred_account_id to Hub ID while local DELETE stays wire ID.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let startup = dir.join("routing.json");
+    fs::write(&startup, json!({"version":1,"routing_policy":{"preferred_account_id":"a.json"}}).to_string()).unwrap();
+    let mut config = fixture_config(&dir, &mock);
+    config.routing_config_file = Some(startup);
+    fs::create_dir_all(&config.auth_dir).unwrap();
+    fs::write(config.auth_dir.join("a.json"), json!({"type":"claude","access_token":"tok-a"}).to_string()).unwrap();
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
+    let op = ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "claude".into(),
+        actor: "fixture".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: "routing.reset_route_policy".into(),
+        command: ProviderCommand::Routing(RoutingCommand::ResetRoutePolicy),
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(router_id),
+        expected_revision: None,
+        status: OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let receipt = hub_sync::execute(proxy.clone(), &op).await.unwrap();
+    let expected_hub_id = format!("claude:{}:{}:a.json", proxy.source_host, proxy.source_user);
+    assert_eq!(receipt["policy"]["preferred_account_id"], expected_hub_id);
+    let server = serve(proxy.clone().app()).await;
+    let local: Value = Http::new(&server).management("DELETE", "/v8/management/routing/policy", None).await.json().await.unwrap();
+    assert_eq!(local["preferred_account_id"], "a.json");
+
+    // S14: live touch (direct & Google worker) receiving 200 {} or keepalive SSE forwards 200 without succeeding touch.
+    for (worker_mode, content_type, body) in [
+        (false, "application/json", "{}"),
+        (false, "text/event-stream", ": keepalive\n\n"),
+        (true, "application/json", "{\"response\":{}}"),
+    ] {
+        let mock = serve(Router::new().route(
+            GOOGLE_GENERATE_CONTENT,
+            post(move || async move {
+                axum::response::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }),
+        ))
+        .await;
+        let dir = Scratch::new();
+        let config = fixture_config(&dir, &mock);
+        let worker = worker_mode.then(|| {
+            GoogleWorkerOptions {
+                google_worker_unix_socket: Some(dir.join("worker-google.sock")),
+                google_worker_allowed_models: vec!["gemini-4-neon-high".into()],
+                ..Default::default()
+            }
+            .validate(&config, None)
+            .unwrap()
+            .unwrap()
+            .with_test_upstream(mock.0.clone())
+        });
+        let proxy = Arc::new(Proxy::new(config).unwrap());
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+            pool.insert(
+                pool::parse_credentials(
+                    "google-a.json",
+                    &json!({"type":"google","access_token":"ya29.tok","project_id":"fixture-project","email":"a@example.test"}),
+                    false,
+                )
+                .unwrap(),
+            );
+            pool.accounts.get_mut("google-a.json").unwrap().windows = integrations::providers::antigravity::parse_antigravity_summary(
+                &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+                Utc::now(),
+            );
+        }
+        let server = match worker {
+            Some(worker) => serve(worker.app(proxy.clone())).await,
+            None => serve(proxy.clone().app()).await,
+        };
+        let reply = Http::new(&server)
+            .request("POST", GOOGLE_GENERATE_CONTENT)
+            .bearer_auth(if worker_mode { "worker-placeholder" } else { "inference-fixture" })
+            .json(&json!({"model":"gemini-4-neon-high","project":"fixture-project","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}))
+            .send()
+            .await
+            .unwrap();
+        let status_code = reply.status();
+        let text = reply.text().await.unwrap();
+        assert_eq!(status_code, StatusCode::OK, "worker={worker_mode} type={content_type} body={body:?} reply={text}");
+        assert_eq!(text, body);
+        let state = proxy.state.read().await;
+        let status = state
+            .pool
+            .rolling_touches
+            .account_status(&state.pool.accounts["google-a.json"], &state.pool.rolling_starter, Utc::now())
+            .unwrap();
+        assert!(status.scopes["gemini"].last_started_at.is_none(), "worker={worker_mode} body={body}");
+        assert!(status.scopes["gemini"].backoff_until.is_some(), "worker={worker_mode} body={body}");
+    }
+
+    // S15: Google burst 429 cooldown survives a healthy quota probe, while quota-window 429 is reconciled.
+    let burst_body = json!({
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "RATE_LIMIT_EXCEEDED"},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "20s"}
+            ]
+        }
+    });
+    let mock = serve(
+        Router::new()
+            .route(
+                GOOGLE_GENERATE_CONTENT,
+                post(move || {
+                    let burst_body = burst_body.clone();
+                    async move { (StatusCode::TOO_MANY_REQUESTS, axum::Json(burst_body)) }
+                }),
+            )
+            .route(
+                GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                post(|| async {
+                    axum::Json(json!({"buckets":[
+                        {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95,"resetTime":Utc::now()+TimeDelta::hours(5)}
+                    ]}))
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].burst_until.is_some());
+    let account = proxy.state.read().await.pool.accounts["google-a.json"].clone();
+    proxy.refresh_usage(&account).await.unwrap();
+    assert!(
+        proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns.contains_key("gemini"),
+        "healthy quota summary must preserve active burst cooldown"
+    );
+
+    // S16: non-empty target catalog without 3p models skips 3p sweep instead of borrowing peer/built-in Claude model.
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post({
+            let hits = hits.clone();
+            move |axum::Json(body): axum::Json<Value>| async move {
+                hits.lock().unwrap().push(body["model"].clone());
+                axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}))
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.rolling_starter = RollingWindowStarterConfig {
+            enabled: true,
+            mode: RollingTouchMode::Synthetic,
+            scopes: vec!["3p".into()],
+            ..Default::default()
+        };
+        pool.accounts.get_mut("google-b.json").unwrap().models = vec!["claude-sonnet-4-6".into()];
+        let target = pool.accounts.get_mut("google-a.json").unwrap();
+        target.set_google_project(Some("fixture-project".into()));
+        target.models = vec!["gemini-flash".into()];
+        target.windows = integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"claude-5h","window":"5h","remainingFraction":1.0}]}),
+            Utc::now(),
+        );
+    }
+    let swept = json!(management::sweep_rolling_windows(&proxy, false, None).await);
+    assert_eq!(swept["attempted"], 0, "must skip unsupported 3p scope: {swept}");
+    assert!(hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sol_s17_s18_s19_s21_large_worker_evidence_merged_burst_post_touch_probe_and_project_reset() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // S17: 1.1 MiB Google worker JSON response exceeds Wire's 1 MiB frame limit but still evidences live touch.
+    let large_text = "x".repeat(1_150_000);
+    let large_payload = json!({"response":{"candidates":[{"content":{"role":"model","parts":[{"text":large_text}]}}]}});
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(move || {
+            let large_payload = large_payload.clone();
+            async move { axum::Json(large_payload) }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let config = fixture_config(&dir, &mock);
+    let worker = GoogleWorkerOptions {
+        google_worker_unix_socket: Some(dir.join("worker-google.sock")),
+        google_worker_allowed_models: vec!["gemini-4-neon-high".into()],
+        ..Default::default()
+    }
+    .validate(&config, None)
+    .unwrap()
+    .unwrap()
+    .with_test_upstream(mock.0.clone());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+        pool.insert(
+            pool::parse_credentials(
+                "google-a.json",
+                &json!({"type":"google","access_token":"ya29.tok","project_id":"fixture-project","email":"a@example.test"}),
+                false,
+            )
+            .unwrap(),
+        );
+        pool.accounts.get_mut("google-a.json").unwrap().windows = integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+            Utc::now(),
+        );
+    }
+    let server = serve(worker.app(proxy.clone())).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("worker-placeholder")
+        .json(&json!({"model":"gemini-4-neon-high","project":"fixture-project","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(reply.bytes().await.unwrap().len() > 1_100_000);
+    let state = proxy.state.read().await;
+    let status =
+        state.pool.rolling_touches.account_status(&state.pool.accounts["google-a.json"], &state.pool.rolling_starter, Utc::now()).unwrap();
+    assert!(status.scopes["gemini"].last_started_at.is_some(), "large valid worker payload must succeed live touch");
+    assert!(status.scopes["gemini"].backoff_until.is_none());
+    drop(state);
+
+    // S18/S22: merging quota and burst cooldowns is associative/commutative and keeps burst across quota reconciliation.
+    let now = Utc::now();
+    let quota_cd = pool::Cooldown::new(now + TimeDelta::hours(5), true, now);
+    let burst_cd = pool::Cooldown::burst(now + TimeDelta::seconds(20), now);
+    for merged in [quota_cd.merge(burst_cd), burst_cd.merge(quota_cd)] {
+        assert_eq!(merged.until, now + TimeDelta::hours(5));
+        assert_eq!(merged.burst_until, Some(now + TimeDelta::seconds(20)));
+        let (remaining, changed) = merged.reconcile_quota(now + TimeDelta::seconds(1), now + TimeDelta::seconds(2));
+        assert!(changed);
+        let remaining = remaining.expect("active burst must survive quota reconciliation");
+        assert_eq!(remaining.until, now + TimeDelta::seconds(20));
+        assert_eq!(remaining.burst_until, Some(now + TimeDelta::seconds(20)));
+    }
+    let newer_short_quota = pool::Cooldown::new(now + TimeDelta::seconds(10), true, now + TimeDelta::seconds(2));
+    let left_assoc = quota_cd.merge(newer_short_quota).merge(burst_cd);
+    let right_assoc = quota_cd.merge(newer_short_quota.merge(burst_cd));
+    assert_eq!(left_assoc, right_assoc);
+    let (preserved, changed) = right_assoc.reconcile_quota(now + TimeDelta::seconds(1), now + TimeDelta::seconds(3));
+    assert!(!changed, "newer quota timestamp must survive merge through longer burst");
+    assert_eq!(preserved, Some(right_assoc));
+
+    // S19/S26: post-touch refresh waits out a pre-touch in-flight probe (deterministic gate) for both synthetic and live paths.
+    for live_mode in [false, true] {
+        let visits = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mock = serve(
+            Router::new()
+                .route(
+                    GOOGLE_GENERATE_CONTENT,
+                    post(|| async { axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}})) }),
+                )
+                .route(
+                    GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                    post({
+                        let visits = visits.clone();
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        move || {
+                            let visits = visits.clone();
+                            let entered = entered.clone();
+                            let release = release.clone();
+                            async move {
+                                let call = visits.fetch_add(1, Ordering::SeqCst);
+                                if call == 0 {
+                                    entered.notify_one();
+                                    release.notified().await;
+                                    axum::Json(json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}))
+                                } else {
+                                    axum::Json(json!({"buckets":[
+                                        {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95,"resetTime":Utc::now()+TimeDelta::hours(5)}
+                                    ]}))
+                                }
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let dir = Scratch::new();
+        let proxy = google_routing_fixture(&dir, &mock).await;
+        {
+            let pool = &mut proxy.state.write().await.pool;
+            pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+            pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+            let account = pool.accounts.get_mut("google-a.json").unwrap();
+            account.set_google_project(Some("fixture-project".into()));
+            account.windows = integrations::providers::antigravity::parse_antigravity_summary(
+                &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+                Utc::now(),
+            );
+        }
+        let account = proxy.state.read().await.pool.accounts["google-a.json"].clone();
+        let first_probe = {
+            let proxy = proxy.clone();
+            let account = account.clone();
+            tokio::spawn(async move { proxy.refresh_usage(&account).await })
+        };
+        entered.notified().await;
+        let server = serve(proxy.clone().app()).await;
+        if live_mode {
+            let reply = Http::new(&server)
+                .request("POST", GOOGLE_GENERATE_CONTENT)
+                .bearer_auth("inference-fixture")
+                .json(&json!({"model":"gemini-flash"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            reply.bytes().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), proxy.stale_probe_waited.notified())
+                .await
+                .expect("live touch refresh must reject the in-flight pre-touch probe");
+            assert_eq!(visits.load(Ordering::SeqCst), 1);
+            release.notify_one();
+            first_probe.await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if visits.load(Ordering::SeqCst) == 2
+                        && proxy.state.read().await.pool.accounts["google-a.json"].windows[0].resets_at.is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("queued live touch refresh must issue a second post-touch probe");
+        } else {
+            let start_handle = tokio::spawn(async move {
+                Http::new(&server)
+                    .management(
+                        "POST",
+                        "/v8/management/usage/start-window",
+                        Some(json!({"auth_index":"google-a.json","scope":"gemini","model":"gemini-flash"})),
+                    )
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), proxy.stale_probe_waited.notified())
+                .await
+                .expect("synthetic touch refresh must reject the in-flight pre-touch probe");
+            assert_eq!(visits.load(Ordering::SeqCst), 1);
+            release.notify_one();
+            let start_reply = start_handle.await.unwrap();
+            assert_eq!(start_reply.status(), StatusCode::OK);
+            first_probe.await.unwrap().unwrap();
+            assert_eq!(visits.load(Ordering::SeqCst), 2, "touch refresh must issue a new post-touch probe");
+            assert!(
+                proxy.state.read().await.pool.accounts["google-a.json"].windows[0].resets_at.is_some(),
+                "post-touch probe must observe the running window"
+            );
+        }
+    }
+
+    // S21/S25: project change detaches old guards, and live retry after project rejection releases A's guard instead of crediting it.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    let now = Utc::now();
+    let mut state = proxy.state.write().await;
+    let config = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::Synthetic, stagger_mins: 0, ..Default::default() };
+    state.pool.rolling_starter = config.clone();
+    {
+        let account = state.pool.accounts.get_mut("google-a.json").unwrap();
+        account.set_google_project(Some("project-a".into()));
+        account.windows = integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+            now,
+        );
+    }
+    let account_a = state.pool.accounts["google-a.json"].clone();
+    let old_guard = state
+        .pool
+        .rolling_touches
+        .reserve(&account_a, "gemini", crate::rolling::TouchMethod::Synthetic, Some(TimeDelta::zero()), &config, now)
+        .expect("project-a reserve");
+    {
+        let account = state.pool.accounts.get_mut("google-a.json").unwrap();
+        account.set_google_project(Some("project-b".into()));
+        account.windows = integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+            now,
+        );
+    }
+    state.pool.rolling_touches.forget("google-a.json");
+    old_guard.succeed();
+    let account_b = state.pool.accounts["google-a.json"].clone();
+    let new_guard = state.pool.rolling_touches.reserve(
+        &account_b,
+        "gemini",
+        crate::rolling::TouchMethod::Synthetic,
+        Some(TimeDelta::zero()),
+        &config,
+        now,
+    );
+    assert!(new_guard.is_some(), "project-b must not be suppressed by project-a's completed touch guard");
+    drop(new_guard);
+    drop(state);
+
+    // S25 end-to-end: live touch reserved on project-a hits project rejection, discovers project-b, retries and succeeds on B.
+    let probes = Arc::new(AtomicUsize::new(0));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/v1internal:loadCodeAssist",
+                post(|| async { axum::Json(json!({"cloudaicompanionProject":"project-b"})) }),
+            )
+            .route(
+                GOOGLE_GENERATE_CONTENT,
+                post(|axum::Json(body): axum::Json<Value>| async move {
+                    if body["project"] == "project-a" {
+                        (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_PROJECT_DENIED"}]}})),
+                        )
+                            .into_response()
+                    } else {
+                        assert_eq!(body["project"], "project-b");
+                        axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}})).into_response()
+                    }
+                }),
+            )
+            .route(
+                GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                post({
+                    let probes = probes.clone();
+                    move || {
+                        let probes = probes.clone();
+                        async move {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}))
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+        pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+        let account = pool.accounts.get_mut("google-a.json").unwrap();
+        account.set_google_project(Some("project-a".into()));
+        account.windows = integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+            Utc::now(),
+        );
+    }
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash","project":"project-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let state = proxy.state.read().await;
+    assert_eq!(state.pool.accounts["google-a.json"].project.as_deref(), Some("project-b"));
+    let status =
+        state.pool.rolling_touches.account_status(&state.pool.accounts["google-a.json"], &state.pool.rolling_starter, Utc::now()).unwrap();
+    assert!(status.scopes["gemini"].last_started_at.is_none(), "project-a's detached guard must not credit project-b");
+    assert!(state.usage_refreshes.is_empty(), "detached project-a guard must not schedule a stale touch refresh");
+}
+
+#[tokio::test]
+async fn astra_a13_a14_a17_a18_a20_worker_isolation_ambiguous_mutation_scoped_reconcile_and_403_start() {
+    use contracts::providers::{QuotaUnit, QuotaWindowKind, RollingTouchMode, RollingWindowStarterConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A13: scoped Codex worker live touch succeeds without scheduling a WHAM probe to the shared origin.
+    let shared_calls = Arc::new(AtomicUsize::new(0));
+    let shared = serve(Router::new().fallback({
+        let shared_calls = shared_calls.clone();
+        move || {
+            let shared_calls = shared_calls.clone();
+            async move {
+                shared_calls.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }
+    }))
+    .await;
+    let worker_mock = serve(Router::new().route(
+        CODEX_RESPONSES,
+        post(|| async { axum::Json(json!({"id":"resp-live","status":"completed","output":[{"type":"message"}]})) }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let config = fixture_config(&dir, &shared);
+    let worker = WorkerOptions {
+        worker_unix_socket: Some(dir.join("worker.sock")),
+        worker_allowed_models: vec!["gpt-test".into()],
+        ..Default::default()
+    }
+    .validate(&config)
+    .unwrap()
+    .unwrap()
+    .with_test_upstream(worker_mock.0.join(CODEX_RESPONSES).unwrap());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+        pool.insert(
+            pool::parse_credentials(
+                "codex-oauth.json",
+                &json!({"type":"codex","auth_mode":"chatgpt","access_token":"tok-codex","account_id":"acct-1"}),
+                false,
+            )
+            .unwrap(),
+        );
+        let mut window = capacity_window("session", 100.0, None, Utc::now());
+        window.kind = QuotaWindowKind::Session;
+        pool.accounts.get_mut("codex-oauth.json").unwrap().windows = vec![window];
+    }
+    let server = serve(worker.app(proxy.clone())).await;
+    let reply = Http::new(&server)
+        .request("POST", CODEX_RESPONSES)
+        .bearer_auth("placeholder")
+        .json(&json!({"model":"gpt-test","input":"hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let _ = reply.text().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let state = proxy.state.read().await;
+    let status = state
+        .pool
+        .rolling_touches
+        .account_status(&state.pool.accounts["codex-oauth.json"], &state.pool.rolling_starter, Utc::now())
+        .unwrap();
+    assert!(status.scopes["default"].last_started_at.is_some(), "codex worker live touch must record success");
+    assert!(state.usage_refreshes.is_empty(), "codex worker live touch must not schedule a shared-origin probe");
+    assert_eq!(shared_calls.load(Ordering::SeqCst), 0, "shared codex origin must never be contacted");
+    drop(state);
+
+    // A14: non-inference passthrough POST whose connection resets before response bytes must not retry or fail over.
+    let mutation_hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_hits = mutation_hits.clone();
+    let reset_server = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            accept_hits.fetch_add(1, Ordering::SeqCst);
+            // Drop socket abruptly without sending HTTP response bytes.
+            drop(socket);
+        }
+    });
+    let dir = Scratch::new();
+    let mut cfg = fixture_config(&dir, &shared);
+    cfg.antigravity = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
+    let proxy = Arc::new(Proxy::new(cfg).unwrap());
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.switch_on_server_error = true;
+        for name in ["google-a.json", "google-b.json"] {
+            pool.insert(
+                pool::parse_credentials(name, &json!({"type":"google","access_token":name,"email":"a@example.test"}), false).unwrap(),
+            );
+        }
+    }
+    let server = serve(proxy.app()).await;
+    let reply = Http::new(&server)
+        .request("POST", "/v1internal/mutation")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"op":"charge"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(mutation_hits.load(Ordering::SeqCst), 1, "ambiguous passthrough mutation must never retry or fail over");
+    reset_server.abort();
+
+    // A17: healthy model-specific Claude window (seven_day_sonnet) must not clear an unscoped account cooldown.
+    let now = Utc::now();
+    let mut claude = pool::parse_credentials("claude.json", &json!({"type":"claude","access_token":"tok"}), false).unwrap().pop().unwrap();
+    claude.cooldown = Some(pool::Cooldown::new(now + TimeDelta::hours(2), true, now - TimeDelta::seconds(5)));
+    let mut sonnet_only = capacity_window("seven_day_sonnet", 90.0, Some(now + TimeDelta::days(5)), now);
+    sonnet_only.kind = QuotaWindowKind::Weekly;
+    sonnet_only.unit = QuotaUnit::Percent;
+    sonnet_only.scope_model = Some("sonnet".into());
+    claude.windows = vec![sonnet_only];
+    assert!(
+        !crate::reconcile_probe_cooldowns(&mut claude, now - TimeDelta::seconds(1), now),
+        "model-specific healthy reading must not clear an unscoped cooldown"
+    );
+    assert!(claude.cooldown.is_some());
+    let mut five_hour = capacity_window("five_hour", 90.0, Some(now + TimeDelta::hours(4)), now);
+    five_hour.kind = QuotaWindowKind::Session;
+    five_hour.unit = QuotaUnit::Percent;
+    claude.windows.push(five_hour);
+    assert!(
+        crate::reconcile_probe_cooldowns(&mut claude, now - TimeDelta::seconds(1), now),
+        "unscoped healthy inference window should clear the unscoped cooldown"
+    );
+    assert!(claude.cooldown.is_none());
+
+    // A18: synthetic Google start-window refreshes OAuth on expired-token HTTP 403 and succeeds on replay.
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let start_hits = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/test/google-token",
+                post({
+                    let refreshes = refreshes.clone();
+                    move || async move {
+                        refreshes.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"access_token":"fresh-403","expires_in":3600}))
+                    }
+                }),
+            )
+            .route(
+                GOOGLE_GENERATE_CONTENT,
+                post({
+                    let start_hits = start_hits.clone();
+                    move |headers: HeaderMap| async move {
+                        let token = router::bearer(&headers).unwrap().to_owned();
+                        start_hits.lock().unwrap().push(token.clone());
+                        if token == "fresh-403" {
+                            axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}})).into_response()
+                        } else {
+                            (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                post(|| async {
+                    axum::Json(json!({"buckets":[
+                        {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.95,"resetTime":Utc::now()+TimeDelta::hours(5)}
+                    ]}))
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let creds = json!({"type":"google","access_token":"stale-403","refresh_token":"fixture-refresh","client_id":"fixture",
+        "client_secret":"fixture-secret","project_id":"fixture-project","email":"a@example.test"});
+    fs::write(proxy.config.auth_dir.join("google-403.json"), creds.to_string()).unwrap();
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google-403.json", &creds, false).unwrap());
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-403.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(&*start_hits.lock().unwrap(), &["stale-403", "fresh-403"]);
+
+    // A20: provisional quota cooldown downgrades both verified_reset and quota_verified consistently.
+    let mut google = pool::parse_credentials("g.json", &json!({"type":"google","access_token":"tok"}), false).unwrap().pop().unwrap();
+    let verified_cd = pool::Cooldown::new(now + TimeDelta::hours(1), true, now);
+    let _reader = google.begin_google_quota_read("gemini-flash", Some(verified_cd), None, now);
+    let shorter_burst = pool::Cooldown::burst(now + TimeDelta::seconds(15), now);
+    let provisional = google.quota_limited_until(now, "gemini-flash");
+    assert_eq!(provisional, Some(now + TimeDelta::hours(1)));
+    assert_eq!(verified_cd.with_verified_reset(false).merge(shorter_burst).verified_reset, false);
+}
+
+#[tokio::test]
+async fn astra_a22_a23_a24_a25_a26_403_quota_probe_array_merge_204_inference_and_presend_timeout() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A22: Google 403 QUOTA_EXCEEDED with Retry-After in synthetic start installs scoped cooldown;
+    // failed OAuth refresh (503) takes precedence over original 403 AuthExpired.
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                [("retry-after", "30")],
+                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED"}]}})),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("fixture-project".into()));
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-a.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    let remaining = (proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until - Utc::now()).num_seconds();
+    assert!((20..=35).contains(&remaining), "403 QUOTA_EXCEEDED must install Retry-After cooldown, got {remaining}s");
+
+    let mock = serve(Router::new().route("/test/google-token", post(|| async { StatusCode::SERVICE_UNAVAILABLE })).route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let creds = json!({"type":"google","access_token":"stale-403","refresh_token":"fixture-refresh","client_id":"fixture",
+        "client_secret":"fixture-secret","project_id":"fixture-project","email":"a@example.test"});
+    fs::write(proxy.config.auth_dir.join("google-503.json"), creds.to_string()).unwrap();
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google-503.json", &creds, false).unwrap());
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-503.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    let last_err = proxy.state.read().await.pool.accounts["google-503.json"].last_error.clone().unwrap();
+    assert_eq!(
+        last_err.kind,
+        contracts::providers::AccountErrorKind::UpstreamUnavailable,
+        "transient 503 refresh failure must take precedence over original 403 AuthExpired"
+    );
+
+    // A23: quota probe refreshes OAuth once on Google expired-token HTTP 403 instead of quarantining.
+    let probe_refreshes = Arc::new(AtomicUsize::new(0));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/test/google-token",
+                post({
+                    let probe_refreshes = probe_refreshes.clone();
+                    move || async move {
+                        probe_refreshes.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"access_token":"fresh-probe-403","expires_in":3600}))
+                    }
+                }),
+            )
+            .route(
+                GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                post(|headers: HeaderMap| async move {
+                    if router::bearer(&headers) == Some("fresh-probe-403") {
+                        axum::Json(json!({"buckets":[
+                            {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.9,"resetTime":Utc::now()+TimeDelta::hours(5)}
+                        ]}))
+                        .into_response()
+                    } else {
+                        (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+                        )
+                            .into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let creds = json!({"type":"google","access_token":"stale-probe-403","refresh_token":"fixture-refresh","client_id":"fixture",
+        "client_secret":"fixture-secret","project_id":"fixture-project","email":"a@example.test"});
+    fs::write(proxy.config.auth_dir.join("google-probe-403.json"), creds.to_string()).unwrap();
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google-probe-403.json", &creds, false).unwrap());
+    let account = proxy.state.read().await.pool.accounts["google-probe-403.json"].clone();
+    proxy.refresh_usage(&account).await.unwrap();
+    assert_eq!(probe_refreshes.load(Ordering::SeqCst), 1);
+    assert!(proxy.state.read().await.pool.accounts["google-probe-403.json"].last_error.is_none());
+
+    // A24: Google 429 JSON array with both a 15s burst and a 1h quota reset preserves both deadlines.
+    let now = Utc::now();
+    let headers = HeaderMap::from_iter([(axum::http::HeaderName::from_static("x-ratelimit-reset"), "10800s".parse().unwrap())]);
+    let array_body = json!([
+        {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"},
+            {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"15s"}
+        ]}},
+        {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"3600s"}}
+        ]}}
+    ]);
+    let cd = router::cooldown_at(Lane::Google, &headers, array_body.to_string().as_bytes(), 120, now);
+    assert_eq!(cd.until, now + TimeDelta::hours(1), "1h body quota deadline must survive burst array merge");
+    assert_eq!(cd.burst_until, Some(now + TimeDelta::seconds(15)), "15s burst must also be retained");
+
+    // A25: generation POST returning 204 fails over to peer, while non-inference passthrough 204 stays 204.
+    let mock = serve(
+        Router::new()
+            .route(
+                GOOGLE_GENERATE_CONTENT,
+                post(|headers: HeaderMap| async move {
+                    if router::bearer(&headers) == Some("google-a.json") {
+                        StatusCode::NO_CONTENT.into_response()
+                    } else {
+                        axum::Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"peer"}]}}]}})).into_response()
+                    }
+                }),
+            )
+            .route("/v1internal/delete", post(|| async { StatusCode::NO_CONTENT })),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.policy.preferred_account_id = Some("google-a.json".into());
+    let server = serve(proxy.app()).await;
+    let gen_reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_reply.status(), StatusCode::OK);
+    assert!(gen_reply.text().await.unwrap().contains("peer"));
+    let passthrough_reply = Http::new(&server)
+        .request("POST", "/v1internal/delete")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"id":"1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(passthrough_reply.status(), StatusCode::NO_CONTENT);
+
+    // A26: pre-send credential preparation timeout on a passthrough mutation still allows failover to a healthy peer.
+    let peer_hits = Arc::new(AtomicUsize::new(0));
+    let mock = serve(
+        Router::new()
+            .route(
+                "/test/google-token",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/v1internal/mutation",
+                post({
+                    let peer_hits = peer_hits.clone();
+                    move |headers: HeaderMap| {
+                        let peer_hits = peer_hits.clone();
+                        async move {
+                            assert_eq!(router::bearer(&headers), Some("fresh-peer"));
+                            peer_hits.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::OK
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.first_byte_timeout_secs = 1;
+        pool.policy.switch_on_server_error = true;
+        pool.policy.preferred_account_id = Some("google-slow-refresh.json".into());
+        pool.insert(
+            pool::parse_credentials(
+                "google-slow-refresh.json",
+                &json!({"type":"google","access_token":"expired","refresh_token":"fixture-refresh","client_id":"fixture",
+                    "client_secret":"fixture-secret","expires_at":(Utc::now() - TimeDelta::hours(1)).to_rfc3339(),"email":"a@example.test"}),
+                false,
+            )
+            .unwrap(),
+        );
+        pool.insert(
+            pool::parse_credentials(
+                "google-fast-peer.json",
+                &json!({"type":"google","access_token":"fresh-peer","expires_at":(Utc::now() + TimeDelta::hours(1)).to_rfc3339(),"email":"b@example.test"}),
+                false,
+            )
+            .unwrap(),
+        );
+    }
+    let server = serve(proxy.app()).await;
+    let reply = Http::new(&server)
+        .request("POST", "/v1internal/mutation")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"op":"create"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK, "pre-send credential refresh timeout must allow peer failover");
+    assert_eq!(peer_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn astra_a27_a31_a32_a33_a34_proxy_cas_body_403_quota_no_refresh_503_probe_and_http_429_proof() {
+    use contracts::providers::{
+        AccountErrorKind, OperationStatus, ProviderCommand, ProviderOperation, QuotaCommand, RollingWindowStarterConfig, RoutingCommand,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A27 (proxy side): shared pool config_revision CAS rejects stale cross-family edit.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let proxy = fixture(&dir, &mock);
+    let (rev, router_id) = {
+        let state = proxy.state.read().await;
+        (state.pool.config_revision, state.pool.router_instance_id.clone())
+    };
+    let make_op = |provider_id: &str, expected_revision: Option<i64>, command: ProviderCommand| ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: provider_id.into(),
+        actor: "fixture".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: command.kind_name().into(),
+        command,
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(router_id.clone()),
+        expected_revision,
+        status: OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let op1 = make_op(
+        "claude",
+        Some(rev),
+        ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
+            policy: contracts::providers::RoutingPolicy { strategy: RoundRobin, ..Default::default() },
+        }),
+    );
+    hub_sync::execute(proxy.clone(), &op1).await.unwrap();
+    let op2 = make_op(
+        "antigravity",
+        Some(rev),
+        ProviderCommand::Quota(QuotaCommand::ConfigureRollingStarter {
+            config: RollingWindowStarterConfig { enabled: true, ..Default::default() },
+        }),
+    );
+    let err = hub_sync::execute(proxy.clone(), &op2).await.unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT, "stale cross-family config edit must be rejected by proxy CAS");
+
+    // A31: synthetic Google 403 with body-only quotaResetDelay (no Retry-After header) installs ~90s cooldown, not 120s fallback.
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[
+                    {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","metadata":{"quotaResetDelay":"90s"}}
+                ]}})),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.failover_cooldown_secs = 120;
+        pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("fixture-project".into()));
+    }
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-a.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    let remaining = (proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until - Utc::now()).num_seconds();
+    assert!((80..=95).contains(&remaining), "body-only 403 QUOTA_EXCEEDED must install ~90s cooldown, got {remaining}s");
+
+    // A32: synthetic Google 403 expired-token on an account WITHOUT refresh_token preserves AuthExpired.
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-a.json").unwrap().set_google_project(Some("fixture-project".into()));
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-a.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        proxy.state.read().await.pool.accounts["google-a.json"].last_error.as_ref().unwrap().kind,
+        AccountErrorKind::AuthExpired,
+        "account without refresh token must keep AuthExpired classification"
+    );
+
+    // A33: quota probe returning 403 expired-token + OAuth refresh 503 returns UpstreamUnavailable without falling back to fetchAvailableModels.
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let mock = serve(
+        Router::new()
+            .route("/test/google-token", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route(
+                GOOGLE_RETRIEVE_QUOTA_SUMMARY,
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+                    )
+                }),
+            )
+            .route(
+                GOOGLE_FETCH_AVAILABLE_MODELS,
+                post({
+                    let fallback_hits = fallback_hits.clone();
+                    move || {
+                        let fallback_hits = fallback_hits.clone();
+                        async move {
+                            fallback_hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Access token has expired"}})),
+                            )
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let creds = json!({"type":"google","access_token":"stale-probe","refresh_token":"fixture-refresh","client_id":"fixture",
+        "client_secret":"fixture-secret","project_id":"fixture-project","email":"a@example.test"});
+    fs::write(proxy.config.auth_dir.join("google-a33.json"), creds.to_string()).unwrap();
+    proxy.state.write().await.pool.insert(pool::parse_credentials("google-a33.json", &creds, false).unwrap());
+    let account = proxy.state.read().await.pool.accounts["google-a33.json"].clone();
+    let err = proxy.refresh_usage(&account).await.unwrap_err();
+    assert_eq!(err.kind, AccountErrorKind::UpstreamUnavailable, "503 refresh outage must not be misreported as AuthExpired");
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 0, "must not call fetchAvailableModels with unchanged expired token");
+
+    // A34: real HTTP 429 array with [burst(15s), quota(1h)] preserves verified 1h reset proof and emits x-fleetix-pool-quota.
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("x-ratelimit-reset", "10800s")],
+                axum::Json(json!([
+                    {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"},
+                        {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"15s"}
+                    ]}},
+                    {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","metadata":{"quotaResetDelay":"3600s"}}
+                    ]}}
+                ])),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(reply.headers().contains_key("x-fleetix-pool-quota"), "verified 1h reset in burst+quota array must emit pool quota witness");
+    let cd = proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"];
+    assert!(cd.verified_reset, "1h quota component must stay verified");
+    assert!(cd.burst_until.is_some(), "15s burst component must be retained");
+}
+
+#[tokio::test]
+async fn astra_a36_a40_a41_durable_revision_live_google_403_and_invalid_header_proof() {
+    use contracts::providers::{
+        AccountErrorKind, OperationStatus, ProviderCommand, ProviderOperation, QuotaCommand, RollingWindowStarterConfig, RoutingPolicy,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // A36: config_revision persists across Pool::load restart, no-op reset keeps revision unchanged,
+    // and management HTTP emits X-Routing-Revision + enforces X-Expected-Revision.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let first_proxy = fixture(&dir, &mock);
+    let rev0 = first_proxy.state.read().await.pool.config_revision;
+    assert!(rev0 >= 1_000_000_000_000, "fresh durable config_revision must start at epoch floor, got {rev0}");
+    first_proxy
+        .state
+        .write()
+        .await
+        .pool
+        .set_policy(Some(RoutingPolicy { strategy: RoundRobin, near_reset_wait_secs: 7, ..Default::default() }))
+        .unwrap();
+    assert_eq!(first_proxy.state.read().await.pool.config_revision, rev0 + 1);
+    let state_path = first_proxy.config.state_dir.join("routing-state.json");
+    assert_eq!(fs::metadata(&state_path).unwrap().permissions().mode() & 0o777, 0o600);
+    drop(first_proxy);
+
+    let proxy = fixture(&dir, &mock);
+    assert_eq!(proxy.state.read().await.pool.config_revision, rev0 + 1, "config_revision must survive proxy restart");
+    assert_eq!(proxy.state.read().await.pool.policy.strategy, RoundRobin);
+    assert_eq!(proxy.state.read().await.pool.policy.near_reset_wait_secs, 7);
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
+    let noop_reset = ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "claude".into(),
+        actor: "fixture".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: "quota.reset_rolling_starter".into(),
+        command: ProviderCommand::Quota(QuotaCommand::ResetRollingStarter),
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(router_id),
+        expected_revision: Some(rev0 + 1),
+        status: OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let receipt = hub_sync::execute(proxy.clone(), &noop_reset).await.unwrap();
+    assert_eq!(receipt["revision"], rev0 + 1, "no-op reset receipt must report unchanged revision");
+    assert_eq!(proxy.state.read().await.pool.config_revision, rev0 + 1);
+
+    let server = serve(proxy.clone().app()).await;
+    let stale_put = Http::new(&server)
+        .request("PUT", "/v8/management/routing/policy")
+        .bearer_auth("management-fixture")
+        .header("x-expected-revision", rev0.to_string())
+        .json(&RoutingPolicy { strategy: FillFirst, ..Default::default() })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_put.status(), StatusCode::CONFLICT, "stale X-Expected-Revision must return 409");
+    let ok_put = Http::new(&server)
+        .request("PUT", "/v8/management/routing/policy")
+        .bearer_auth("management-fixture")
+        .header("x-expected-revision", (rev0 + 1).to_string())
+        .json(&RoutingPolicy { strategy: FillFirst, ..Default::default() })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_put.status(), StatusCode::OK);
+    let expected_rev2 = (rev0 + 2).to_string();
+    assert_eq!(ok_put.headers().get("x-routing-revision").and_then(|v| v.to_str().ok()), Some(expected_rev2.as_str()));
+    let get_starter =
+        Http::new(&server).request("GET", "/v8/management/usage/rolling-starter").bearer_auth("management-fixture").send().await.unwrap();
+    assert_eq!(get_starter.status(), StatusCode::OK);
+    assert_eq!(get_starter.headers().get("x-routing-revision").and_then(|v| v.to_str().ok()), Some(expected_rev2.as_str()));
+    let _ = RollingWindowStarterConfig::default();
+
+    // A40 (part 1): ordinary live inference Google 403 QUOTA_EXCEEDED with body-only quotaResetDelay installs ~90s cooldown, not 120s fallback.
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[
+                    {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","metadata":{"quotaResetDelay":"90s"}}
+                ]}})),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.failover_cooldown_secs = 120;
+        pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+    }
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    let remaining = (proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until - Utc::now()).num_seconds();
+    assert!((80..=95).contains(&remaining), "live Google 403 QUOTA_EXCEEDED must install ~90s cooldown, got {remaining}s");
+
+    // A40 (part 2): ordinary live inference Google 403 MODEL_CAPACITY_EXHAUSTED classifies as QuotaExhausted burst (not blocking PermissionDenied).
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[
+                    {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},
+                    {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"15s"}
+                ]}})),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    {
+        let state = proxy.state.read().await;
+        let acct = &state.pool.accounts["google-a.json"];
+        assert_eq!(acct.last_error.as_ref().unwrap().kind, AccountErrorKind::QuotaExhausted);
+        assert!(!acct.quarantined(Utc::now()), "MODEL_CAPACITY_EXHAUSTED 403 must not quarantine account");
+        let cd = acct.scoped_cooldowns["gemini"];
+        assert!(cd.burst_until.is_some(), "MODEL_CAPACITY_EXHAUSTED 403 must install burst cooldown");
+        assert!(cd.quota_until.is_none(), "MODEL_CAPACITY_EXHAUSTED 403 must be burst-only");
+    }
+
+    // A41: HTTP 429 [burst(15s), quota(1h)] with invalid x-ratelimit-reset keeps 1h deadline without emitting x-fleetix-pool-quota.
+    let mock = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("x-ratelimit-reset", "invalid")],
+                axum::Json(json!([
+                    {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"},
+                        {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"15s"}
+                    ]}},
+                    {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
+                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","metadata":{"quotaResetDelay":"3600s"}}
+                    ]}}
+                ])),
+            )
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    proxy.state.write().await.pool.accounts.get_mut("google-b.json").unwrap().disabled = true;
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .request("POST", GOOGLE_GENERATE_CONTENT)
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"gemini-flash"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        !reply.headers().contains_key("x-fleetix-pool-quota"),
+        "invalid x-ratelimit-reset must suppress x-fleetix-pool-quota even when burst marks authoritative_backoff"
+    );
+    let cd = proxy.state.read().await.pool.accounts["google-a.json"].scoped_cooldowns["gemini"];
+    assert!(!cd.verified_reset, "invalid reset header must clear verified_reset");
+    assert_eq!(cd.quota_verified, Some(false), "invalid reset header must clear quota_verified");
+    assert!(cd.burst_until.is_some(), "burst component must still be preserved");
+    let remaining = (cd.until - Utc::now()).num_seconds();
+    assert!((3500..=3610).contains(&remaining), "1h scheduling deadline must be kept, got {remaining}s");
+}
+
+#[tokio::test]
+async fn astra_a44_a45_a48_a49_startup_drift_override_cas_telemetry_noop_and_refresh_403() {
+    use contracts::providers::{OperationStatus, ProviderCommand, ProviderOperation, RoutingCommand};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A44: changing declarative startup routing_config_file bumps config_revision on Pool::load.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let startup_path = dir.join("startup-routing.json");
+    fs::write(&startup_path, json!({"version":1,"routing_policy":{"strategy":"round_robin"}}).to_string()).unwrap();
+    let mut cfg = fixture_config(&dir, &mock);
+    cfg.routing_config_file = Some(startup_path.clone());
+    let pool1 = Pool::load(&cfg).unwrap();
+    let rev1 = pool1.config_revision;
+    assert_eq!(pool1.policy.strategy, RoundRobin);
+    // Unchanged startup config on restart must NOT bump config_revision.
+    let pool2 = Pool::load(&cfg).unwrap();
+    assert_eq!(pool2.config_revision, rev1);
+    // Changing declarative startup config with no runtime override MUST bump config_revision.
+    fs::write(&startup_path, json!({"version":1,"routing_policy":{"strategy":"fill_first"}}).to_string()).unwrap();
+    let pool3 = Pool::load(&cfg).unwrap();
+    assert_eq!(pool3.policy.strategy, FillFirst);
+    assert_eq!(pool3.config_revision, rev1 + 1, "declarative startup config change must advance config_revision");
+
+    // A48: re-submitting identical writable policy with read-only telemetry populated does NOT bump config_revision.
+    let mut pool = pool3;
+    let rev_before_noop = pool.config_revision;
+    let mut with_telemetry = pool.policy.clone();
+    with_telemetry.last_used_account_id = Some("acct-1".into());
+    with_telemetry.last_used_by_lane.insert("google".into(), "acct-1".into());
+    with_telemetry.applied_preferred_by_lane.insert("google".into(), "acct-1".into());
+    pool.set_policy(Some(with_telemetry)).unwrap();
+    assert_eq!(pool.config_revision, rev_before_noop, "read-only telemetry must not turn policy no-op into a revision bump");
+    assert!(pool.policy.last_used_account_id.is_none());
+
+    // A45: override CAS enforced on both collector (hub_sync::execute) and HTTP PUT /routing/preferred-auth.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    let (rev, router_id) = {
+        let state = proxy.state.read().await;
+        (state.pool.config_revision, state.pool.router_instance_id.clone())
+    };
+    let make_op = |expected_revision: Option<i64>, command: ProviderCommand| ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "antigravity".into(),
+        actor: "fixture".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: command.kind_name().into(),
+        command,
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(router_id.clone()),
+        expected_revision,
+        status: OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let stale_set = make_op(
+        Some(rev - 1),
+        ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some("google-a.json".into()), lane: Some("google".into()) }),
+    );
+    assert_eq!(hub_sync::execute(proxy.clone(), &stale_set).await.unwrap_err().0, StatusCode::CONFLICT);
+    let ok_set = make_op(
+        Some(rev),
+        ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some("google-a.json".into()), lane: Some("google".into()) }),
+    );
+    let receipt = hub_sync::execute(proxy.clone(), &ok_set).await.unwrap();
+    assert_eq!(receipt["revision"], rev + 1);
+    let stale_clear = make_op(Some(rev), ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane: "google".into() }));
+    assert_eq!(hub_sync::execute(proxy.clone(), &stale_clear).await.unwrap_err().0, StatusCode::CONFLICT);
+    let server = serve(proxy.clone().app()).await;
+    let http_stale = Http::new(&server)
+        .request("PUT", "/v8/management/routing/preferred-auth")
+        .bearer_auth("management-fixture")
+        .header("x-expected-revision", rev.to_string())
+        .json(&json!({"provider":"google","auth_index":"google-b.json"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_stale.status(), StatusCode::CONFLICT);
+    let http_ok = Http::new(&server)
+        .request("PUT", "/v8/management/routing/preferred-auth")
+        .bearer_auth("management-fixture")
+        .header("x-expected-revision", (rev + 1).to_string())
+        .json(&json!({"provider":"google","auth_index":"google-b.json"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_ok.status(), StatusCode::OK);
+    let expected_rev_str = (rev + 2).to_string();
+    assert_eq!(http_ok.headers().get("x-routing-revision").and_then(|v| v.to_str().ok()), Some(expected_rev_str.as_str()));
+
+    // A49: rolling-window start receiving 401 -> OAuth refresh -> 403 QUOTA_EXCEEDED (90s body-only) installs ~90s cooldown, not 120s fallback.
+    let gen_hits = Arc::new(AtomicUsize::new(0));
+    let mock = serve(
+        Router::new()
+            .route("/test/google-token", post(|| async { axum::Json(json!({"access_token":"refreshed-tok","expires_in":3600})) }))
+            .route(
+                GOOGLE_GENERATE_CONTENT,
+                post({
+                    let gen_hits = gen_hits.clone();
+                    move || {
+                        let gen_hits = gen_hits.clone();
+                        async move {
+                            if gen_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                                (StatusCode::UNAUTHORIZED, axum::Json(json!({"error":{"code":401,"status":"UNAUTHENTICATED"}})))
+                            } else {
+                                (
+                                    StatusCode::FORBIDDEN,
+                                    axum::Json(json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[
+                                        {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","metadata":{"quotaResetDelay":"90s"}}
+                                    ]}})),
+                                )
+                            }
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let creds = json!({"type":"google","access_token":"stale-tok","refresh_token":"fixture-refresh","client_id":"fixture",
+        "client_secret":"fixture-secret","project_id":"fixture-project","email":"a@example.test"});
+    fs::write(proxy.config.auth_dir.join("google-a49.json"), creds.to_string()).unwrap();
+    {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.policy.failover_cooldown_secs = 120;
+        pool.insert(pool::parse_credentials("google-a49.json", &creds, false).unwrap());
+    }
+    let server = serve(proxy.clone().app()).await;
+    let reply = Http::new(&server)
+        .management(
+            "POST",
+            "/v8/management/usage/start-window",
+            Some(json!({"auth_index":"google-a49.json","scope":"gemini","model":"gemini-flash"})),
+        )
+        .await;
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(gen_hits.load(Ordering::SeqCst), 2, "must retry once after OAuth refresh");
+    let remaining = (proxy.state.read().await.pool.accounts["google-a49.json"].scoped_cooldowns["gemini"].until - Utc::now()).num_seconds();
+    assert!((80..=95).contains(&remaining), "401 -> refresh -> 403 QUOTA_EXCEEDED must install ~90s cooldown, got {remaining}s");
+}
+
+#[tokio::test]
+async fn astra_a55_a56_malformed_legacy_overrides_refuse_migration_and_atomic_snapshot() {
+    // A55: malformed or unsupported legacy routing-overrides.json must fail Pool::load without creating routing-state.json.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let cfg = fixture_config(&dir, &mock);
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let overrides_path = cfg.state_dir.join("routing-overrides.json");
+    let state_path = cfg.state_dir.join("routing-state.json");
+    fs::write(&overrides_path, b"{not valid json").unwrap();
+    assert!(Pool::load(&cfg).is_err(), "malformed legacy overrides must fail migration");
+    assert!(!state_path.exists(), "failed migration must not publish routing-state.json");
+
+    fs::write(&overrides_path, json!({"version": 99, "preferred": {"google": "a.json"}}).to_string()).unwrap();
+    assert!(Pool::load(&cfg).is_err(), "unsupported legacy overrides version must fail migration");
+    assert!(!state_path.exists(), "failed migration must not publish routing-state.json");
+
+    // A64: dangling symlink at legacy routing-overrides.json must fail migration rather than migrating empty overrides.
+    fs::remove_file(&overrides_path).unwrap();
+    std::os::unix::fs::symlink(dir.join("missing-overrides-target.json"), &overrides_path).unwrap();
+    assert!(Pool::load(&cfg).is_err(), "A64: dangling legacy symlink must fail migration");
+    assert!(!state_path.exists(), "A64: dangling legacy symlink must not publish routing-state.json");
+    fs::remove_file(&overrides_path).unwrap();
+
+    fs::write(&overrides_path, json!({"version": 1, "preferred": {"google": "google-a.json"}}).to_string()).unwrap();
+    let migrated = Pool::load(&cfg).unwrap();
+    assert_eq!(migrated.overrides.get(&Lane::Google).map(String::as_str), Some("google-a.json"));
+    assert!(state_path.is_file(), "valid migration must publish routing-state.json");
+
+    // A56 + A63: GET /v8/management/routing/snapshot and GET /v8/management/usage/windows emit coherent X-Routing-Revision.
+    let proxy = Arc::new(Proxy::new(cfg).unwrap());
+    let server = serve(proxy.clone().app()).await;
+    let reply =
+        Http::new(&server).request("GET", "/v8/management/routing/snapshot").bearer_auth("management-fixture").send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let hdr_rev: i64 = reply.headers().get("x-routing-revision").unwrap().to_str().unwrap().parse().unwrap();
+    let body: Value = reply.json().await.unwrap();
+    assert_eq!(body["revision"].as_i64(), Some(hdr_rev));
+    assert!(body["policy"].is_object());
+    assert!(body["rolling_starter"].is_object());
+    let windows = Http::new(&server).request("GET", "/v8/management/usage/windows").bearer_auth("management-fixture").send().await.unwrap();
+    assert_eq!(windows.status(), StatusCode::OK);
+    assert_eq!(
+        windows.headers().get("x-routing-revision").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<i64>().ok()),
+        Some(hdr_rev),
+        "A63: /usage/windows must emit X-Routing-Revision"
+    );
+}
+
+#[tokio::test]
+async fn astra_a125_a129_a130_multi_account_edit_higher_tier_sweep_and_unknown_routing_lane() {
+    use axum::Json;
+    use contracts::providers::{
+        QuotaStatus, QuotaUnit, QuotaWindowKind, ResetCadence, RollingTouchMode, RollingWindowStarterConfig, RouteStrategy,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    // A130: unknown override lane in durable routing-state.json must fail Pool::load and leave the file untouched.
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let cfg = fixture_config(&dir, &mock);
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let state_path = cfg.state_dir.join("routing-state.json");
+    let raw_state = json!({
+        "version": 1,
+        "revision": 7,
+        "overrides": {"bogus_lane": "a.json"},
+        "effective_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    })
+    .to_string();
+    fs::write(&state_path, &raw_state).unwrap();
+    assert!(Pool::load(&cfg).is_err(), "A130: unknown override lane in routing-state.json must error");
+    assert_eq!(
+        fs::read_to_string(&state_path).unwrap(),
+        raw_state,
+        "A130: failed load must leave original routing-state.json untouched on disk"
+    );
+    fs::remove_file(&state_path).unwrap();
+
+    // A125: multi-account credential file `keys.json` rejects bare `name` edits with 409 and edits `#2` via `account_id`.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let upstream = serve(Router::new().route(
+        GOOGLE_GENERATE_CONTENT,
+        post(move || {
+            let hits = hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, Json(json!({"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1}}})))
+            }
+        }),
+    ))
+    .await;
+    let proxy = fixture(&dir, &upstream);
+    let keys_file = json!({
+        "type": "claude",
+        "api_key": {
+            "base_url": upstream.0.as_str(),
+            "keys": [
+                {"api_key": "sk-key-1", "label": "k1"},
+                {"api_key": "sk-key-2", "label": "k2"}
+            ]
+        }
+    });
+    fs::write(proxy.config.auth_dir.join("keys.json"), keys_file.to_string()).unwrap();
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.insert(pool::parse_credentials("keys.json", &keys_file, false).unwrap());
+    }
+    let server = serve(proxy.clone().app()).await;
+    let http = Http::new(&server);
+    let ambiguous = http.management("PATCH", "/v8/management/credentials/fields", Some(json!({"name": "keys.json", "plan": "pro"}))).await;
+    assert_eq!(ambiguous.status(), StatusCode::CONFLICT, "A125: bare multi-account filename must return 409");
+    let targeted = http
+        .management(
+            "PATCH",
+            "/v8/management/credentials/fields",
+            Some(json!({"account_id": "keys.json#2", "name": "keys.json", "plan": "max", "tier_multiplier": 5.0})),
+        )
+        .await;
+    assert_eq!(targeted.status(), StatusCode::OK, "A125: explicit account_id must target keys.json#2");
+    {
+        let state = proxy.state.read().await;
+        assert_eq!(state.pool.accounts["keys.json#1"].plan.as_deref(), None, "A125: keys.json#1 must stay untouched");
+        assert_eq!(state.pool.accounts["keys.json#2"].plan.as_deref(), Some("max"));
+        assert_eq!(state.pool.accounts["keys.json#2"].tier_rank(), 5.0);
+    }
+
+    // A129: automatic synthetic sweep respects `touch_higher_tiers = false` under `tier_ascending`.
+    let now = Utc::now();
+    let pro_cred = json!({"type":"google","access_token":"tok-pro","project_id":"proj-pro","plan":"pro","tier_multiplier":1.0});
+    let ultra_cred = json!({"type":"google","access_token":"tok-ultra","project_id":"proj-ultra","plan":"ultra","tier_multiplier":20.0});
+    let mut pro = pool::parse_credentials("pro.json", &pro_cred, false).unwrap().pop().unwrap();
+    let mut ultra = pool::parse_credentials("ultra.json", &ultra_cred, false).unwrap().pop().unwrap();
+    pro.windows = vec![QuotaWindow {
+        window_key: "gemini-5h".into(),
+        label: "Gemini".into(),
+        kind: QuotaWindowKind::Session,
+        unit: QuotaUnit::Percent,
+        used_percent: Some(10.0),
+        remaining_percent: Some(90.0),
+        used_amount: None,
+        limit_amount: None,
+        currency: None,
+        resets_at: Some(now + TimeDelta::hours(4)),
+        window_duration_mins: Some(300),
+        cadence: ResetCadence::RollingOnUse,
+        scope_model: Some("gemini-3.1-flash-lite".into()),
+        status: QuotaStatus::default(),
+        observation_state: QuotaObservationState::Measured,
+        observed_at: Some(now),
+        stale: false,
+        error_reason: None,
+    }];
+    ultra.windows = vec![QuotaWindow {
+        window_key: "gemini-5h".into(),
+        label: "Gemini".into(),
+        kind: QuotaWindowKind::Session,
+        unit: QuotaUnit::Percent,
+        used_percent: Some(0.0),
+        remaining_percent: Some(100.0),
+        used_amount: None,
+        limit_amount: None,
+        currency: None,
+        resets_at: None,
+        window_duration_mins: Some(300),
+        cadence: ResetCadence::RollingOnUse,
+        scope_model: Some("gemini-3.1-flash-lite".into()),
+        status: QuotaStatus::default(),
+        observation_state: QuotaObservationState::Measured,
+        observed_at: Some(now),
+        stale: false,
+        error_reason: None,
+    }];
+    {
+        let mut state = proxy.state.write().await;
+        state.pool.policy.strategy = RouteStrategy::TierAscending;
+        state.pool.rolling_starter = RollingWindowStarterConfig {
+            enabled: true,
+            mode: RollingTouchMode::Synthetic,
+            lanes: vec!["google".into()],
+            scopes: vec!["gemini".into()],
+            touch_higher_tiers: false,
+            ..Default::default()
+        };
+        state.pool.insert(vec![pro, ultra]);
+    }
+    let blocked = serde_json::to_value(management::sweep_rolling_windows(&proxy, false, Some("google")).await).unwrap();
+    assert_eq!(blocked["attempted"], 0, "A129: automatic synthetic sweep must skip higher-tier Ultra when touch_higher_tiers=false");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    proxy.state.write().await.pool.rolling_starter.touch_higher_tiers = true;
+    let allowed = serde_json::to_value(management::sweep_rolling_windows(&proxy, false, Some("google")).await).unwrap();
+    assert_eq!(allowed["attempted"], 1, "A129: enabling touch_higher_tiers allows automatic sweep to touch Ultra");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn astra_a134_a143_a145_a146_a147_router_fence_delete_precondition_alias_conflict_unresolved_pref_and_instance_id() {
+    use contracts::providers::{
+        ObservedPolicyField, OperationStatus, ProviderCommand, ProviderOperation, QuotaCommand, RollingWindowStarterConfig, RouteStrategy,
+        RoutingCommand,
+    };
+
+    // A147: Two independent state directories generate distinct persisted `router_instance_id`s.
+    let dir_a = Scratch::new();
+    let dir_b = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let proxy_a = Arc::new(Proxy::new(fixture_config(&dir_a, &mock)).unwrap());
+    let proxy_b = Arc::new(Proxy::new(fixture_config(&dir_b, &mock)).unwrap());
+    let id_a = proxy_a.state.read().await.pool.router_instance_id.clone();
+    let id_b = proxy_b.state.read().await.pool.router_instance_id.clone();
+    assert!(id_a.starts_with("fleetix-proxy:"), "A147: instance id must carry fleetix-proxy: prefix, got {id_a}");
+    assert_ne!(id_a, id_b, "A147: independent state dirs must not share one router identity");
+    // Reloading state dir A preserves its persisted `router_instance_id`!
+    let reloaded_a = pool::Pool::load(&fixture_config(&dir_a, &mock)).unwrap();
+    assert_eq!(reloaded_a.router_instance_id, id_a, "A147: router_instance_id must persist across restart");
+
+    // A134: `hub_sync::execute` fences against mismatched `target_router_id` BEFORE mutating pool.
+    let rev_before = proxy_a.state.read().await.pool.config_revision;
+    let mismatched_op = ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "claude".into(),
+        actor: "fixture".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: "routing.reset_route_policy".into(),
+        command: ProviderCommand::Routing(RoutingCommand::ResetRoutePolicy),
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(id_b.clone()),
+        expected_revision: None,
+        status: OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let err =
+        hub_sync::execute(proxy_a.clone(), &mismatched_op).await.expect_err("A134: wrong target_router_id must reject before mutation");
+    assert_eq!(err.0, StatusCode::CONFLICT, "A134: wrong target_router_id must fail with 409 conflict");
+    assert_eq!(proxy_a.state.read().await.pool.config_revision, rev_before, "A134: mismatched op must not mutate config_revision");
+
+    // A143: Receiver-side `DELETE /credentials?name=...&expected_account_id=...` checks identity under
+    // mutation lock and rejects 409 when a second account shares the file!
+    let shared_path = proxy_a.config.auth_dir.join("shared.json");
+    let shared_raw = json!({
+        "type": "claude",
+        "api_key": {
+            "base_url": mock.0.as_str(),
+            "keys": [
+                {"api_key": "sk-key-1", "label": "k1"},
+                {"api_key": "sk-key-2", "label": "k2"}
+            ]
+        }
+    });
+    config::write_private(&shared_path, &serde_json::to_vec(&shared_raw).unwrap(), true).unwrap();
+    {
+        let mut state = proxy_a.state.write().await;
+        let parsed = pool::parse_credentials("shared.json", &shared_raw, false).unwrap();
+        state.pool.insert(parsed);
+    }
+    let server = serve(proxy_a.clone().app()).await;
+    let http = Http::new(&server);
+    let conflict_del =
+        http.management("DELETE", "/v8/management/credentials?name=shared.json&expected_account_id=shared.json%231", None).await;
+    assert_eq!(conflict_del.status(), StatusCode::CONFLICT, "A143: shared file DELETE with expected_account_id must reject 409");
+    assert!(shared_path.exists(), "A143: rejected DELETE must preserve file on disk");
+    assert!(proxy_a.state.read().await.pool.accounts.contains_key("shared.json#1"));
+    assert!(proxy_a.state.read().await.pool.accounts.contains_key("shared.json#2"));
+    // Remove #2 from pool so only #1 remains; mismatched expected_account_id still rejects 409, matching succeeds 200.
+    proxy_a.state.write().await.pool.accounts.remove("shared.json#2");
+    let wrong_del = http.management("DELETE", "/v8/management/credentials?name=shared.json&expected_account_id=other.json", None).await;
+    assert_eq!(wrong_del.status(), StatusCode::CONFLICT, "A143: wrong expected_account_id must reject 409");
+    let ok_del = http.management("DELETE", "/v8/management/credentials?name=shared.json&expected_account_id=shared.json%231", None).await;
+    assert_eq!(ok_del.status(), StatusCode::OK, "A143: sole matching expected_account_id must delete cleanly");
+
+    // A145: Conflicting duplicate canonical lane aliases (`google` + `gemini`) fail without modifying file!
+    let dir_c = Scratch::new();
+    let cfg_c = fixture_config(&dir_c, &mock);
+    let state_path = cfg_c.state_dir.join("routing-state.json");
+    let conflict_bytes = br#"{"version":1,"revision":3,"overrides":{"google":"a.json","gemini":"b.json"}}"#;
+    config::write_private(&state_path, conflict_bytes, true).unwrap();
+    assert!(pool::Pool::load(&cfg_c).is_err(), "A145: conflicting canonical lane aliases in routing-state.json must fail");
+    assert_eq!(fs::read(&state_path).unwrap(), conflict_bytes, "A145: conflicting routing-state.json must remain byte-for-byte unchanged");
+
+    let dir_d = Scratch::new();
+    let cfg_d = fixture_config(&dir_d, &mock);
+    let legacy_path = cfg_d.state_dir.join("routing-overrides.json");
+    let legacy_bytes = br#"{"google":"a.json","gemini":"b.json"}"#;
+    config::write_private(&legacy_path, legacy_bytes, true).unwrap();
+    assert!(pool::Pool::load(&cfg_d).is_err(), "A145: conflicting canonical lane aliases in legacy routing-overrides.json must fail");
+    assert_eq!(fs::read(&legacy_path).unwrap(), legacy_bytes, "A145: conflicting legacy file must remain byte-for-byte unchanged");
+
+    // A146: Configured `policy.preferred_account_id` whose credential was removed MUST withhold full
+    // policy verification while preserving certified rolling starter and omitting `"policy"` in receipts!
+    {
+        let mut state = proxy_a.state.write().await;
+        state
+            .pool
+            .set_policy(Some(contracts::providers::RoutingPolicy {
+                strategy: RouteStrategy::FillFirst,
+                preferred_account_id: Some("removed-cred.json".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+        state.pool.set_rolling_starter(Some(RollingWindowStarterConfig { enabled: true, ..Default::default() })).unwrap();
+    }
+    let batches = hub_sync::observations(&proxy_a, "atlas", "can").await;
+    let claude_batch = batches.iter().find(|b| b.provider_id == "claude").unwrap();
+    assert_eq!(claude_batch.router_id.as_deref(), Some(id_a.as_str()), "A147: observations emit persisted router_instance_id");
+    let rs = claude_batch.routing_status.as_ref().unwrap();
+    assert_eq!(rs.policy_revision, None, "A146: unresolved preferred_account_id must withhold policy_revision");
+    assert!(!rs.policy_verified(), "A146: unresolved preferred_account_id must NOT report policy_verified");
+    let fields = rs.observed_policy_fields.as_ref().expect("A146: must emit partial observed_policy_fields");
+    assert!(!fields.contains(&ObservedPolicyField::PreferredAccountId), "A146: unresolved preferred_account_id must be excluded");
+    assert!(fields.contains(&ObservedPolicyField::Strategy));
+    assert!(rs.rolling_starter_verified(), "A146: rolling_starter remains independently certified");
+
+    let starter_op = ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "claude".into(),
+        actor: "fixture".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: "quota.configure_rolling_starter".into(),
+        command: ProviderCommand::Quota(QuotaCommand::ConfigureRollingStarter {
+            config: RollingWindowStarterConfig { enabled: true, stagger_mins: 5, ..Default::default() },
+        }),
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(id_a.clone()),
+        expected_revision: None,
+        status: OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let body = hub_sync::execute(proxy_a.clone(), &starter_op).await.unwrap();
+    assert!(body.get("policy").is_none(), "A146: receipt must omit `policy` when configured preferred_account_id is unresolved");
+    assert_eq!(body["config"]["stagger_mins"], 5, "A146: receipt still returns verified `config`");
+}
+
+#[tokio::test]
+async fn astra_a158_a160_renew_expected_account_id_and_window_start_error_rules() {
+    use futures_util::stream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let stalled_403_hits = Arc::new(AtomicUsize::new(0));
+    let unauth_401_hits = Arc::new(AtomicUsize::new(0));
+    let refresh_other_hits = Arc::new(AtomicUsize::new(0));
+    let s403 = stalled_403_hits.clone();
+    let u401 = unauth_401_hits.clone();
+    let roth = refresh_other_hits.clone();
+
+    // A158: POST /v8/management/credentials/refresh with `expected_account_id` rejects 409 when the
+    // file is shared across multiple accounts or owned by a different account ID.
+    let mock = serve(
+        Router::new()
+            .route(
+                "/v1internal:generateContent",
+                post(move || {
+                    let s403 = s403.clone();
+                    async move {
+                        s403.fetch_add(1, Ordering::SeqCst);
+                        // Stalled 403 body: stream yields an error after headers so `prefix.complete == false` and body is empty.
+                        let failing_stream =
+                            stream::once(async { Err::<axum::body::Bytes, std::io::Error>(std::io::Error::other("stalled")) });
+                        axum::response::Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .body(axum::body::Body::from_stream(failing_stream))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/v1internal:generateContent-401",
+                post(move || {
+                    let u401 = u401.clone();
+                    async move {
+                        u401.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({"error": {"code": 401, "status": "UNAUTHENTICATED", "message": "expired token"}})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/test/google-token",
+                post(move || {
+                    let roth = roth.clone();
+                    async move {
+                        roth.fetch_add(1, Ordering::SeqCst);
+                        // 400 `invalid_request` classifies as OAuthRefresh `AccountErrorKind::Other`.
+                        (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "invalid_request"})))
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let dir = Scratch::new();
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    let shared_path = proxy.config.auth_dir.join("shared.json");
+    fs::write(&shared_path, "{}").unwrap();
+    {
+        let mut state = proxy.state.write().await;
+        let base_a = state.pool.accounts["a.json"].clone();
+        let mut s1 = base_a.clone();
+        s1.id = "shared.json#1".into();
+        s1.name = "shared.json".into();
+        let mut s2 = base_a;
+        s2.id = "shared.json#2".into();
+        s2.name = "shared.json".into();
+        state.pool.accounts.insert(s1.id.clone(), s1);
+        state.pool.accounts.insert(s2.id.clone(), s2);
+    }
+    let server = serve(proxy.clone().app()).await;
+    let http = Http::new(&server);
+    let shared_renew = http
+        .management(
+            "POST",
+            "/v8/management/credentials/refresh",
+            Some(json!({"name": "shared.json", "expected_account_id": "shared.json#1"})),
+        )
+        .await;
+    assert_eq!(shared_renew.status(), StatusCode::CONFLICT, "A158: shared file renewal with expected_account_id must reject 409");
+    proxy.state.write().await.pool.accounts.remove("shared.json#2");
+    let wrong_renew = http
+        .management("POST", "/v8/management/credentials/refresh", Some(json!({"name": "shared.json", "expected_account_id": "other.json"})))
+        .await;
+    assert_eq!(wrong_renew.status(), StatusCode::CONFLICT, "A158: wrong expected_account_id on renewal must reject 409");
+    // A158 + A167 + A177: contradictory, null, or malformed selectors reject 400 without broadening renewal.
+    for bad_body in [
+        json!({"all": true, "expected_account_id": "a.json"}),
+        json!({"name": "a.json", "all": true}),
+        json!({"name": "", "all": true}),
+        json!({"name": null, "all": true}),
+        json!({"name": 123, "all": true}),
+        json!({"name": "shared.json", "expected_account_id": ""}),
+        json!({"name": "shared.json", "expected_account_id": null}),
+        json!({"name": "shared.json", "expected_account_id": 42}),
+        json!({"name": "shared.json", "all": null}),
+        json!({"all": "true"}),
+        json!({}),
+    ] {
+        let resp = http.management("POST", "/v8/management/credentials/refresh", Some(bad_body.clone())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "A158/A167/A177: malformed/null selector {bad_body} must reject 400");
+    }
+
+    // R20: `hub_sync::execute` must reject unbound (`target_router_id: None`) operations like `SweepRollingStarts`.
+    let unbound_sweep = contracts::providers::ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "claude".into(),
+        actor: "operator".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: "quota.sweep_rolling_starts".into(),
+        command: contracts::providers::ProviderCommand::Quota(contracts::providers::QuotaCommand::SweepRollingStarts),
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: None,
+        expected_revision: None,
+        status: contracts::providers::OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let unbound_res = hub_sync::execute(proxy.clone(), &unbound_sweep).await;
+    assert_eq!(unbound_res.unwrap_err().0, StatusCode::CONFLICT, "R20: hub_sync::execute must reject unbound operations with 409");
+
+    // A160 (part 1): `run_window_start` hitting a stalled empty Google 403 must NOT classify as blocking `PermissionDenied`.
+    let g_acct = proxy.state.read().await.pool.accounts["google-a.json"].clone();
+    let g_url = mock.0.join("/v1internal:generateContent").unwrap();
+    let g_err = router::run_window_start(proxy.clone(), &g_acct, "gemini-3.1-pro-high", |_| proxy.http.post(g_url.clone())).await;
+    assert!(g_err.is_err());
+    assert_eq!(stalled_403_hits.load(Ordering::SeqCst), 1, "mock stalled 403 endpoint must be reached");
+    let g_last_err = proxy.state.read().await.pool.accounts["google-a.json"].last_error.clone();
+    assert!(
+        g_last_err.as_ref().is_none_or(|e| e.kind != contracts::providers::AccountErrorKind::PermissionDenied),
+        "A160: stalled empty Google 403 in run_window_start must NOT record blocking PermissionDenied, got {g_last_err:?}"
+    );
+
+    // A160 (part 2): `run_window_start` hitting 401 + OAuthRefresh `Other` must preserve `AuthExpired` (not `Other`).
+    let g_b = {
+        let mut state = proxy.state.write().await;
+        let acct = state.pool.accounts.get_mut("google-b.json").unwrap();
+        acct.refresh = Some("refresh-tok".into());
+        acct.google_client = Some("fixture-client".into());
+        acct.google_secret = Some("fixture-secret".into());
+        acct.last_error = None;
+        acct.clone()
+    };
+    let u401_url = mock.0.join("/v1internal:generateContent-401").unwrap();
+    let c_err = router::run_window_start(proxy.clone(), &g_b, "gemini-3.1-pro-high", |_| proxy.http.post(u401_url.clone())).await;
+    assert!(c_err.is_err());
+    assert_eq!(unauth_401_hits.load(Ordering::SeqCst), 1, "mock 401 endpoint must be reached");
+    assert_eq!(refresh_other_hits.load(Ordering::SeqCst), 1, "mock OAuth refresh Other endpoint must be reached");
+    let gb_last_err = proxy.state.read().await.pool.accounts["google-b.json"].last_error.clone().expect("expected recorded auth error");
+    assert_eq!(
+        gb_last_err.kind,
+        contracts::providers::AccountErrorKind::AuthExpired,
+        "A160: OAuthRefresh Other must NOT hide upstream 401 AuthExpired in run_window_start, got {gb_last_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn astra_r25_a197_unresolvable_policy_receipt_emits_explicit_marker() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let proxy = google_routing_fixture(&dir, &mock).await;
+    let router_id = proxy.state.read().await.pool.router_instance_id.clone();
+    {
+        let mut state = proxy.state.write().await;
+        // Commit a real policy preferring `google-a.json`, then evict that account from the live
+        // pool without changing `config_revision` so `hub_policy(pool)` cannot resolve its Hub ID.
+        let mut policy = state.pool.policy.writable();
+        policy.preferred_account_id = Some("google-a.json".into());
+        let overrides = state.pool.overrides.clone();
+        state.pool.commit_overrides_and_policy(overrides, Some(policy)).unwrap();
+        state.pool.accounts.remove("google-a.json");
+    }
+    let op = contracts::providers::ProviderOperation {
+        id: Uuid::new_v4(),
+        provider_id: "claude".into(),
+        actor: "operator".into(),
+        idempotency_key: Uuid::new_v4().to_string(),
+        command_kind: "routing.set_pool_override".into(),
+        command: contracts::providers::ProviderCommand::Routing(contracts::providers::RoutingCommand::SetPoolOverride {
+            account_id: None,
+            lane: None,
+        }),
+        target_account_id: None,
+        target_host: None,
+        target_user: None,
+        target_router_id: Some(router_id),
+        expected_revision: None,
+        status: contracts::providers::OperationStatus::Dispatched,
+        receipt: None,
+        error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let receipt = hub_sync::execute(proxy.clone(), &op).await.expect("family clear should succeed");
+    assert!(receipt.get("policy").is_none(), "A197: unresolvable policy must omit `policy` from receipt, got {receipt}");
+    assert_eq!(
+        receipt.get("unresolvable_policy_fields"),
+        Some(&json!(["preferred_account_id"])),
+        "A197: receipt must explicitly report unresolvable preferred_account_id"
+    );
+    assert!(receipt.get("rolling_starter").is_some(), "A197: receipt must still include rolling_starter");
+    assert!(receipt.get("revision").and_then(Value::as_i64).is_some(), "A197: receipt must include revision");
+    assert_eq!(
+        proxy.state.read().await.pool.policy.preferred_account_id.as_deref(),
+        Some("google-a.json"),
+        "A197: evicted unknown account preference must remain intact on proxy"
+    );
+}
+
+#[test]
+fn r55_11_legacy_model_scoped_window_does_not_block_unrelated_models() {
+    use contracts::providers::{QuotaUnit, QuotaWindowKind, ResetCadence};
+
+    let now = Utc::now();
+    let mut a =
+        pool::parse_credentials("legacy-a.json", &json!({"type": "google", "access_token": "fixture"}), false).unwrap().pop().unwrap();
+    let legacy_a = QuotaWindow {
+        window_key: "weekly".into(),
+        label: "Legacy A".into(),
+        kind: QuotaWindowKind::ModelScoped,
+        unit: QuotaUnit::Percent,
+        used_percent: Some(100.0),
+        remaining_percent: Some(0.0),
+        used_amount: None,
+        limit_amount: None,
+        currency: None,
+        resets_at: Some(now + chrono::TimeDelta::hours(6)),
+        window_duration_mins: Some(10080),
+        cadence: ResetCadence::Fixed,
+        scope_model: None,
+        status: QuotaStatus::Rejected,
+        observation_state: QuotaObservationState::Measured,
+        observed_at: Some(now),
+        stale: false,
+        error_reason: None,
+    };
+    assert!(pool::window_applies_to_model(&legacy_a, "legacy a"), "R55.11: legacy ModelScoped window applies to its own label");
+    assert!(!pool::window_applies_to_model(&legacy_a, "legacy b"), "R55.11: legacy ModelScoped window must NOT apply to unrelated model");
+    a.windows = vec![legacy_a];
+    assert!(a.quota_limited_until(now, "legacy a").is_some(), "R55.11: exhausted legacy ModelScoped window still blocks its own model");
+    assert!(
+        a.quota_limited_until(now, "legacy b").is_none(),
+        "R55.11: exhausted legacy ModelScoped window must NOT block unrelated model B"
+    );
+
+    // R56.10 (part 1): `model_eligibility_summary` with no model list and one exhausted label-only
+    // `ModelScoped` window must enumerate its effective scope and report exhausted (eligible == 0),
+    // NOT fall back to `Model("")` with nominal 100% capacity!
+    let mut pool = Pool::default();
+    pool.insert(vec![a]);
+    let summary = pool.model_eligibility_summary(Lane::Google, None, now);
+    assert_eq!(
+        summary["eligible_accounts"],
+        json!(0),
+        "R56.10: exhausted label-only ModelScoped window must make account ineligible in summary, got {summary}"
+    );
+    assert_eq!(summary["available_capacity_units"], json!(0.0));
+
+    // R56.10 (part 2): a `ModelScoped` window with `window_key = "gemini-5h"` and BOTH `scope_model`
+    // and `label` blank must be rejected by `QuotaTarget::GoogleGemini` just like concrete model lookup!
+    let blank_gemini = QuotaWindow {
+        window_key: "gemini-5h".into(),
+        label: " \t".into(),
+        kind: QuotaWindowKind::ModelScoped,
+        unit: QuotaUnit::Percent,
+        used_percent: Some(100.0),
+        remaining_percent: Some(0.0),
+        used_amount: None,
+        limit_amount: None,
+        currency: None,
+        resets_at: Some(now + chrono::TimeDelta::hours(2)),
+        window_duration_mins: Some(300),
+        cadence: ResetCadence::Fixed,
+        scope_model: None,
+        status: QuotaStatus::Rejected,
+        observation_state: QuotaObservationState::Measured,
+        observed_at: Some(now),
+        stale: false,
+        error_reason: None,
+    };
+    assert!(!pool::window_applies_to_model(&blank_gemini, "gemini-2.5-pro"));
+    assert!(
+        !pool::window_applies_to_google_gemini(&blank_gemini),
+        "R56.10: blank-scope blank-label ModelScoped gemini-5h must not match GoogleGemini"
+    );
+
+    // R57.5: native `Account::quota` must emit `scoped: false, scope_model: null` for a `Session`
+    // window with whitespace-only `scope_model` so collectors never turn it into a label-scoped key!
+    let mut ws_acct =
+        pool::parse_credentials("ws.json", &json!({"type": "google", "access_token": "fixture"}), false).unwrap().pop().unwrap();
+    ws_acct.windows = vec![QuotaWindow {
+        window_key: "five_hour".into(),
+        label: "5h".into(),
+        kind: QuotaWindowKind::Session,
+        unit: QuotaUnit::Percent,
+        used_percent: Some(10.0),
+        remaining_percent: Some(90.0),
+        used_amount: None,
+        limit_amount: None,
+        currency: None,
+        resets_at: Some(now + chrono::TimeDelta::hours(2)),
+        window_duration_mins: Some(300),
+        cadence: ResetCadence::RollingOnUse,
+        scope_model: Some(" ".into()),
+        status: QuotaStatus::Allowed,
+        observation_state: QuotaObservationState::Measured,
+        observed_at: Some(now),
+        stale: false,
+        error_reason: None,
+    }];
+    let ws_json = ws_acct.quota(&Pool::default());
+    assert_eq!(ws_json["windows"][0]["scoped"], json!(false), "R57.5: whitespace scope_model on Session must serialize scoped=false");
+    assert_eq!(ws_json["windows"][0]["scope_model"], Value::Null, "R57.5: whitespace scope_model must serialize as null");
+
+    // R57.8: Two label-only concrete `weekly` windows (`gemini-2.5-pro` exhausted, `gemini-2.5-flash`
+    // healthy at 80%) on an account with no `models` list MUST remain distinct in Google lane summary
+    // (eligible == 1, available == 0.8), while a shared Google `"gemini"` cooldown blocks both!
+    let mut g_acct =
+        pool::parse_credentials("g57.json", &json!({"type": "google", "access_token": "fixture"}), false).unwrap().pop().unwrap();
+    g_acct.windows = vec![
+        QuotaWindow {
+            window_key: "weekly".into(),
+            label: "gemini-2.5-pro".into(),
+            kind: QuotaWindowKind::ModelScoped,
+            unit: QuotaUnit::Percent,
+            used_percent: Some(100.0),
+            remaining_percent: Some(0.0),
+            used_amount: None,
+            limit_amount: None,
+            currency: None,
+            resets_at: Some(now + chrono::TimeDelta::hours(6)),
+            window_duration_mins: Some(10080),
+            cadence: ResetCadence::Fixed,
+            scope_model: None,
+            status: QuotaStatus::Rejected,
+            observation_state: QuotaObservationState::Measured,
+            observed_at: Some(now),
+            stale: false,
+            error_reason: None,
+        },
+        QuotaWindow {
+            window_key: "weekly".into(),
+            label: "gemini-2.5-flash".into(),
+            kind: QuotaWindowKind::ModelScoped,
+            unit: QuotaUnit::Percent,
+            used_percent: Some(20.0),
+            remaining_percent: Some(80.0),
+            used_amount: None,
+            limit_amount: None,
+            currency: None,
+            resets_at: Some(now + chrono::TimeDelta::hours(6)),
+            window_duration_mins: Some(10080),
+            cadence: ResetCadence::Fixed,
+            scope_model: None,
+            status: QuotaStatus::Allowed,
+            observation_state: QuotaObservationState::Measured,
+            observed_at: Some(now),
+            stale: false,
+            error_reason: None,
+        },
+    ];
+    let mut g_pool = Pool::default();
+    g_pool.insert(vec![g_acct]);
+    let g_sum = g_pool.model_eligibility_summary(Lane::Google, None, now);
+    assert_eq!(g_sum["eligible_accounts"], json!(1), "R57.8: healthy Flash window must keep account eligible, got {g_sum}");
+    assert!((g_sum["available_capacity_units"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+    g_pool
+        .accounts
+        .get_mut("g57.json")
+        .unwrap()
+        .scoped_cooldowns
+        .insert("gemini".into(), pool::Cooldown::new(now + chrono::TimeDelta::minutes(10), true, now));
+    let g_cd = g_pool.model_eligibility_summary(Lane::Google, None, now);
+    assert_eq!(g_cd["eligible_accounts"], json!(0), "R57.8: shared gemini cooldown must still block both concrete models");
 }

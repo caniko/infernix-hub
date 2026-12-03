@@ -63,6 +63,7 @@ pub(super) fn account(provider: &ProviderDescriptor, id: &str, label: &str) -> M
         provider_id: provider.id.clone(),
         source_account_id: id.into(),
         lane: None,
+        lane_observed: false,
         display_name: label.into(),
         email: None,
         masked_email: None,
@@ -80,6 +81,7 @@ pub(super) fn account(provider: &ProviderDescriptor, id: &str, label: &str) -> M
         last_error_observed: false,
         is_active: false,
         is_preferred: false,
+        is_preferred_observed: false,
         is_next_pick: false,
         enrollment_state: EnrollmentState::Unobserved,
         host: None,
@@ -165,6 +167,7 @@ pub(super) fn batch(provider: &ProviderDescriptor, source: &str, accounts: Vec<M
         health,
         status_message: None,
         router_id: provider.router_id.clone(),
+        replace_router_owner: false,
         capabilities: provider.capabilities.clone(),
         evidence_kinds: provider.evidence_kinds.clone(),
         accounts,
@@ -203,8 +206,12 @@ pub(super) fn fingerprint(namespace: &str, value: &str) -> String {
 
 pub(super) fn reset_grants(raw: &Value, observed_at: DateTime<Utc>) -> Vec<ResetGrant> {
     let checked_at = seconds_or_iso(&raw["checked_at"]).unwrap_or(observed_at);
-    let convert = |g: &Value, id: String, expires_at: Option<DateTime<Utc>>, malformed_expiry| {
-        let available_count = uint(&g["available"]).or_else(|| uint(&g["available_count"]))?;
+    let convert = |g: &Value, id: String, expires_at: Option<DateTime<Utc>>, malformed_expiry, explicit: bool| {
+        let available_count = match uint(&g["available"]).or_else(|| uint(&g["available_count"])) {
+            Some(count) => count,
+            None if explicit => 0,
+            None => return None,
+        };
         let applicable = g["applicable"].as_bool().unwrap_or_else(|| uint(&g["applicable"]).unwrap_or_default() > 0);
         let unavailable_reason = if malformed_expiry {
             Some("invalid reset grant expiry".into())
@@ -213,17 +220,18 @@ pub(super) fn reset_grants(raw: &Value, observed_at: DateTime<Utc>) -> Vec<Reset
         } else {
             None
         };
+        let scope = str_field(&g["scope"]).map(str::to_owned);
         Some(ResetGrant {
             grant_id: id,
             available_count,
             applicable: applicable
                 && available_count > 0
                 && unavailable_reason.is_none()
-                && g["scope"].as_str() != Some("unknown")
+                && !scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("unknown"))
                 && expires_at.is_none_or(|at| at > observed_at),
             checked_at,
             expires_at,
-            scope: str_field(&g["scope"]).map(str::to_owned),
+            scope,
             cleared_windows: rows(g.get("clears").unwrap_or(&g["cleared_windows"]))
                 .iter()
                 .filter_map(str_field)
@@ -239,19 +247,39 @@ pub(super) fn reset_grants(raw: &Value, observed_at: DateTime<Utc>) -> Vec<Reset
             .filter_map(|g| {
                 let id = str_field(&g["grant_id"]).or_else(|| str_field(&g["id"]))?;
                 let expiry = seconds_or_iso(&g["expires_at"]);
-                convert(g, id.into(), expiry, !g["expires_at"].is_null() && expiry.is_none())
+                convert(g, id.into(), expiry, !g["expires_at"].is_null() && expiry.is_none(), true)
             })
             .collect()
     } else {
-        let expiry = seconds_or_iso(&raw["expires_at"]).or_else(|| rows(&raw["expiries"]).iter().filter_map(seconds_or_iso).min());
-        convert(
-            raw,
-            str_field(&raw["grant_id"]).unwrap_or("reset_credits").into(),
-            expiry,
-            !raw["expires_at"].is_null() && expiry.is_none(),
-        )
-        .into_iter()
-        .collect()
+        let direct_expiry = seconds_or_iso(&raw["expires_at"]);
+        let direct_malformed = !raw["expires_at"].is_null() && direct_expiry.is_none();
+        // R56.12: distinguish absent `expiries` from supplied unparseable entries or non-array
+        // values so a malformed aggregate expiry fails closed instead of authorizing claims.
+        let (list_expiry, list_malformed) = match raw.get("expiries") {
+            None | Some(Value::Null) => (None, false),
+            Some(Value::Array(items)) => {
+                let mut earliest: Option<DateTime<Utc>> = None;
+                let mut malformed = false;
+                for item in items {
+                    if let Some(ts) = seconds_or_iso(item) {
+                        earliest = Some(earliest.map_or(ts, |prev| prev.min(ts)));
+                    } else {
+                        malformed = true;
+                    }
+                }
+                (earliest, malformed)
+            }
+            Some(_) => (None, true),
+        };
+        // R57.10: when both `expires_at` and `expiries` are supplied, take the conservative
+        // earlier bound so a past list expiry is never masked by a future direct `expires_at`.
+        let expiry = match (direct_expiry, list_expiry) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        convert(raw, str_field(&raw["grant_id"]).unwrap_or("reset_credits").into(), expiry, direct_malformed || list_malformed, false)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -347,6 +375,8 @@ const QUOTA: &[ProviderCapability] = &[
     ProviderCapability::RefreshGrants,
     ProviderCapability::ClaimResetGrant,
     ProviderCapability::StartRollingWindow,
+    ProviderCapability::ConfigureRollingStarter,
+    ProviderCapability::TriggerRollingStart,
 ];
 const ACCOUNTS: &[ProviderCapability] = &[
     ProviderCapability::SelectLocalAccount,

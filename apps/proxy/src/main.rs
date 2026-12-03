@@ -31,6 +31,8 @@ enum Command {
         state_dir: Option<PathBuf>,
         #[arg(long, env = "PROXY_ACCOUNT_DEFAULTS_FILE", value_name = "PATH")]
         account_defaults_file: Option<PathBuf>,
+        #[arg(long, env = "PROXY_ROUTING_CONFIG_FILE", value_name = "PATH")]
+        routing_config_file: Option<PathBuf>,
         #[arg(long, env = "PROXY_AUTH_DIR")]
         auth_dir: Option<PathBuf>,
         #[arg(long, env = "PROXY_CLIENT_KEY_FILE")]
@@ -106,6 +108,7 @@ async fn main() -> Result<()> {
             bind,
             state_dir: state,
             account_defaults_file,
+            routing_config_file,
             auth_dir,
             client_key_file,
             management_key_file,
@@ -122,6 +125,7 @@ async fn main() -> Result<()> {
             let mut config =
                 Config::new(bind, &state_dir(state)?, auth_dir, discover_local, client_key_file, management_key_file, usage_key_file)?;
             config.account_defaults_file = account_defaults_file;
+            config.routing_config_file = routing_config_file;
             let worker = worker.validate(&config)?;
             let google_worker = google_worker.validate(&config, worker.as_ref())?;
             config.exclude_local_lanes = exclude_local_providers.into_iter().collect();

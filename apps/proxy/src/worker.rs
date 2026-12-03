@@ -1375,7 +1375,7 @@ fn sanitize_google_count_tokens_response(raw: Value) -> Option<Value> {
 }
 
 enum SseFrameResult {
-    Emit(Bytes),
+    Emit { frame: Bytes, evidenced: bool },
     ProviderError { frame: Bytes, status: StatusCode, raw: Value },
     Skip,
     Invalid,
@@ -1390,10 +1390,13 @@ fn sanitize_google_sse_event(data_lines: &[String]) -> SseFrameResult {
         return SseFrameResult::Invalid;
     };
     match sanitize_google_generation_envelope(parsed) {
-        Some(GoogleEnvelopeResult::Data(clean)) => match serde_json::to_string(&clean) {
-            Ok(encoded) => SseFrameResult::Emit(Bytes::from(format!("data: {encoded}\n\n"))),
-            Err(_) => SseFrameResult::Invalid,
-        },
+        Some(GoogleEnvelopeResult::Data(clean)) => {
+            let evidenced = crate::router::google_payload_has_generation_evidence(&clean);
+            match serde_json::to_string(&clean) {
+                Ok(encoded) => SseFrameResult::Emit { frame: Bytes::from(format!("data: {encoded}\n\n")), evidenced },
+                Err(_) => SseFrameResult::Invalid,
+            }
+        }
         Some(GoogleEnvelopeResult::ProviderError { sanitized, status, raw }) => match serde_json::to_string(&sanitized) {
             Ok(encoded) => SseFrameResult::ProviderError { frame: Bytes::from(format!("data: {encoded}\n\n")), status, raw },
             Err(_) => SseFrameResult::Invalid,
@@ -1457,7 +1460,10 @@ fn build_google_sse_response(response: Response) -> Response {
                         let lines = std::mem::take(&mut data_lines);
                         event_bytes = 0;
                         match sanitize_google_sse_event(&lines) {
-                            SseFrameResult::Emit(clean) => {
+                            SseFrameResult::Emit { frame: clean, evidenced } => {
+                                if evidenced && let Some(outcome) = outcome.as_ref() {
+                                    outcome.mark_generation_evidence();
+                                }
                                 return Some((
                                     Ok::<Bytes, std::io::Error>(clean),
                                     (upstream, buf, data_lines, event_bytes, false, skip_lf, done, outcome),
@@ -1790,6 +1796,8 @@ async fn google_forward_generate(
     if let Some(outcome) = outcome.as_ref() {
         if let Some((status, raw)) = provider_error {
             outcome.dispatch_provider_error(status, raw).await;
+        } else {
+            outcome.record_generation_evidence(&clean);
         }
         outcome.finish_ok().await;
     }

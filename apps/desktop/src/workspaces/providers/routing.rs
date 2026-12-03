@@ -108,12 +108,28 @@ fn has_routing(provider: &ProviderSummary) -> bool {
                     | ProviderCapability::ReadProxyLogs
                     | ProviderCapability::ConfigureProxy
                     | ProviderCapability::SetPoolOverride
+                    | ProviderCapability::ClearLaneOverride
                     | ProviderCapability::MoveConversation
                     | ProviderCapability::ManageClientKey
                     | ProviderCapability::ApplyClientWiring
                     | ProviderCapability::UndoClientWiring
             )
         })
+}
+
+/// Snapshot key for `RouterDetails` / `RoutingPolicyView` (A138): includes router identity,
+/// revision, and policy verification provenance so a partial → full transition at the SAME
+/// revision remounts the editor from the verified snapshot instead of enabling Save on an
+/// earlier unverified draft.
+pub(super) fn policy_editor_key(view: &RoutingView) -> String {
+    format!(
+        "{}:{}:{}:{}:{:?}",
+        view.router_id.as_deref().unwrap_or(""),
+        view.revision,
+        view.cas_revision(),
+        view.policy_verified(),
+        view.policy_revision
+    )
 }
 
 #[component]
@@ -139,8 +155,9 @@ fn RouterCard(provider: ProviderSummary, mut running: Signal<BTreeMap<String, bo
     rsx! {
         section { class: "glass-card stack",
             h2 { "{provider.descriptor.label} · Routing & Proxy" }
-            {read_view(result.as_ref(), |view| rsx! {
-                RouterDetails { key: "{view.revision}", provider: provider.clone(), view: view.clone() }
+            {read_view(result.as_ref(), |view| {
+                let editor_key = policy_editor_key(view);
+                rsx! { RouterDetails { key: "{editor_key}", provider: provider.clone(), view: view.clone() } }
             })}
             if panel.operator() && provider.descriptor.capabilities.contains(&ProviderCapability::ReadProxyLogs) {
                 details {
@@ -154,7 +171,8 @@ fn RouterCard(provider: ProviderSummary, mut running: Signal<BTreeMap<String, bo
 
 #[component]
 fn RouterDetails(provider: ProviderSummary, view: RoutingView) -> Element {
-    let revision = view.revision;
+    let display_revision = view.revision;
+    let cas_revision = view.cas_revision();
     let panel = use_context::<PanelState>();
     let can_rotate = panel.operator() && supports(&provider, None, ProviderCapability::ManageClientKey);
     let running = view.runtime.as_ref().map(|r| r.running);
@@ -206,10 +224,17 @@ fn RouterDetails(provider: ProviderSummary, view: RoutingView) -> Element {
                 }
             }
         }
-        RoutingPolicyView { provider: provider.clone(), policy: view.policy, revision }
+        RoutingPolicyView {
+            provider: provider.clone(),
+            policy: view.policy.clone(),
+            display_revision,
+            revision: cas_revision,
+            router_id: view.router_id.clone(),
+            verified: view.policy_verified(),
+        }
         if panel.operator() && supports(&provider, None, ProviderCapability::ConfigureProxy) && let Some(runtime) = &view.runtime {
             details { class: "provider-inset", summary { "Proxy configuration" }
-                ProxyConfig { provider: provider.clone(), runtime: runtime.clone(), revision }
+                ProxyConfig { provider: provider.clone(), runtime: runtime.clone(), revision: cas_revision, router_id: view.router_id.clone() }
             }
         }
         MoveConversation { provider: provider.clone(), session_id: String::new() }
@@ -257,7 +282,12 @@ fn RouterDetails(provider: ProviderSummary, view: RoutingView) -> Element {
 }
 
 #[component]
-fn ProxyConfig(provider: ProviderSummary, runtime: ProxyRuntimeStatus, revision: i64) -> Element {
+fn ProxyConfig(
+    provider: ProviderSummary,
+    runtime: ProxyRuntimeStatus,
+    revision: i64,
+    #[props(optional)] router_id: Option<String>,
+) -> Element {
     let mut port = use_signal(|| runtime.port.map(|n| n.to_string()).unwrap_or_default());
     let mut lan = use_signal(|| runtime.lan_bind);
     let mut auto = use_signal(|| runtime.auto_start);
@@ -270,7 +300,7 @@ fn ProxyConfig(provider: ProviderSummary, runtime: ProxyRuntimeStatus, revision:
             p { class: "form-help", id: lan_help, "Let other devices on your local network connect to the proxy." }
         }
         Check { label: "Auto start", value: auto(), change: move |v| auto.set(v) }
-        OperationButton { provider, label: "Save proxy configuration", revision, confirm: lan() && !runtime.lan_bind,
+        OperationButton { provider, label: "Save proxy configuration", revision, router_id, confirm: lan() && !runtime.lan_bind,
             disabled: !port().is_empty() && port_num.is_none(),
             command: ProviderCommand::Routing(RoutingCommand::UpdateProxyConfig {
                 port: port_num, lan_bind: Some(lan()), auto_start: Some(auto()), debug_logs: None,
@@ -290,13 +320,29 @@ const ORDERS: &[(ApiKeyOrder, &str)] =
     &[(ApiKeyOrder::KeysLast, "Keys last"), (ApiKeyOrder::KeysFirst, "Keys first"), (ApiKeyOrder::SubscriptionsOnly, "Subscriptions only")];
 
 #[component]
-fn RoutingPolicyView(provider: ProviderSummary, policy: RoutingPolicy, revision: i64) -> Element {
+fn RoutingPolicyView(
+    provider: ProviderSummary,
+    policy: RoutingPolicy,
+    display_revision: i64,
+    revision: i64,
+    #[props(optional)] router_id: Option<String>,
+    verified: bool,
+) -> Element {
     let mut draft = use_signal(|| policy.clone());
     let mut affinity = use_signal(|| policy.session_affinity_secs.to_string());
     let mut cooldown = use_signal(|| policy.failover_cooldown_secs.to_string());
     let mut near_reset = use_signal(|| policy.near_reset_wait_secs.to_string());
     let mut first_byte = use_signal(|| policy.first_byte_timeout_secs.to_string());
     let mut preferred = use_signal(|| policy.preferred_account_id.clone().unwrap_or_default());
+    let family_lanes = provider_family_lanes(&provider.descriptor.family);
+    let default_lane = policy
+        .applied_preferred_by_lane
+        .keys()
+        .next()
+        .cloned()
+        .or_else(|| family_lanes.first().map(|l| (*l).to_owned()))
+        .unwrap_or_default();
+    let mut override_lane = use_signal(move || default_lane);
     let help_id = use_hook(Uuid::new_v4);
     let strategy_help = format!("routing-strategy-help-{help_id}");
     let key_order_help = format!("routing-key-order-help-{help_id}");
@@ -323,10 +369,24 @@ fn RoutingPolicyView(provider: ProviderSummary, policy: RoutingPolicy, revision:
     options.extend(
         provider.accounts.iter().filter(|a| a.enabled || preferred.read().as_str() == a.id).map(|a| (a.id.clone(), account_name(a, mask))),
     );
+    let selected_acct = optional(&preferred());
+    let selected_acct_lane =
+        selected_acct.as_deref().and_then(|id| provider.accounts.iter().find(|a| a.id == id)).and_then(|a| a.lane.clone());
+    let can_set_override = supports(&provider, None, ProviderCapability::SetPoolOverride);
+    let can_clear_lane = supports(&provider, None, ProviderCapability::ClearLaneOverride);
+    let override_action = describe_override_action(
+        &provider.descriptor.family,
+        can_set_override,
+        can_clear_lane,
+        selected_acct,
+        optional(&override_lane()),
+        selected_acct_lane,
+    );
+    let lane_options: Vec<(String, String)> = family_lanes.iter().map(|l| ((*l).to_owned(), (*l).to_owned())).collect();
     rsx! {
         section { class: "provider-inset stack",
             h3 { "Routing policy" }
-            p { class: "form-help", "Revision {revision} · current strategy: {saved_strategy} · key order: {saved_key_order}" }
+            p { class: "form-help", "Revision {display_revision} · current strategy: {saved_strategy} · key order: {saved_key_order}" }
             if supports(&provider, None, ProviderCapability::SetRoutePolicy) {
                 div { class: "form-grid-2 content-bounded", style: "align-items: start;",
                     div { class: "form-field",
@@ -352,23 +412,133 @@ fn RoutingPolicyView(provider: ProviderSummary, policy: RoutingPolicy, revision:
                 }
                 div { class: "row",
                     Check { label: "Switch on server error", value: current.switch_on_server_error, change: move |v| draft.write().switch_on_server_error = v }
-                    OperationButton { provider: provider.clone(), label: "Save policy", tone: "primary", revision, disabled: !valid,
+                    OperationButton { provider: provider.clone(), label: "Save policy", tone: "primary", revision, router_id: router_id.clone(), disabled: !valid || !verified,
                         command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) }
                 }
             }
         }
-        if supports(&provider, None, ProviderCapability::SetPoolOverride) {
+        if let Some(override_action) = override_action {
             section { class: "provider-inset stack",
                 h3 { "Account override" }
-                p { class: "form-help", "Choose Automatic to follow the routing policy." }
+                p { class: "form-help",
+                    if override_action.show_account_picker {
+                        "Choose Automatic to follow the routing policy."
+                    } else {
+                        "Clear a lane override back to Automatic."
+                    }
+                }
                 div { class: "row content-bounded",
-                    Choice { label: "Preferred pool account", value: preferred(), options, change: move |v| preferred.set(v) }
-                    OperationButton { provider, label: "Apply override", revision, confirm: true,
-                        command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: optional(&preferred()), lane: None }) }
+                    if override_action.show_account_picker {
+                        Choice { label: "Preferred pool account", value: preferred(), options, change: move |v| preferred.set(v) }
+                    }
+                    if override_action.show_lane_picker && !lane_options.is_empty() {
+                        Choice { label: "Lane", value: override_lane(), options: lane_options, change: move |v| override_lane.set(v) }
+                    }
+                    OperationButton { provider, label: override_action.action_label, revision, router_id, confirm: true,
+                        command: ProviderCommand::Routing(override_action.command) }
+                }
+                if let Some(scope_note) = override_action.scope_note {
+                    p { class: "form-help", "{scope_note}" }
                 }
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct OverrideAction {
+    pub command: RoutingCommand,
+    pub show_account_picker: bool,
+    pub show_lane_picker: bool,
+    pub action_label: &'static str,
+    pub scope_note: Option<String>,
+}
+
+/// R48.10 + R49.10 + R50.11: derive both the routing command and exact UI scope controls so:
+/// - `ClearLaneOverride`-only multi-lane providers still expose a lane-clear control without
+///   requiring `SetPoolOverride`,
+/// - the Lane picker is shown only when it governs the command,
+/// - known account lanes display their effective lane instead of an ignored selector, and
+/// - provider-wide clears are labeled explicitly.
+pub(super) fn describe_override_action(
+    family: &str,
+    can_set_override: bool,
+    can_clear_lane: bool,
+    account_id: Option<String>,
+    selected_lane: Option<String>,
+    account_lane: Option<String>,
+) -> Option<OverrideAction> {
+    let multi_lane = family_has_multiple_lanes(family);
+    if !can_set_override {
+        if can_clear_lane && let Some(default_lane) = provider_family_lanes(family).first() {
+            let lane = if multi_lane { selected_lane.unwrap_or_else(|| (*default_lane).to_owned()) } else { (*default_lane).to_owned() };
+            return Some(OverrideAction {
+                command: RoutingCommand::ClearLaneOverride { lane: lane.clone() },
+                show_account_picker: false,
+                show_lane_picker: multi_lane,
+                action_label: "Clear lane override",
+                scope_note: Some(format!("Clears the {lane} lane override to Automatic.")),
+            });
+        }
+        return None;
+    }
+    Some(match account_id {
+        Some(id) if multi_lane => {
+            if let Some(acct_lane) = account_lane {
+                OverrideAction {
+                    command: RoutingCommand::SetPoolOverride { account_id: Some(id), lane: Some(acct_lane.clone()) },
+                    show_account_picker: true,
+                    show_lane_picker: false,
+                    action_label: "Apply override",
+                    scope_note: Some(format!("Effective lane: {acct_lane}.")),
+                }
+            } else {
+                let lane = selected_lane
+                    .or_else(|| provider_family_lanes(family).first().map(|l| (*l).to_owned()))
+                    .unwrap_or_else(|| "codex".to_owned());
+                OverrideAction {
+                    command: RoutingCommand::SetPoolOverride { account_id: Some(id), lane: Some(lane) },
+                    show_account_picker: true,
+                    show_lane_picker: true,
+                    action_label: "Apply override",
+                    scope_note: Some("Applies to the selected lane.".into()),
+                }
+            }
+        }
+        Some(id) => OverrideAction {
+            command: RoutingCommand::SetPoolOverride { account_id: Some(id), lane: None },
+            show_account_picker: true,
+            show_lane_picker: false,
+            action_label: "Apply override",
+            scope_note: None,
+        },
+        None if multi_lane && can_clear_lane => {
+            let lane = selected_lane
+                .or_else(|| provider_family_lanes(family).first().map(|l| (*l).to_owned()))
+                .unwrap_or_else(|| "codex".to_owned());
+            OverrideAction {
+                command: RoutingCommand::ClearLaneOverride { lane: lane.clone() },
+                show_account_picker: true,
+                show_lane_picker: true,
+                action_label: "Clear lane override",
+                scope_note: Some(format!("Clears the {lane} lane override to Automatic.")),
+            }
+        }
+        None if multi_lane => OverrideAction {
+            command: RoutingCommand::SetPoolOverride { account_id: None, lane: None },
+            show_account_picker: true,
+            show_lane_picker: false,
+            action_label: "Clear all overrides",
+            scope_note: Some("Provider-wide clear: clears overrides across all lanes.".into()),
+        },
+        None => OverrideAction {
+            command: RoutingCommand::SetPoolOverride { account_id: None, lane: None },
+            show_account_picker: true,
+            show_lane_picker: false,
+            action_label: "Apply override",
+            scope_note: None,
+        },
+    })
 }
 
 #[component]
@@ -459,4 +629,131 @@ fn Logs(provider_id: String) -> Element {
             div { onmounted: move |e| node.set(Some(e)) }
         }
     } }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use contracts::providers::{ObservedPolicyField, RollingWindowStarterConfig, RoutingCommand, RoutingPolicy, RoutingView};
+
+    use super::{describe_override_action, policy_editor_key};
+    use crate::workspaces::providers::dashboard::starter_editor_key;
+
+    fn sample_view(router_id: &str, revision: i64, full_policy: bool, full_starter: bool) -> RoutingView {
+        RoutingView {
+            provider_id: "claude".into(),
+            router_id: Some(router_id.into()),
+            revision,
+            cas_revision: None,
+            runtime: None,
+            policy: RoutingPolicy::default(),
+            clients: Vec::new(),
+            lockouts: Vec::new(),
+            recent_logs: Vec::new(),
+            rolling_starter: RollingWindowStarterConfig::default(),
+            provenance_version: contracts::providers::ROUTING_PROVENANCE_VERSION,
+            revision_observed: true,
+            policy_revision: full_policy.then_some(revision),
+            rolling_starter_revision: full_starter.then_some(revision),
+            preferences_revision: Some(revision),
+            preferences_observed: true,
+            observed_policy_fields: (!full_policy).then(|| BTreeSet::from([ObservedPolicyField::Strategy])),
+            unresolvable_policy_fields: BTreeSet::new(),
+            rolling_starter_observed: full_starter,
+        }
+    }
+
+    #[test]
+    fn astra_a138_partial_to_full_at_same_revision_changes_editor_key() {
+        let partial_rev8 = sample_view("router-a", 8, false, false);
+        let full_rev8 = sample_view("router-a", 8, true, true);
+        let full_rev8_router_b = sample_view("router-b", 8, true, true);
+
+        assert!(!partial_rev8.policy_verified());
+        assert!(full_rev8.policy_verified());
+        assert_ne!(
+            policy_editor_key(&partial_rev8),
+            policy_editor_key(&full_rev8),
+            "A138: partial -> full policy transition at the same revision must change editor key so draft signals reinitialize"
+        );
+        assert_ne!(
+            policy_editor_key(&full_rev8),
+            policy_editor_key(&full_rev8_router_b),
+            "A138: router change at the same revision must change policy editor key"
+        );
+
+        assert!(!partial_rev8.rolling_starter_verified());
+        assert!(full_rev8.rolling_starter_verified());
+        assert_ne!(
+            starter_editor_key(&partial_rev8, 1),
+            starter_editor_key(&full_rev8, 1),
+            "A138: unverified -> verified starter transition at the same revision must change starter editor key"
+        );
+        assert_ne!(
+            starter_editor_key(&full_rev8, 1),
+            starter_editor_key(&full_rev8_router_b, 1),
+            "A138: router change at the same revision must change starter editor key"
+        );
+
+        // R47.13: row display revision (2) vs sibling CAS revision (7) stay distinct in the editor key.
+        let mut headerless_rev2 = sample_view("router-a", 2, false, false);
+        headerless_rev2.revision_observed = false;
+        headerless_rev2.cas_revision = Some(7);
+        let mut headerless_rev3 = headerless_rev2.clone();
+        headerless_rev3.revision = 3;
+        assert_ne!(
+            policy_editor_key(&headerless_rev2),
+            policy_editor_key(&headerless_rev3),
+            "R47.13: display revision change with same sibling CAS revision must update editor key"
+        );
+
+        // R48.10 + R49.10 + R50.11: multi-lane override controls match the exact scope sent by the command.
+        let clear_lane = describe_override_action("opencode", true, true, None, Some("opencode-go".into()), None).unwrap();
+        assert_eq!(clear_lane.command, RoutingCommand::ClearLaneOverride { lane: "opencode-go".into() });
+        assert!(clear_lane.show_account_picker);
+        assert!(clear_lane.show_lane_picker, "R49.10: lane-scoped Automatic clear shows lane picker");
+
+        let clear_only =
+            describe_override_action("opencode", false, true, Some("oc:a".into()), Some("codex".into()), Some("codex".into())).unwrap();
+        assert_eq!(clear_only.command, RoutingCommand::ClearLaneOverride { lane: "codex".into() });
+        assert!(!clear_only.show_account_picker, "R50.11: ClearLaneOverride-only hides account picker");
+        assert!(clear_only.show_lane_picker, "R50.11: ClearLaneOverride-only shows lane picker");
+        let clear_only_single = describe_override_action("codex", false, true, None, None, None).unwrap();
+        assert_eq!(clear_only_single.command, RoutingCommand::ClearLaneOverride { lane: "codex".into() });
+        assert!(!clear_only_single.show_account_picker);
+        assert!(!clear_only_single.show_lane_picker, "R51.11: clear-only single-lane hides lane picker");
+        assert!(describe_override_action("custom", false, true, None, None, None).is_none());
+        assert!(describe_override_action("opencode", false, false, None, None, None).is_none());
+
+        let clear_wide = describe_override_action("opencode", true, false, None, Some("opencode-go".into()), None).unwrap();
+        assert_eq!(clear_wide.command, RoutingCommand::SetPoolOverride { account_id: None, lane: None });
+        assert!(!clear_wide.show_lane_picker, "R49.10: provider-wide clear must hide lane picker");
+        assert!(
+            clear_wide.scope_note.as_deref().is_some_and(|s| s.contains("Provider-wide")),
+            "R49.10: provider-wide clear must be labeled explicitly"
+        );
+
+        let fixed_lane_acct =
+            describe_override_action("opencode", true, true, Some("oc:a".into()), Some("opencode-go".into()), Some("codex".into()))
+                .unwrap();
+        assert_eq!(
+            fixed_lane_acct.command,
+            RoutingCommand::SetPoolOverride { account_id: Some("oc:a".into()), lane: Some("codex".into()) }
+        );
+        assert!(!fixed_lane_acct.show_lane_picker, "R49.10: known account lane must hide ignored lane picker");
+        assert_eq!(fixed_lane_acct.scope_note.as_deref(), Some("Effective lane: codex."));
+
+        let laneless_acct =
+            describe_override_action("opencode", true, true, Some("oc:u".into()), Some("opencode-go".into()), None).unwrap();
+        assert_eq!(
+            laneless_acct.command,
+            RoutingCommand::SetPoolOverride { account_id: Some("oc:u".into()), lane: Some("opencode-go".into()) }
+        );
+        assert!(laneless_acct.show_lane_picker, "R49.10: laneless account on multi-lane provider shows lane picker");
+
+        let single_lane = describe_override_action("claude", true, true, None, None, None).unwrap();
+        assert_eq!(single_lane.command, RoutingCommand::SetPoolOverride { account_id: None, lane: None });
+        assert!(!single_lane.show_lane_picker);
+    }
 }

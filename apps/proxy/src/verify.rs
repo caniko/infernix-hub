@@ -616,13 +616,14 @@ async fn check_t3code_management_api_contract() -> Result<String> {
     proxy.refresh_usage(&accounts["ag-a.json"]).await.map_err(|err| anyhow!("{}", err.summary()))?;
     ensure!(proxy.state.read().await.pool.accounts["ag-a.json"].windows.iter().any(|w| w.used_percent.is_some()));
 
-    let codex_cooldown = Cooldown { until: Utc::now() + TimeDelta::minutes(3), verified_reset: false };
+    let now = Utc::now();
+    let codex_cooldown = Cooldown::new(now + TimeDelta::minutes(3), false, now);
     proxy.state.write().await.pool.accounts.get_mut("codex-a.json").unwrap().cooldown = Some(codex_cooldown);
     let real_t3 = if let Some(root) = std::env::var_os("T3CODE_VERIFY_ROOT") {
         let now = Utc::now();
         let model = "gemini-4-neon-high";
         proxy.state.write().await.pool.accounts.get_mut("ag-a.json").unwrap().cooldown =
-            Some(Cooldown { until: now + TimeDelta::seconds(30), verified_reset: true });
+            Some(Cooldown::new(now + TimeDelta::seconds(30), true, now));
         let res = http
             .post(server.url("/v1internal:generateContent"))
             .bearer_auth("verify-client-key")

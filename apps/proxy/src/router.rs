@@ -24,14 +24,18 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    ACTIVITY_CAP, CAPTURE_BYTES, Proxy,
+    ACTIVITY_CAP, CAPTURE_BYTES, Proxy, RecentUpstreamError,
     config::matches_secret,
-    error_classify::{ERROR_BODY_LIMIT, account_secrets, classify_sse_error, classify_upstream_http_error, local_error, safe_label},
+    error_classify::{
+        ERROR_BODY_LIMIT, account_secrets, classify_sse_error, classify_upstream_http_error, google_expired_credentials,
+        google_project_rejected, local_error, parse_retry_after, safe_label,
+    },
     openai_account,
     pool::{
         Account, AccountFilter, Cooldown, InFlightGuard, Lane, MAX_COOLDOWN_SECS, Pool, QuotaReader, bounded_identifier,
         model_cooldown_scope, text,
     },
+    rolling::TouchGuard,
 };
 
 pub(crate) const REQUEST_BODY_LIMIT: usize = 32 * 1024 * 1024;
@@ -65,6 +69,8 @@ struct DeferredWireCompletion {
     failure: Option<(GoogleError, Usage, i64)>,
     sse_failed: bool,
     done_err: bool,
+    touch: Option<TouchGuard>,
+    touch_evidenced: bool,
 }
 
 #[derive(Clone)]
@@ -75,12 +81,14 @@ struct WorkerStreamContext {
     headers: HeaderMap,
     fallback: u64,
     request_at: DateTime<Utc>,
+    origin: reqwest::Url,
 }
 
 struct WorkerStreamState {
     context: WorkerStreamContext,
     stream_error: bool,
     wire_accounted: bool,
+    worker_touch_evidenced: bool,
     provider_error: Option<StatusCode>,
     provider_error_classified: Option<AccountError>,
     finalized: bool,
@@ -91,16 +99,27 @@ struct WorkerStreamState {
 pub(crate) struct WorkerStreamOutcome(Arc<std::sync::Mutex<WorkerStreamState>>);
 
 impl WorkerStreamOutcome {
-    fn new(proxy: Arc<Proxy>, account: Account, model: String, headers: HeaderMap, fallback: u64, request_at: DateTime<Utc>) -> Self {
+    fn new(context: WorkerStreamContext) -> Self {
         Self(Arc::new(std::sync::Mutex::new(WorkerStreamState {
-            context: WorkerStreamContext { proxy, account, model, headers, fallback, request_at },
+            context,
             stream_error: false,
             wire_accounted: false,
+            worker_touch_evidenced: false,
             provider_error: None,
             provider_error_classified: None,
             finalized: false,
             pending: None,
         })))
+    }
+
+    pub(crate) fn mark_generation_evidence(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).worker_touch_evidenced = true;
+    }
+
+    pub(crate) fn record_generation_evidence(&self, raw: &Value) {
+        if google_payload_has_generation_evidence(raw) {
+            self.mark_generation_evidence();
+        }
     }
 
     fn defer_completion(&self, completion: DeferredWireCompletion) {
@@ -167,12 +186,15 @@ impl WorkerStreamOutcome {
                 &account_secrets(&ctx.account),
             );
             let now = Utc::now();
-            let reset = google_reset_hint(&raw, now).0;
+            let reset = google_reset_hint(&raw, &ctx.headers, now).0;
             let cooldown = classified
                 .as_ref()
                 .filter(|e| e.kind == AccountErrorKind::QuotaExhausted)
                 .map(|_| quota_deadline(quota_hint(Lane::Google, &ctx.headers, reset, now), ctx.fallback, now));
             result(&ctx.proxy, &ctx.account, &ctx.model, cooldown, false, ctx.request_at, None).await;
+            if cooldown.is_some() && reset.is_some_and(|hint| hint.authoritative_backoff) {
+                ctx.proxy.schedule_usage_refresh_on_origin(ctx.account.id.clone(), Some(ctx.origin)).await;
+            }
             if let Some(classified) = classified {
                 ctx.proxy.report_account_error(&ctx.account, &classified).await;
                 shared.lock().unwrap_or_else(|e| e.into_inner()).provider_error_classified = Some(classified);
@@ -186,13 +208,19 @@ impl WorkerStreamOutcome {
     }
 
     pub(crate) async fn finish_ok(&self) {
-        let (pending, provider_error, provider_classified) = {
+        let (pending, provider_error, provider_classified, worker_evidenced, origin) = {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if state.finalized {
                 return;
             }
             state.finalized = true;
-            (state.pending.take(), state.provider_error, state.provider_error_classified.take())
+            (
+                state.pending.take(),
+                state.provider_error,
+                state.provider_error_classified.take(),
+                state.worker_touch_evidenced,
+                state.context.origin.clone(),
+            )
         };
         let Some(mut completion) = pending else { return };
         let task = async move {
@@ -209,6 +237,16 @@ impl WorkerStreamOutcome {
                 let outcome = if err_status == StatusCode::TOO_MANY_REQUESTS { "rate_limited" } else { "stream_error" };
                 (err_status, outcome)
             } else if completion.status.is_success() {
+                if completion.touch_evidenced || worker_evidenced {
+                    complete_live_touch(
+                        &completion.proxy,
+                        &completion.account,
+                        completion.touch.take(),
+                        Some(origin),
+                        completion.account.lane == Lane::Google,
+                    )
+                    .await;
+                }
                 result(&completion.proxy, &completion.account, "", None, true, completion.request_at, None).await;
                 (completion.status, "success")
             } else {
@@ -297,6 +335,14 @@ impl WorkerStreamOutcome {
 pub(crate) struct WorkerStreamGuard(WorkerStreamOutcome);
 
 impl WorkerStreamGuard {
+    pub(crate) fn mark_generation_evidence(&self) {
+        self.0.mark_generation_evidence();
+    }
+
+    pub(crate) fn record_generation_evidence(&self, raw: &Value) {
+        self.0.record_generation_evidence(raw);
+    }
+
     pub(crate) async fn dispatch_provider_error(&self, status: StatusCode, raw: Value) {
         self.0.dispatch_provider_error(status, raw).await;
     }
@@ -429,11 +475,37 @@ impl PoolQuota {
 enum QuotaSnapshot {
     Ready(PoolQuota),
     ReadBody(usize, tokio::task::JoinHandle<Option<DateTime<Utc>>>),
+    Wait(Duration, Vec<String>),
 }
 
-#[cfg(test)]
-tokio::task_local! {
-    pub(super) static AFTER_FAILOVER_PREVIEW: fn(&mut crate::pool::Pool);
+enum PreOutputFailure {
+    PreSendTimeout,
+    Timeout,
+    Transport(reqwest::Error),
+    Account(AccountError),
+    Empty,
+    WorkerBodyTimeout,
+}
+
+fn retryable_transport(error: &reqwest::Error) -> bool {
+    use std::{error::Error, io};
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if err.downcast_ref::<io::Error>().is_some_and(|err| {
+            matches!(err.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof)
+        }) {
+            return true;
+        }
+        let message = err.to_string();
+        if message.contains("GOAWAY")
+            || message == "connection closed before message completed"
+            || message == "connection closed before message was sent"
+        {
+            return true;
+        }
+        cause = err.source();
+    }
+    false
 }
 
 pub(super) async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
@@ -582,14 +654,33 @@ pub(crate) async fn forward_authorized(
     if lane == Lane::Google && exchange.affinity_key.is_none() {
         exchange.affinity_key = google_affinity_hint(&raw, model, cache.map(|(resource, _)| resource));
     }
-    let (policy, moved_from, capture) = {
+    let inference = parts.method == axum::http::Method::POST
+        && !model.is_empty()
+        && (matches!(path, "/v1/messages" | "/v1/responses" | "/v1/chat/completions" | "/backend-api/codex/responses")
+            || (lane == Lane::Google && (path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent"))));
+    let worker_origin = worker_upstream.filter(|_| lane == Lane::Google).map(|url| {
+        let mut origin = url.clone();
+        origin.set_path("/");
+        origin.set_query(None);
+        origin.set_fragment(None);
+        origin
+    });
+    let (policy, moved_from, capture, crossed) = {
         let state = proxy.state.read().await;
         (
             state.pool.policy.clone(),
             exchange.affinity_key.as_deref().and_then(|s| state.pool.bound(lane, s)).map(str::to_owned),
             state.captures.enabled().then_some((state.captures.epoch, state.captures.lease_generation)),
+            if inference && (worker_upstream.is_none() || worker_origin.is_some()) {
+                state.pool.post_reset_probes(&accounts, Utc::now())
+            } else {
+                Vec::new()
+            },
         )
     };
+    for id in crossed {
+        proxy.schedule_usage_refresh_on_origin(id, worker_origin.clone()).await;
+    }
     if let Some((epoch, lease_generation)) = capture {
         exchange.capture = Some(Capture {
             epoch,
@@ -606,6 +697,10 @@ pub(crate) async fn forward_authorized(
     let previous_session_account = moved_from.as_deref().filter(|_| exchange.session.is_some());
     let mut retained_quota = Vec::new();
     let mut last_decoded_quota_reset = None;
+    let mut waited = false;
+    let mut retried_transport = false;
+    let timeout = Duration::from_secs(policy.first_byte_timeout_secs.clamp(1, 600));
+    let wait_budget = tokio::time::Instant::now() + timeout;
     let quota_snapshot = |pool: &Pool, now, retained: &mut [RetainedQuota]| {
         let exhausted = !pool.has_eligible_account(&accounts, now);
         let transient = exhausted.then(|| pool.transient_recovery(&accounts, now)).flatten();
@@ -653,24 +748,49 @@ pub(crate) async fn forward_authorized(
         let reset = reset.min(transient.unwrap_or(reset));
         pending.or(Some(QuotaSnapshot::Ready(PoolQuota { reset, retry_at, now })))
     };
-    let pick = |pool: &mut Pool, exchange: &Exchange, tried: &[String], now| {
-        pool.pick_for(&accounts, (exchange.affinity_key.as_deref(), exchange.parent.as_deref()), tried, now)
+    let acquire = |pool: &mut Pool, exchange: &Exchange, tried: &[String], now| {
+        let affinity = (exchange.affinity_key.as_deref(), exchange.parent.as_deref());
+        let account = pool.pick_for(&accounts, affinity, tried, now)?;
+        let (account, touch, borrowed) = (inference && tried.is_empty() && purpose == ActivityPurpose::Ordinary)
+            .then(|| pool.pick_live_touch(&accounts, affinity, &account, body.len(), now))
+            .flatten()
+            .map_or_else(|| (account, None, false), |(account, guard, borrowed)| (account, Some(guard), borrowed));
+        let in_flight = pool.acquire_in_flight(&account.id);
+        Some((account, in_flight, touch, borrowed))
     };
-    let pick_or_quota = async |exchange: &Exchange, tried: &[String], retained: &mut [RetainedQuota]| {
+    let pick_or_quota = async |exchange: &Exchange, tried: &mut Vec<String>, retained: &mut [RetainedQuota], waited: &mut bool| {
         loop {
             let snapshot = {
                 let mut state = proxy.state.write().await;
                 let now = Utc::now();
-                if let Some(account) = pick(&mut state.pool, exchange, tried, now) {
-                    let in_flight = state.pool.acquire_in_flight(&account.id);
-                    return (Some((account, in_flight)), None, None);
+                if let Some(account) = acquire(&mut state.pool, exchange, tried, now) {
+                    return (Some(account), None, None);
                 }
-                match quota_snapshot(&state.pool, now, retained) {
-                    Some(snapshot) => snapshot,
-                    None => return (None, None, unavailable_pool(&state.pool, &accounts, now)),
+                let max_wait = Duration::from_secs(policy.near_reset_wait_secs)
+                    .min(wait_budget.saturating_duration_since(tokio::time::Instant::now()));
+                if !*waited
+                    && !max_wait.is_zero()
+                    && let Some((delay, recovering)) = state.pool.near_recovery(&accounts, now, max_wait)
+                {
+                    QuotaSnapshot::Wait(delay, recovering)
+                } else {
+                    match quota_snapshot(&state.pool, now, retained) {
+                        Some(snapshot) => snapshot,
+                        None => return (None, None, unavailable_pool(&state.pool, &accounts, now)),
+                    }
                 }
             };
             match snapshot {
+                QuotaSnapshot::Wait(delay, recovering) => {
+                    *waited = true;
+                    tokio::time::sleep(delay).await;
+                    let state = proxy.state.read().await;
+                    let now = Utc::now();
+                    tried.retain(|id| {
+                        !recovering.contains(id)
+                            || !state.pool.accounts.get(id).is_some_and(|a| accounts.supports(&state.pool, a) && a.eligible(now, model))
+                    });
+                }
                 QuotaSnapshot::ReadBody(index, reader) => {
                     if let Ok(until) = reader.await {
                         retained[index].until = until;
@@ -685,9 +805,9 @@ pub(crate) async fn forward_authorized(
     loop {
         let (account, quota, unavailable) = match next_account.take() {
             Some(account) => (Some(account), None, None),
-            None => pick_or_quota(&exchange, &tried, &mut retained_quota).await,
+            None => pick_or_quota(&exchange, &mut tried, &mut retained_quota, &mut waited).await,
         };
-        let Some((mut account, in_flight)) = account else {
+        let Some((mut account, in_flight, mut touch, borrowed)) = account else {
             if let Some(quota) = quota.or_else(|| unavailable.as_ref().and(last_decoded_quota_reset).map(PoolQuota::unverified)) {
                 return exchange.rate_limited(quota, Usage::default(), None).await;
             }
@@ -706,23 +826,28 @@ pub(crate) async fn forward_authorized(
         if !tried.is_empty() {
             proxy.log("warn", &format!("{} request {} failed over to {}", lane.name(), exchange.id, safe_label(&account))).await;
         }
-        tried.push(account.id.clone());
+        if !tried.contains(&account.id) {
+            tried.push(account.id.clone());
+        }
         let began = Instant::now();
         let started = Utc::now();
-        let timeout = Duration::from_secs(policy.first_byte_timeout_secs.clamp(1, 600));
         let deadline = tokio::time::Instant::now() + timeout;
         let reload_on_401 = !account.api_key && matches!(lane, Lane::Claude | Lane::Codex);
         let incoming = async {
-            let upstream_error = || inference_error("upstream request failed");
-            let resolved = proxy.token_account(&account, false).await.map_err(|error| *error)?;
+            let upstream_error = || PreOutputFailure::Account(inference_error("upstream request failed"));
+            let resolved = tokio::time::timeout_at(deadline, proxy.token_account(&account, false))
+                .await
+                .map_err(|_| PreOutputFailure::PreSendTimeout)?
+                .map_err(|error| PreOutputFailure::Account(*error))?;
             let usable = |pool: &Pool, account: &Account| {
-                accounts.allows_in(pool, account) && required_project.is_none_or(|project| account.project.as_deref() == Some(project))
+                pool.accounts.get(&account.id).is_some_and(|current| {
+                    current.same_credential(account) && accounts.supports(pool, current) && current.eligible(Utc::now(), model)
+                })
             };
             if !usable(&proxy.state.read().await.pool, &resolved) {
                 return Err(upstream_error());
             }
             account = resolved;
-            // A worker credential must never go to an account base override or the shared API origin.
             let url = worker_upstream.cloned().or_else(|| upstream(&proxy, &account, &parts.uri)).ok_or_else(upstream_error)?;
             let build = |account: &Account| {
                 let payload = request_body(&body, &projects, account);
@@ -762,38 +887,168 @@ pub(crate) async fn forward_authorized(
                     _ => req.bearer_auth(&account.access),
                 }
             };
-            let mut res = build(&account).send().await.map_err(|_| upstream_error())?;
+            let mut auth_refreshed = false;
+            let mut project_refreshed = false;
             let mut refresh_error = None;
-            if res.status() == StatusCode::UNAUTHORIZED
-                && (reload_on_401 || (lane == Lane::Google && !account.api_key && account.refresh.is_some()))
-            {
-                match proxy.token_account(&account, true).await {
-                    Ok(fresh) if !usable(&proxy.state.read().await.pool, &fresh) => return Err(upstream_error()),
-                    Ok(fresh) if fresh.access != account.access => {
-                        account = fresh;
-                        res = build(&account).send().await.map_err(|_| upstream_error())?;
-                    }
-                    Err(error) => refresh_error = Some(*error),
-                    Ok(fresh) => {
-                        account = fresh;
-                        let mut error = local_error(
-                            AccountErrorKind::AuthExpired,
-                            AccountErrorSource::OAuthRefresh,
-                            "No renewed credential was available after the upstream returned 401.",
-                        );
-                        error.http_status = Some(401);
-                        refresh_error = Some(error);
+            loop {
+                let (mut res, first) = tokio::time::timeout_at(deadline, async {
+                    let mut res = build(&account).send().await.map_err(PreOutputFailure::Transport)?;
+                    let first = if res.status().is_success() && parts.method != axum::http::Method::HEAD {
+                        if inference && matches!(res.status(), StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT) {
+                            return Err(PreOutputFailure::Empty);
+                        }
+                        if !matches!(res.status(), StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT) {
+                            let first = res.chunk().await.map_err(PreOutputFailure::Transport)?;
+                            if inference && first.is_none() {
+                                return Err(PreOutputFailure::Empty);
+                            }
+                            first
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    Ok::<_, PreOutputFailure>((res, first))
+                })
+                .await
+                .map_err(|_| PreOutputFailure::Timeout)??;
+                let sse = is_sse(res.headers());
+                let google_stream = lane == Lane::Google && res.status() == StatusCode::OK && inspect_google(res.headers());
+                let mut prelude = GooglePrelude { first: [first, None], ..GooglePrelude::default() };
+                if google_stream && let Some(first) = prelude.first[0].take() {
+                    if worker_upstream.is_some() && !sse {
+                        let limit = if worker_upstream.is_some_and(|u| u.path() == crate::worker::GOOGLE_FETCH_AVAILABLE_MODELS) {
+                            crate::worker::GOOGLE_CATALOG_RESPONSE_LIMIT
+                        } else {
+                            crate::worker::GOOGLE_JSON_RESPONSE_LIMIT
+                        };
+                        let body_deadline = tokio::time::Instant::now() + crate::worker::WORKER_BODY_READ_TIMEOUT.min(timeout);
+                        prelude = google_worker_json_prelude(&mut res, first, limit, body_deadline).await;
+                        if prelude.timed_out {
+                            return Err(PreOutputFailure::WorkerBodyTimeout);
+                        }
+                    } else {
+                        prelude = google_first(&mut res, first, sse, worker_upstream.is_some()).await;
                     }
                 }
+                if prelude.error.is_none()
+                    && prelude.stream_error.as_ref().is_some_and(retryable_transport)
+                    && let Some(error) = prelude.stream_error.take()
+                {
+                    return Err(PreOutputFailure::Transport(error));
+                }
+                let mut prefix = ErrorPrefix::default();
+                let mut prefix_read = false;
+                let status = res.status();
+                let google_http_error = lane == Lane::Google
+                    && prelude.error.is_none()
+                    && matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND);
+                if google_http_error {
+                    let diagnostic_deadline = error_prefix_deadline(lane, status, res.headers(), deadline);
+                    prefix.read(&mut res, diagnostic_deadline, true).await;
+                    prefix_read = true;
+                }
+                let rejected = status == StatusCode::UNAUTHORIZED
+                    || (google_http_error
+                        && (status != StatusCode::FORBIDDEN || prefix.complete || !prefix.diagnostic().is_empty())
+                        && classify_upstream_http_error(
+                            lane,
+                            status,
+                            res.headers(),
+                            prefix.diagnostic(),
+                            AccountErrorSource::Inference,
+                            &account_secrets(&account),
+                        )
+                        .is_some_and(|e| e.kind == AccountErrorKind::AuthExpired))
+                    || prelude.error.as_ref().is_some_and(|(error, raw)| {
+                        error.status == StatusCode::UNAUTHORIZED
+                            || error
+                                .classify(raw, &account, AccountErrorSource::Inference)
+                                .is_some_and(|e| e.kind == AccountErrorKind::AuthExpired)
+                    });
+                if rejected && !auth_refreshed && (reload_on_401 || (lane == Lane::Google && !account.api_key && account.refresh.is_some()))
+                {
+                    auth_refreshed = true;
+                    match tokio::time::timeout_at(deadline, proxy.token_account(&account, true)).await {
+                        Err(_) => return Err(PreOutputFailure::Timeout),
+                        Ok(Ok(fresh)) if !usable(&proxy.state.read().await.pool, &fresh) => return Err(upstream_error()),
+                        Ok(Ok(fresh)) if fresh.access != account.access => {
+                            account = fresh;
+                            continue;
+                        }
+                        Ok(Err(error)) => refresh_error = Some(*error),
+                        Ok(Ok(fresh)) => {
+                            account = fresh;
+                            let mut error = local_error(
+                                AccountErrorKind::AuthExpired,
+                                AccountErrorSource::OAuthRefresh,
+                                "No renewed credential was available after upstream authentication was rejected.",
+                            );
+                            error.http_status = Some(401);
+                            refresh_error = Some(error);
+                        }
+                    }
+                }
+                let mut project_error = false;
+                if lane == Lane::Google && required_project.is_none() && !rejected {
+                    if let Some((error, raw)) = &prelude.error {
+                        project_error = google_project_rejected(error.status, raw);
+                    } else if google_http_error {
+                        project_error = serde_json::from_slice(prefix.diagnostic()).is_ok_and(|raw| google_project_rejected(status, &raw));
+                    }
+                    if project_error && !account.api_key && !project_refreshed {
+                        project_refreshed = true;
+                        let refresh = proxy.refresh_google_project(&account, worker_origin.as_ref());
+                        if let Ok(Some(fresh)) = tokio::time::timeout_at(deadline, refresh).await {
+                            let state = proxy.state.read().await;
+                            if usable(&state.pool, &fresh) {
+                                // Release the old project's reservation before retrying on the new project.
+                                drop(touch.take());
+                                if inference && tried.len() == 1 && purpose == ActivityPurpose::Ordinary {
+                                    touch = state.pool.reserve_live_touch_for(&accounts, &fresh, Utc::now());
+                                }
+                                drop(state);
+                                account = fresh;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if project_error {
+                    let mut error = local_error(
+                        AccountErrorKind::PermissionDenied,
+                        AccountErrorSource::Inference,
+                        "Upstream rejected the account's Google project.",
+                    );
+                    error.http_status = Some(prelude.error.as_ref().map_or_else(|| res.status(), |(error, _)| error.status).as_u16());
+                    refresh_error.get_or_insert(error);
+                }
+                break Ok((res, prelude, prefix, prefix_read, refresh_error, sse, google_stream));
             }
-            let first = if res.status().is_success() { res.chunk().await.map_err(|_| upstream_error())? } else { None };
-            Ok::<_, AccountError>((res, first, refresh_error))
         };
-        let (mut response, first, refresh_error) = match tokio::time::timeout_at(deadline, incoming).await {
-            Ok(Ok(result)) => result,
-            failure => {
-                let timed_out = failure.is_err();
-                let classified = failure.ok().and_then(Result::err).unwrap_or_else(|| inference_error("upstream first byte timed out"));
+        let (response, mut prelude, prefix, prefix_read, refresh_error, sse, google_stream) = match incoming.await {
+            Ok(result) => result,
+            Err(failure) => {
+                let timed_out =
+                    matches!(failure, PreOutputFailure::PreSendTimeout | PreOutputFailure::Timeout | PreOutputFailure::WorkerBodyTimeout);
+                let force_failover = matches!(failure, PreOutputFailure::Empty | PreOutputFailure::WorkerBodyTimeout);
+                let method_idempotent =
+                    matches!(parts.method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
+                let uncertain_delivery = matches!(&failure, PreOutputFailure::Timeout | PreOutputFailure::WorkerBodyTimeout)
+                    || matches!(&failure, PreOutputFailure::Transport(err) if !err.is_connect() && !err.is_builder());
+                let ambiguous_mutation = !inference && !method_idempotent && uncertain_delivery;
+                let retry_transport =
+                    !ambiguous_mutation && matches!(&failure, PreOutputFailure::Transport(err) if retryable_transport(err));
+                let classified = match failure {
+                    PreOutputFailure::PreSendTimeout | PreOutputFailure::Timeout => inference_error("upstream first byte timed out"),
+                    PreOutputFailure::WorkerBodyTimeout => {
+                        local_error(AccountErrorKind::UpstreamUnavailable, AccountErrorSource::Stream, "upstream response body timed out")
+                    }
+                    PreOutputFailure::Empty => inference_error("upstream returned an empty success response"),
+                    PreOutputFailure::Transport(_) => inference_error("upstream request failed"),
+                    PreOutputFailure::Account(error) => error,
+                };
                 last_error = if timed_out {
                     StatusCode::GATEWAY_TIMEOUT
                 } else if classified.kind == AccountErrorKind::AuthExpired {
@@ -811,10 +1066,71 @@ pub(crate) async fn forward_authorized(
                 );
                 exchange.attempt_error(&classified);
                 result(&proxy, &account, model, None, false, started, None).await;
+                proxy
+                    .record_recent_error(RecentUpstreamError {
+                        timestamp: Utc::now(),
+                        account_id: crate::error_classify::scrub_label(&account.id, &account_secrets(&account)),
+                        lane: lane.name(),
+                        scope: model_cooldown_scope(lane, model),
+                        status: Some(last_error.as_u16()),
+                        reason: classified.kind.as_str(),
+                        parsed_delay_secs: None,
+                        parsed_reset_at: None,
+                        chosen_until: None,
+                        verified_reset: false,
+                    })
+                    .await;
                 proxy.report_account_error(&account, &classified).await;
                 exchange.complete_attempt(Usage::default(), None);
-                // Credential preparation failed before any inference request was sent.
-                if !policy.switch_on_server_error && !classified.kind.is_blocking() && classified.source != AccountErrorSource::OAuthRefresh
+                let had_touch = touch.is_some();
+                drop(touch.take());
+                drop(in_flight);
+                if ambiguous_mutation {
+                    exchange
+                        .finish(
+                            Some(last_error),
+                            if timed_out { "first_byte_timeout" } else { "upstream_error" },
+                            Usage::default(),
+                            None,
+                            None,
+                        )
+                        .await;
+                    return lane_error(
+                        lane,
+                        last_error,
+                        if timed_out { "upstream first byte timed out" } else { "upstream request failed" },
+                    );
+                }
+                if retry_transport && !retried_transport {
+                    let mut state = proxy.state.write().await;
+                    next_account = acquire(&mut state.pool, &exchange, &tried, Utc::now());
+                    drop(state);
+                    if next_account.is_none() {
+                        retried_transport = true;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        let mut state = proxy.state.write().await;
+                        let now = Utc::now();
+                        next_account = acquire(&mut state.pool, &exchange, &tried, now).or_else(|| {
+                            let current = state.pool.accounts.get(&account.id)?;
+                            if !current.same_credential(&account)
+                                || !accounts.supports(&state.pool, current)
+                                || !current.eligible(now, model)
+                            {
+                                return None;
+                            }
+                            Some((current.clone(), state.pool.acquire_in_flight(&account.id), None, false))
+                        });
+                    }
+                    if next_account.is_some() {
+                        continue;
+                    }
+                }
+                if !force_failover
+                    && !had_touch
+                    && !policy.switch_on_server_error
+                    && !retry_transport
+                    && !classified.kind.is_blocking()
+                    && classified.source != AccountErrorSource::OAuthRefresh
                 {
                     exchange.finish(Some(last_error), "upstream_error", Usage::default(), None, None).await;
                     return lane_error(lane, last_error, "upstream request failed");
@@ -823,47 +1139,6 @@ pub(crate) async fn forward_authorized(
             }
         };
         let headers = response.headers().clone();
-        let sse = is_sse(&headers);
-        let google_stream = lane == Lane::Google && response.status() == StatusCode::OK && inspect_google(&headers);
-        let mut prelude = GooglePrelude { first: [first, None], ..GooglePrelude::default() };
-        if google_stream && let Some(first) = prelude.first[0].take() {
-            if worker_upstream.is_some() && !sse {
-                let limit = if worker_upstream.is_some_and(|u| u.path() == crate::worker::GOOGLE_FETCH_AVAILABLE_MODELS) {
-                    crate::worker::GOOGLE_CATALOG_RESPONSE_LIMIT
-                } else {
-                    crate::worker::GOOGLE_JSON_RESPONSE_LIMIT
-                };
-                let body_deadline = tokio::time::Instant::now() + crate::worker::WORKER_BODY_READ_TIMEOUT;
-                prelude = google_worker_json_prelude(&mut response, first, limit, body_deadline).await;
-                if prelude.timed_out {
-                    let error =
-                        local_error(AccountErrorKind::UpstreamUnavailable, AccountErrorSource::Stream, "upstream response body timed out");
-                    exchange.attempt(&account, previous_session_account, started, began, Some(StatusCode::GATEWAY_TIMEOUT), "stream_error");
-                    exchange.attempt_error(&error);
-                    let task = {
-                        let proxy = proxy.clone();
-                        let account = account.clone();
-                        let model = model.to_owned();
-                        let error = error.clone();
-                        async move {
-                            result(&proxy, &account, &model, None, false, started, None).await;
-                            proxy.report_account_error(&account, &error).await;
-                        }
-                    };
-                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                        let _ = runtime.spawn(task).await;
-                    } else {
-                        task.await;
-                    }
-                    exchange
-                        .finish(Some(StatusCode::GATEWAY_TIMEOUT), "stream_error", prelude.usage, Some(millis(began.elapsed())), None)
-                        .await;
-                    return lane_error(lane, StatusCode::GATEWAY_TIMEOUT, "upstream response timed out");
-                }
-            } else {
-                prelude = google_first(&mut response, first, sse, worker_upstream.is_some() && lane == Lane::Google).await;
-            }
-        }
         let mut status = prelude.error.as_ref().map_or_else(|| response.status(), |(error, _)| error.status);
         let received_at = Utc::now();
         let oauth_unavailable = refresh_error.as_ref().is_some_and(|e| e.kind == AccountErrorKind::UpstreamUnavailable);
@@ -878,16 +1153,22 @@ pub(crate) async fn forward_authorized(
         let mut worker_settled_cooldown = None;
         let mut response = Some(response);
         if let Some((error, raw)) = prelude.error.as_ref() {
-            classified = error.classify(raw, &account, AccountErrorSource::Inference);
+            if classified.as_ref().is_none_or(|e| e.kind == AccountErrorKind::Other) {
+                classified = error.classify(raw, &account, AccountErrorSource::Inference).or(classified);
+            }
             // Auth rejection can be retried before output. Other blocking SSE events
             // terminate the established stream with a sanitized event, not a replay.
-            if sse && classified.as_ref().is_some_and(|e| e.kind.is_blocking() && e.kind != AccountErrorKind::AuthExpired) {
+            if sse
+                && classified.as_ref().is_some_and(|e| e.kind.is_blocking() && e.kind != AccountErrorKind::AuthExpired)
+                && !google_project_rejected(error.status, raw)
+            {
                 prelude.error = None;
                 classified = None;
                 status = response.as_ref().unwrap().status();
             }
         } else if !status.is_success() {
             let google_quota = lane == Lane::Google && status == StatusCode::TOO_MANY_REQUESTS;
+            let google_json_error = lane == Lane::Google && matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN);
             header_reset = header_cooldown(lane, &headers, received_at);
             let diagnostic_deadline =
                 if google_quota && header_reset.is_none() { deadline } else { error_prefix_deadline(lane, status, &headers, deadline) };
@@ -904,6 +1185,7 @@ pub(crate) async fn forward_authorized(
                     let headers = headers.clone();
                     let fallback = policy.failover_cooldown_secs;
                     let mut classified = classified.take();
+                    let origin = worker_origin.clone();
                     async move {
                         let quota_reader = if google_quota {
                             let unverified_until = header_reset.is_none().then(|| quota_deadline(None, fallback, received_at).until);
@@ -911,10 +1193,14 @@ pub(crate) async fn forward_authorized(
                         } else {
                             None
                         };
-                        let mut prefix = ErrorPrefix::default();
-                        prefix.read(&mut owned_response, diagnostic_deadline, google_quota).await;
+                        let mut prefix = prefix;
+                        if !prefix_read {
+                            prefix.read(&mut owned_response, diagnostic_deadline, google_json_error).await;
+                        }
                         let diagnostic = prefix.diagnostic();
-                        if classified.is_none() && (status != StatusCode::FORBIDDEN || prefix.complete || !diagnostic.is_empty()) {
+                        if classified.as_ref().is_none_or(|e| e.kind == AccountErrorKind::Other)
+                            && (status != StatusCode::FORBIDDEN || prefix.complete || !diagnostic.is_empty())
+                        {
                             classified = classify_upstream_http_error(
                                 lane,
                                 status,
@@ -922,36 +1208,38 @@ pub(crate) async fn forward_authorized(
                                 diagnostic,
                                 AccountErrorSource::Inference,
                                 &account_secrets(&account),
-                            );
+                            )
+                            .or(classified);
                         }
+                        let limited = classified.as_ref().is_some_and(|e| e.kind == AccountErrorKind::QuotaExhausted);
                         let mut body_reset = None;
                         let mut quota_body_verified = None;
                         let mut pending_quota_body = None;
-                        if google_quota {
-                            let (reset, verified) = prefix.quota_evidence(Utc::now());
+                        if google_quota || (lane == Lane::Google && limited) {
+                            let (reset, verified) = prefix.quota_evidence(&headers, received_at);
                             body_reset = reset;
                             quota_body_verified = Some(verified);
-                            if !prefix.finished() && classified.as_ref().is_some_and(|e| e.kind == AccountErrorKind::QuotaExhausted) {
+                            if google_quota && !prefix.finished() && limited {
                                 pending_quota_body = header_reset.map(|until| (until, std::mem::take(&mut prefix)));
                             }
                         }
-                        let limited = classified.as_ref().is_some_and(|e| e.kind == AccountErrorKind::QuotaExhausted);
                         let cooldown = limited.then(|| {
                             let hint = merge_quota_hints(lane, &headers, header_reset, body_reset);
-                            let mut cooldown = quota_deadline(hint, fallback, Utc::now());
-                            cooldown.verified_reset &= quota_body_verified.unwrap_or(true);
-                            cooldown
+                            quota_deadline(hint, fallback, Utc::now()).with_verified_reset(quota_body_verified.unwrap_or(true))
                         });
                         if let Some(error) = classified.as_ref() {
                             let settled = cooldown.filter(|_| pending_quota_body.is_none());
                             let body_read = quota_reader.as_ref().zip(quota_body_verified);
                             result(&proxy, &account, &model, settled, false, started, body_read).await;
                             proxy.report_account_error(&account, error).await;
+                            if limited {
+                                proxy.schedule_usage_refresh_on_origin(account.id.clone(), origin.clone()).await;
+                            }
                         }
                         let (owned_response, pending_handle) = if let Some((header_until, mut body)) = pending_quota_body {
                             let handle = tokio::spawn(async move {
                                 body.read(&mut owned_response, deadline, true).await;
-                                body.settle_google_quota(&proxy, &account, &model, &headers, header_until, quota_reader).await
+                                body.settle_google_quota(&proxy, &account, &model, &headers, (header_until, quota_reader), origin).await
                             });
                             (None, Some(handle))
                         } else {
@@ -980,10 +1268,14 @@ pub(crate) async fn forward_authorized(
                         header_reset.is_none().then(|| quota_deadline(None, policy.failover_cooldown_secs, received_at).until);
                     quota_reader = begin_google_quota_read(&proxy, &account, model, header_reset, unverified_until, received_at).await;
                 }
-                let mut prefix = ErrorPrefix::default();
-                prefix.read(response.as_mut().unwrap(), diagnostic_deadline, google_quota).await;
+                let mut prefix = prefix;
+                if !prefix_read {
+                    prefix.read(response.as_mut().unwrap(), diagnostic_deadline, google_json_error).await;
+                }
                 let diagnostic = prefix.diagnostic();
-                if classified.is_none() && (status != StatusCode::FORBIDDEN || prefix.complete || !diagnostic.is_empty()) {
+                if classified.as_ref().is_none_or(|e| e.kind == AccountErrorKind::Other)
+                    && (status != StatusCode::FORBIDDEN || prefix.complete || !diagnostic.is_empty())
+                {
                     classified = classify_upstream_http_error(
                         lane,
                         status,
@@ -991,13 +1283,15 @@ pub(crate) async fn forward_authorized(
                         diagnostic,
                         AccountErrorSource::Inference,
                         &account_secrets(&account),
-                    );
+                    )
+                    .or(classified);
                 }
-                if google_quota {
-                    let (reset, verified) = prefix.quota_evidence(Utc::now());
+                let limited_http = classified.as_ref().is_some_and(|e| e.kind == AccountErrorKind::QuotaExhausted);
+                if google_quota || (lane == Lane::Google && limited_http) {
+                    let (reset, verified) = prefix.quota_evidence(&headers, received_at);
                     body_reset = reset;
                     quota_body_verified = Some(verified);
-                    if !prefix.finished() && classified.as_ref().is_some_and(|e| e.kind == AccountErrorKind::QuotaExhausted) {
+                    if google_quota && !prefix.finished() && limited_http {
                         pending_quota_body = header_reset.map(|until| (until, std::mem::take(&mut prefix)));
                     }
                 }
@@ -1007,29 +1301,42 @@ pub(crate) async fn forward_authorized(
         }
         let mut response = response;
         let mut limited = classified.as_ref().is_some_and(|e| e.kind == AccountErrorKind::QuotaExhausted);
-        let decoded_quota_reset = prelude
-            .error
-            .as_ref()
-            .filter(|_| limited)
-            .map(|(error, _)| quota_hint(lane, &headers, error.reset, received_at).map_or(received_at, |hint| hint.until));
+        if let Some((_, raw)) = &prelude.error {
+            header_reset = header_cooldown(lane, &headers, received_at);
+            body_reset = google_reset_hint(raw, &headers, received_at).0;
+        }
+        let decoded_quota_reset = (limited && prelude.error.is_some())
+            .then(|| merge_quota_hints(lane, &headers, header_reset, body_reset).map_or(received_at, |hint| hint.until));
         let cooldown = worker_settled_cooldown.or_else(|| {
             limited.then(|| {
-                if let Some((error, _)) = &prelude.error {
-                    header_reset = header_cooldown(lane, &headers, received_at);
-                    body_reset = error.reset;
-                }
                 let hint = merge_quota_hints(lane, &headers, header_reset, body_reset);
-                let mut cooldown = quota_deadline(hint, policy.failover_cooldown_secs, Utc::now());
-                cooldown.verified_reset &= quota_body_verified.unwrap_or(true);
-                cooldown
+                quota_deadline(hint, policy.failover_cooldown_secs, Utc::now()).with_verified_reset(quota_body_verified.unwrap_or(true))
             })
         });
+        if !status.is_success() {
+            proxy
+                .record_recent_error(RecentUpstreamError {
+                    timestamp: received_at,
+                    account_id: crate::error_classify::scrub_label(&account.id, &account_secrets(&account)),
+                    lane: lane.name(),
+                    scope: model_cooldown_scope(lane, model),
+                    status: Some(status.as_u16()),
+                    reason: classified.as_ref().map_or("http_error", |e| e.kind.as_str()),
+                    parsed_delay_secs: parse_retry_after(&headers, received_at).map(|d| d.as_secs()),
+                    parsed_reset_at: body_reset.map(|hint| hint.cooldown.until).or(header_reset.map(|hint| hint.until)),
+                    chosen_until: cooldown.map(|hint| hint.until),
+                    verified_reset: cooldown.is_some_and(|hint| hint.verified_reset),
+                })
+                .await;
+        }
         let mut quota_until = cooldown.filter(|_| lane == Lane::Google).map(|cooldown| cooldown.until);
         let failover = classified.as_ref().is_some_and(|e| {
             e.kind.is_blocking()
                 || limited
                 || (e.kind == AccountErrorKind::UpstreamUnavailable && (oauth_unavailable || policy.switch_on_server_error))
         });
+        let failover =
+            failover || (touch.is_some() && (status.is_server_error() || (status.is_success() && prelude.stream_error.is_some())));
         exchange.attempt(
             &account,
             previous_session_account,
@@ -1083,22 +1390,18 @@ pub(crate) async fn forward_authorized(
             }
             drop(quota_reader.take());
         }
-        if limited && worker_upstream.is_none() {
-            proxy.schedule_usage_refresh(account.id.clone()).await;
+        if limited && !worker_http_error_accounted && (worker_upstream.is_none() || worker_origin.is_some()) {
+            proxy.schedule_usage_refresh_on_origin(account.id.clone(), worker_origin.clone()).await;
+        }
+        if !status.is_success() || prelude.stream_error.is_some() {
+            drop(touch.take());
         }
         if failover {
-            let has_next = {
+            next_account = {
                 let mut state = proxy.state.write().await;
-                let now = Utc::now();
-                // Preview on the real scheduler; retries do not increment the round-robin cursor.
-                let has_next = pick(&mut state.pool, &exchange, &tried, now).is_some();
-                #[cfg(test)]
-                if has_next {
-                    let _ = AFTER_FAILOVER_PREVIEW.try_with(|hook| hook(&mut state.pool));
-                }
-                has_next
+                acquire(&mut state.pool, &exchange, &tried, Utc::now())
             };
-            if has_next {
+            if next_account.is_some() {
                 last_decoded_quota_reset = decoded_quota_reset.or(last_decoded_quota_reset);
                 let reader = worker_pending_handle
                     .map(|handle| tokio::spawn(async move { handle.await.ok().and_then(|res| res.ok()).map(|cooldown| cooldown.until) }))
@@ -1110,7 +1413,7 @@ pub(crate) async fn forward_authorized(
                             let mut response = response.take().unwrap();
                             tokio::spawn(async move {
                                 body.read(&mut response, deadline, true).await;
-                                body.settle_google_quota(&proxy, &account, &model, &headers, header_until, quota_reader)
+                                body.settle_google_quota(&proxy, &account, &model, &headers, (header_until, quota_reader), None)
                                     .await
                                     .ok()
                                     .map(|cooldown| cooldown.until)
@@ -1138,7 +1441,7 @@ pub(crate) async fn forward_authorized(
                 }
             } else if let Some((header_until, mut body)) = pending_quota_body {
                 body.read(response.as_mut().unwrap(), deadline, true).await;
-                match body.settle_google_quota(&proxy, &account, model, &headers, header_until, quota_reader).await {
+                match body.settle_google_quota(&proxy, &account, model, &headers, (header_until, quota_reader), None).await {
                     Ok(cooldown) => quota_until = Some(cooldown.until),
                     Err(error) => {
                         limited = false;
@@ -1153,7 +1456,7 @@ pub(crate) async fn forward_authorized(
             if let Some(until) = quota_until {
                 retained_quota.push(RetainedQuota { account: account.clone(), until: Some(until), reader: None });
             }
-            let (alternate, quota, unavailable) = pick_or_quota(&exchange, &tried, &mut retained_quota).await;
+            let (alternate, quota, unavailable) = pick_or_quota(&exchange, &mut tried, &mut retained_quota, &mut waited).await;
             if alternate.is_some() {
                 next_account = alternate;
                 last_decoded_quota_reset = decoded_quota_reset.or(last_decoded_quota_reset);
@@ -1196,15 +1499,16 @@ pub(crate) async fn forward_authorized(
             exchange.finish(Some(status), "http_error", prelude.usage, Some(millis(began.elapsed())), None).await;
             return lane_error(lane, status, "upstream inference failed");
         }
-        let worker_stream_outcome = (worker_upstream.is_some() && lane == Lane::Google && status.is_success()).then(|| {
-            WorkerStreamOutcome::new(
-                proxy.clone(),
-                account.clone(),
-                exchange.model.clone(),
-                headers.clone(),
-                policy.failover_cooldown_secs,
-                started,
-            )
+        let worker_stream_outcome = worker_origin.filter(|_| status.is_success()).map(|origin| {
+            WorkerStreamOutcome::new(WorkerStreamContext {
+                proxy: proxy.clone(),
+                account: account.clone(),
+                model: exchange.model.clone(),
+                headers: headers.clone(),
+                fallback: policy.failover_cooldown_secs,
+                request_at: started,
+                origin,
+            })
         });
         let mut guard = RecordOnDrop(Some(exchange), None, worker_stream_outcome.clone());
         if prelude.stream_error.is_some()
@@ -1216,6 +1520,7 @@ pub(crate) async fn forward_authorized(
             outcome.dispatch_transport_error().await;
         }
         if status.is_success()
+            && !borrowed
             && let Some(ex) = guard.0.as_ref()
         {
             let mut state = proxy.state.write().await;
@@ -1239,6 +1544,8 @@ pub(crate) async fn forward_authorized(
             proxy: proxy.clone(),
             guard,
             _in_flight: in_flight,
+            touch,
+            touch_evidenced: false,
             account,
             status,
             started: began,
@@ -1447,26 +1754,122 @@ fn google_near_expiry_reset_keeps_transport_backoff_without_a_body_delay() {
     assert!(!response.headers().contains_key(POOL_QUOTA_HEADER));
 }
 
+async fn complete_live_touch(
+    proxy: &Arc<Proxy>,
+    account: &Account,
+    touch: Option<TouchGuard>,
+    origin: Option<reqwest::Url>,
+    allow_refresh: bool,
+) {
+    if let Some(touch) = touch {
+        touch.succeed();
+        if allow_refresh {
+            proxy.schedule_touched_usage_refresh(account.clone(), origin).await;
+        }
+    }
+}
+
 pub(crate) async fn run_window_start(
     proxy: Arc<Proxy>,
     account: &Account,
     model: &str,
-    request: reqwest::RequestBuilder,
-) -> Result<(), ()> {
+    request: impl Fn(&Account) -> reqwest::RequestBuilder,
+) -> Result<Option<Account>, ()> {
     let mut exchange = Exchange::new(proxy.clone(), account.lane, model, None, None, None, ActivityPurpose::WindowStarter);
     let began = Instant::now();
     let started = Utc::now();
-    let response = request.timeout(Duration::from_secs(45)).send().await;
+    let mut refreshed = None;
+    let mut response = request(account).timeout(Duration::from_secs(45)).send().await;
+    let mut prefetched_error: Option<(StatusCode, HeaderMap, ErrorPrefix)> = None;
+    let mut refresh_error: Option<AccountError> = None;
+    if !account.api_key
+        && let Ok(res) = &mut response
+    {
+        let status = res.status();
+        let should_refresh = if status == StatusCode::UNAUTHORIZED {
+            true
+        } else if account.lane == Lane::Google && status == StatusCode::FORBIDDEN {
+            let headers = res.headers().clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            let wait = error_prefix_deadline(account.lane, status, &headers, deadline);
+            let mut prefix = ErrorPrefix::default();
+            prefix.read(res, wait, true).await;
+            let auth_expired = (prefix.complete || !prefix.diagnostic().is_empty())
+                && classify_upstream_http_error(
+                    account.lane,
+                    status,
+                    &headers,
+                    prefix.diagnostic(),
+                    AccountErrorSource::Inference,
+                    &account_secrets(account),
+                )
+                .is_some_and(|err| err.kind == AccountErrorKind::AuthExpired);
+            prefetched_error = Some((status, headers, prefix));
+            auth_expired
+        } else {
+            false
+        };
+        if should_refresh && account.refresh.is_some() {
+            match proxy.token_account(account, true).await {
+                Ok(fresh)
+                    if fresh.access != account.access
+                        && proxy
+                            .state
+                            .read()
+                            .await
+                            .pool
+                            .accounts
+                            .get(&fresh.id)
+                            .is_some_and(|current| current.same_credential(&fresh) && current.eligible(Utc::now(), model)) =>
+                {
+                    prefetched_error = None;
+                    response = request(&fresh).timeout(Duration::from_secs(45)).send().await;
+                    refreshed = Some(fresh);
+                }
+                Ok(_) => {}
+                Err(error) => refresh_error = Some(*error),
+            }
+        }
+    }
+    let account = refreshed.as_ref().unwrap_or(account);
     let mut usage = Usage::default();
     let mut quota_reader = None;
     let mut quota_body_verified = None;
     let fallback = proxy.state.read().await.pool.policy.failover_cooldown_secs;
-    let (status, outcome, limited, error) = if let Ok(mut response) = response {
+    let (status, outcome, limited, error) = if let Some((status, headers, prefix)) = prefetched_error {
+        let now = Utc::now();
+        let header_reset = header_cooldown(account.lane, &headers, now);
+        // A160: match inference-path error precedence: never classify an incomplete empty 403
+        // body as account-level blocking, and never let OAuthRefresh `Other` hide upstream 401.
+        let error = if refresh_error.as_ref().is_some_and(|e| e.kind != AccountErrorKind::Other) {
+            refresh_error
+        } else if status != StatusCode::FORBIDDEN || prefix.complete || !prefix.diagnostic().is_empty() {
+            classify_upstream_http_error(
+                account.lane,
+                status,
+                &headers,
+                prefix.diagnostic(),
+                AccountErrorSource::Inference,
+                &account_secrets(account),
+            )
+            .or(refresh_error)
+        } else {
+            refresh_error
+        };
+        let limited = error.as_ref().filter(|e| e.kind == AccountErrorKind::QuotaExhausted).map(|_| {
+            let (body_reset, verified) = if account.lane == Lane::Google { prefix.quota_evidence(&headers, now) } else { (None, true) };
+            quota_body_verified = Some(verified);
+            quota_deadline(merge_quota_hints(account.lane, &headers, header_reset, body_reset), fallback, Utc::now())
+                .with_verified_reset(verified)
+        });
+        (Some(status), "http_error", limited, error)
+    } else if let Ok(mut response) = response {
         let status = response.status();
         if !status.is_success() {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
             let headers = response.headers().clone();
             let google_quota = account.lane == Lane::Google && status == StatusCode::TOO_MANY_REQUESTS;
+            let google_json_error = account.lane == Lane::Google && matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN);
             let now = Utc::now();
             let header_reset = header_cooldown(account.lane, &headers, now);
             if google_quota {
@@ -1475,50 +1878,70 @@ pub(crate) async fn run_window_start(
             }
             let wait = if google_quota { deadline } else { error_prefix_deadline(account.lane, status, &headers, deadline) };
             let mut prefix = ErrorPrefix::default();
-            prefix.read(&mut response, wait, google_quota).await;
+            prefix.read(&mut response, wait, google_json_error).await;
             let body = prefix.diagnostic();
-            let error = classify_upstream_http_error(
-                account.lane,
-                status,
-                &headers,
-                body,
-                AccountErrorSource::Inference,
-                &account_secrets(account),
-            );
+            let error = if refresh_error.as_ref().is_some_and(|e| e.kind != AccountErrorKind::Other) {
+                refresh_error
+            } else if status != StatusCode::FORBIDDEN || prefix.complete || !body.is_empty() {
+                classify_upstream_http_error(account.lane, status, &headers, body, AccountErrorSource::Inference, &account_secrets(account))
+                    .or(refresh_error)
+            } else {
+                refresh_error
+            };
             let limited = error.as_ref().filter(|e| e.kind == AccountErrorKind::QuotaExhausted).map(|_| {
-                let (body_reset, verified) = if google_quota { prefix.quota_evidence(Utc::now()) } else { (None, true) };
+                let (body_reset, verified) = if account.lane == Lane::Google { prefix.quota_evidence(&headers, now) } else { (None, true) };
                 quota_body_verified = Some(verified);
-                let mut cooldown =
-                    quota_deadline(merge_quota_hints(account.lane, &headers, header_reset, body_reset), fallback, Utc::now());
-                cooldown.verified_reset &= verified;
-                cooldown
+                quota_deadline(merge_quota_hints(account.lane, &headers, header_reset, body_reset), fallback, Utc::now())
+                    .with_verified_reset(verified)
             });
             (Some(status), "http_error", limited, error)
         } else {
             let sse = is_sse(response.headers());
-            let error = match crate::bounded_body(response, 256 * 1024).await {
-                Ok(body) if sse => SseObserver::frame(&body, &mut usage, account).0,
-                Ok(body) => {
-                    if let Ok(raw) = serde_json::from_slice(&body) {
-                        usage.observe(&raw, account.lane);
+            let headers = response.headers().clone();
+            let now = Utc::now();
+            let (error, embedded_reset) = match crate::bounded_body(response, 256 * 1024).await {
+                Ok(body) if body.is_empty() => (Some(inference_error("upstream returned an empty rolling-window start response")), None),
+                Ok(body) if sse => {
+                    let (error, reset) = SseObserver::frame(&body, &mut usage, account, &headers);
+                    if error.is_some() {
+                        (error, reset)
+                    } else if usage.has_output_tokens() || sse_has_window_start_completion(account.lane, &body) {
+                        (None, None)
+                    } else {
+                        (Some(inference_error("upstream returned no generation result for rolling-window start")), None)
                     }
-                    None
                 }
-                Err(message) => Some(local_error(AccountErrorKind::UpstreamUnavailable, AccountErrorSource::Stream, message)),
+                Ok(body) => match serde_json::from_slice::<Value>(&body) {
+                    Ok(raw) => {
+                        usage.observe(&raw, account.lane);
+                        let provider_error = if account.lane == Lane::Google {
+                            classify_google_stream_error(&raw, account, &headers, now)
+                        } else {
+                            classify_sse_error(account.lane, "", &body, &account_secrets(account)).map(|error| (error, None))
+                        };
+                        if let Some((error, reset)) = provider_error {
+                            (Some(error), reset)
+                        } else if usage.has_output_tokens() || json_has_window_start_completion(account.lane, &raw) {
+                            (None, None)
+                        } else {
+                            (Some(inference_error("upstream returned no generation result for rolling-window start")), None)
+                        }
+                    }
+                    Err(_) => (Some(inference_error("upstream returned an invalid rolling-window start response")), None),
+                },
+                Err(message) => (Some(local_error(AccountErrorKind::UpstreamUnavailable, AccountErrorSource::Stream, message)), None),
             };
-            (Some(status), if error.is_some() { "stream_error" } else { "success" }, None, error)
+            let limited = error
+                .as_ref()
+                .filter(|e| e.kind == AccountErrorKind::QuotaExhausted && e.source == AccountErrorSource::Stream)
+                .map(|_| quota_deadline(quota_hint(account.lane, &headers, embedded_reset, now), fallback, Utc::now()));
+            (Some(status), if error.is_some() { "stream_error" } else { "success" }, limited, error)
         }
     } else {
         (None, "upstream_error", None, Some(inference_error("upstream window start request failed")))
     };
     exchange.attempt(account, None, started, began, status, outcome);
     let success = outcome == "success";
-    let limited = limited.or_else(|| {
-        error
-            .as_ref()
-            .filter(|e| e.kind == AccountErrorKind::QuotaExhausted && e.source == AccountErrorSource::Stream)
-            .map(|_| quota_deadline(None, fallback, Utc::now()))
-    });
     if success || error.is_some() {
         result(&proxy, account, model, limited, success, started, quota_reader.as_ref().zip(quota_body_verified)).await;
     }
@@ -1536,7 +1959,7 @@ pub(crate) async fn run_window_start(
         proxy.schedule_usage_refresh(account.id.clone()).await;
     }
     exchange.finish(status, outcome, usage, Some(millis(began.elapsed())), None).await;
-    if success { Ok(()) } else { Err(()) }
+    if success { Ok(refreshed) } else { Err(()) }
 }
 
 fn extract_google_session(headers: &HeaderMap, raw: &Value) -> Option<String> {
@@ -1827,13 +2250,25 @@ struct ErrorPrefix {
 }
 
 impl ErrorPrefix {
-    fn quota_evidence(&self, now: DateTime<Utc>) -> (Option<Cooldown>, bool) {
+    fn quota_evidence(&self, headers: &HeaderMap, now: DateTime<Utc>) -> (Option<BodyReset>, bool) {
         let prefix = self.chunks[0].as_deref().unwrap_or_default();
-        if let Some(end) = self.json_end {
-            let (mut reset, verified) = serde_json::from_slice(&prefix[..end]).map_or((None, false), |raw| google_reset_hint(&raw, now));
-            let verified = verified && self.chunks[1].is_none();
-            if let Some(hint) = reset.as_mut() {
-                hint.verified_reset &= verified;
+        let json_slice = self
+            .json_end
+            .map(|end| &prefix[..end])
+            .or_else(|| (self.complete && matches!(prefix.trim_ascii_start().first(), Some(b'{' | b'['))).then_some(prefix));
+        if let Some(slice) = json_slice {
+            let (mut reset, mut verified) =
+                serde_json::from_slice(slice).map_or((None, false), |raw| google_reset_hint(&raw, headers, now));
+            if self.chunks[1].is_some() {
+                verified = false;
+                if let Some(hint) = reset.as_mut() {
+                    hint.cooldown = hint.cooldown.with_verified_reset(false);
+                }
+            } else if !verified
+                && let Some(hint) = reset.as_mut()
+                && hint.cooldown.verified_reset
+            {
+                hint.cooldown = hint.cooldown.with_verified_reset(false);
             }
             (reset, verified)
         } else {
@@ -1843,12 +2278,12 @@ impl ErrorPrefix {
 
     async fn settle_google_quota(
         &self,
-        proxy: &Proxy,
+        proxy: &Arc<Proxy>,
         account: &Account,
         model: &str,
         headers: &HeaderMap,
-        header: Cooldown,
-        reader: Option<QuotaReader>,
+        (header, reader): (Cooldown, Option<QuotaReader>),
+        origin: Option<reqwest::Url>,
     ) -> Result<Cooldown, Box<AccountError>> {
         if let Some(error) = classify_upstream_http_error(
             Lane::Google,
@@ -1867,15 +2302,19 @@ impl ErrorPrefix {
             return Err(Box::new(error));
         }
         let now = Utc::now();
-        let (reset, verified) = self.quota_evidence(now);
-        let mut merged = merge_quota_hints(Lane::Google, headers, Some(header), reset).unwrap_or(header);
-        merged.verified_reset &= verified;
+        let (reset, verified) = self.quota_evidence(headers, now);
+        let merged = merge_quota_hints(Lane::Google, headers, Some(header), reset).unwrap_or(header).with_verified_reset(verified);
         if let Some(reader) = reader {
             let mut state = proxy.state.write().await;
             if let Some(current) = state.pool.accounts.get_mut(&account.id).filter(|a| a.same_credential(account))
                 && current.finish_google_quota_read(&reader, (!verified).then_some(merged.until))
             {
                 apply_quota(current, model, merged, now);
+                drop(state);
+                proxy.persist_cooldown_state().await;
+                if reset.is_some_and(|hint| hint.authoritative_backoff) {
+                    proxy.schedule_usage_refresh_on_origin(account.id.clone(), origin).await;
+                }
             }
         }
         Ok(merged)
@@ -1987,11 +2426,11 @@ fn cooldown_after(now: DateTime<Utc>, seconds: i64) -> DateTime<Utc> {
 
 fn clamp_cooldown(now: DateTime<Utc>, at: DateTime<Utc>) -> Cooldown {
     let until = at.clamp(cooldown_after(now, 1), cooldown_after(now, MAX_COOLDOWN_SECS));
-    Cooldown { until, verified_reset: until == at }
+    Cooldown::new(until, until == at, now)
 }
 
 fn upstream_delay(now: DateTime<Utc>, seconds: f64) -> Cooldown {
-    Cooldown { until: cooldown_after(now, seconds.ceil() as i64), verified_reset: (1.0..=MAX_COOLDOWN_SECS as f64).contains(&seconds) }
+    Cooldown::new(cooldown_after(now, seconds.ceil() as i64), (1.0..=MAX_COOLDOWN_SECS as f64).contains(&seconds), now)
 }
 
 fn is_rate_limit_reset(name: &str) -> bool {
@@ -2000,10 +2439,7 @@ fn is_rate_limit_reset(name: &str) -> bool {
 
 pub(crate) fn header_cooldown(lane: Lane, headers: &HeaderMap, now: DateTime<Utc>) -> Option<Cooldown> {
     let digits = |raw: &str| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
-    let verify = |mut cooldown: Cooldown, strict| {
-        cooldown.verified_reset &= strict;
-        cooldown
-    };
+    let verify = Cooldown::with_verified_reset;
     let clamp = |at| clamp_cooldown(now, at);
     let epoch =
         |n| clamp(DateTime::from_timestamp(n, 0).unwrap_or(if n < 0 { DateTime::<Utc>::MIN_UTC } else { DateTime::<Utc>::MAX_UTC }));
@@ -2113,9 +2549,9 @@ pub(crate) fn header_cooldown(lane: Lane, headers: &HeaderMap, now: DateTime<Utc
 }
 
 #[cfg(test)]
-fn body_reset_hint(body: &[u8], now: DateTime<Utc>) -> Option<Cooldown> {
+fn body_reset_hint(body: &[u8], headers: &HeaderMap, now: DateTime<Utc>) -> Option<BodyReset> {
     let raw: Value = serde_json::from_slice(body).ok()?;
-    google_reset_hint(&raw, now).0
+    google_reset_hint(&raw, headers, now).0
 }
 
 fn google_detail_kind(detail: &Value) -> Option<&str> {
@@ -2124,82 +2560,144 @@ fn google_detail_kind(detail: &Value) -> Option<&str> {
 
 fn google_reset_delay(value: &Value, now: DateTime<Utc>) -> Option<Cooldown> {
     let (secs, strict) = duration_seconds(value.as_str()?)?;
-    let mut hint = upstream_delay(now, secs);
-    hint.verified_reset &= strict;
-    Some(hint)
+    Some(upstream_delay(now, secs).with_verified_reset(strict))
 }
 
 fn google_reset_timestamp(value: &Value, now: DateTime<Utc>) -> Option<Cooldown> {
     value.as_str()?.parse::<DateTime<Utc>>().ok().map(|at| clamp_cooldown(now, at))
 }
 
-fn google_reset_hint(raw: &Value, now: DateTime<Utc>) -> (Option<Cooldown>, bool) {
-    fn collect(raw: &Value, now: DateTime<Utc>, verified: &mut bool) -> Option<Cooldown> {
-        if let Value::Array(items) = raw {
-            return items.iter().filter_map(|item| collect(item, now, verified)).reduce(Cooldown::merge);
-        }
-        let error = raw.get("error").or_else(|| raw.pointer("/response/error"))?;
-        // An item may omit its status in a 429 body, but an explicit non-quota error cannot attest a quota reset.
-        if !error.get("code").is_none_or(|code| matches!(code.as_u64(), Some(8 | 429)))
-            || !error.get("status").is_none_or(|status| matches!(status.as_str(), Some("RESOURCE_EXHAUSTED" | "QUOTA_EXHAUSTED")))
-        {
-            return None;
-        }
-        let mut parse = |value: Option<&Value>, parse: fn(&Value, DateTime<Utc>) -> Option<Cooldown>| {
-            let hint = parse(value?, now);
-            *verified &= hint.is_some_and(|hint| hint.verified_reset);
-            hint
-        };
-        error
-            .get("details")?
-            .as_array()?
-            .iter()
-            .flat_map(|detail| match google_detail_kind(detail) {
-                Some("google.rpc.RetryInfo" | "RetryInfo") => [parse(detail.get("retryDelay"), google_reset_delay), None],
-                Some("google.rpc.ErrorInfo" | "ErrorInfo") => [
-                    parse(detail.pointer("/metadata/quotaResetDelay"), google_reset_delay),
-                    parse(detail.pointer("/metadata/quotaResetTimeStamp"), google_reset_timestamp),
-                ],
-                _ => [None, None],
-            })
-            .flatten()
-            .reduce(Cooldown::merge)
-    }
-    let mut verified = true;
-    let mut reset = collect(raw, now, &mut verified);
-    if let Some(hint) = reset.as_mut() {
-        hint.verified_reset &= verified;
-    }
-    (reset, verified)
+#[derive(Clone, Copy)]
+struct BodyReset {
+    cooldown: Cooldown,
+    /// Bursts and inconsistent reset evidence cannot be extended by a generic reset header.
+    authoritative_backoff: bool,
 }
 
-fn merge_quota_hints(lane: Lane, headers: &HeaderMap, header: Option<Cooldown>, body: Option<Cooldown>) -> Option<Cooldown> {
-    let mut cooldown = header.into_iter().chain(body).reduce(Cooldown::merge)?;
+fn google_reset_hint(raw: &Value, headers: &HeaderMap, now: DateTime<Utc>) -> (Option<BodyReset>, bool) {
+    if let Value::Array(items) = raw {
+        let mut corrupted = false;
+        let mut reset = items
+            .iter()
+            .filter_map(|item| {
+                let (hint, proof) = google_reset_hint(item, headers, now);
+                let burst_only = hint.is_some_and(|h| h.cooldown.quota_until.is_none() && h.cooldown.burst_until.is_some());
+                if !proof && !burst_only {
+                    corrupted = true;
+                }
+                hint
+            })
+            .reduce(|a, b| BodyReset {
+                cooldown: a.cooldown.merge(b.cooldown),
+                authoritative_backoff: a.authoritative_backoff || b.authoritative_backoff,
+            });
+        if corrupted && let Some(hint) = reset.as_mut() {
+            hint.cooldown = hint.cooldown.with_verified_reset(false);
+        }
+        let verified = !corrupted && reset.is_none_or(|h| h.cooldown.verified_reset);
+        return (reset, verified);
+    }
+    let error = crate::error_classify::error_payload(raw);
+    let details = error["details"].as_array();
+    let is_info = |detail: &Value| matches!(google_detail_kind(detail), Some("google.rpc.ErrorInfo" | "ErrorInfo"));
+    let is_retry = |detail: &Value| matches!(google_detail_kind(detail), Some("google.rpc.RetryInfo" | "RetryInfo"));
+    let has_quota_reason = details.is_some_and(|details| {
+        details.iter().any(|d| {
+            is_info(d)
+                && matches!(
+                    d["reason"].as_str(),
+                    Some("QUOTA_EXCEEDED" | "RESOURCE_EXHAUSTED" | "RATE_LIMIT_EXCEEDED" | "MODEL_CAPACITY_EXHAUSTED")
+                )
+        })
+    });
+    if !has_quota_reason
+        && (!error.get("code").is_none_or(|code| matches!(code.as_u64(), Some(8 | 429)))
+            || !error.get("status").is_none_or(|status| matches!(status.as_str(), Some("RESOURCE_EXHAUSTED" | "QUOTA_EXHAUSTED"))))
+    {
+        return (None, true);
+    }
+    let Some(details) = details else { return (None, true) };
+    if details.iter().any(|d| is_info(d) && matches!(d["reason"].as_str(), Some("MODEL_CAPACITY_EXHAUSTED" | "RATE_LIMIT_EXCEEDED"))) {
+        let retry = details
+            .iter()
+            .filter(|d| is_retry(d))
+            .filter_map(|d| duration_seconds(d["retryDelay"].as_str()?))
+            .filter(|(secs, _)| *secs > 0.0)
+            .map(|(secs, _)| secs.ceil().min(60.0) as i64)
+            .min();
+        let secs =
+            retry.or_else(|| crate::error_classify::parse_retry_after(headers, now).map(|d| d.as_secs().min(60) as i64)).unwrap_or(15);
+        return (Some(BodyReset { cooldown: Cooldown::burst(cooldown_after(now, secs), now), authoritative_backoff: true }), false);
+    }
+    let mut verified = true;
+    let mut parse = |value: Option<&Value>, parse: fn(&Value, DateTime<Utc>) -> Option<Cooldown>| {
+        let hint = parse(value?, now);
+        verified &= hint.is_some_and(|hint| hint.verified_reset);
+        hint
+    };
+    let prefer_valid = |a: Cooldown, b: Cooldown| match (a.verified_reset, b.verified_reset) {
+        (true, false) => a,
+        (false, true) => b,
+        _ => a.merge(b),
+    };
+    let mut delay = None;
+    let mut timestamp = None;
+    for detail in details {
+        let next_delay = if is_retry(detail) {
+            parse(detail.get("retryDelay"), google_reset_delay)
+        } else if is_info(detail) {
+            let next = parse(detail.pointer("/metadata/quotaResetTimeStamp"), google_reset_timestamp);
+            timestamp = timestamp.into_iter().chain(next).reduce(prefer_valid);
+            parse(detail.pointer("/metadata/quotaResetDelay"), google_reset_delay)
+        } else {
+            None
+        };
+        delay = delay.into_iter().chain(next_delay).reduce(prefer_valid);
+    }
+    if let (Some(delay), Some(timestamp)) = (delay.filter(|c| c.verified_reset), timestamp.filter(|c| c.verified_reset))
+        && (delay.until - timestamp.until).abs() > TimeDelta::seconds(120)
+    {
+        let cooldown = Cooldown::new(delay.until.min(timestamp.until), false, now);
+        return (Some(BodyReset { cooldown, authoritative_backoff: true }), false);
+    }
+    let hint = delay.into_iter().chain(timestamp).reduce(prefer_valid);
+    (hint.map(|cooldown| BodyReset { cooldown, authoritative_backoff: false }), hint.map_or(verified, |hint| hint.verified_reset))
+}
+
+fn merge_quota_hints(lane: Lane, headers: &HeaderMap, header: Option<Cooldown>, body: Option<BodyReset>) -> Option<Cooldown> {
     // A later body hint can extend the cooldown, but cannot rehabilitate an unusable header.
     let reset_header = headers.contains_key(header::RETRY_AFTER)
         || (lane == Lane::Google && headers.keys().any(|name| is_rate_limit_reset(name.as_str())));
-    cooldown.verified_reset &= !reset_header || header.is_some_and(|hint| hint.verified_reset);
-    Some(cooldown)
+    let header_valid = !reset_header || header.is_some_and(|hint| hint.verified_reset);
+    if let Some(hint) = body.filter(|hint| hint.authoritative_backoff) {
+        return Some(hint.cooldown.with_verified_reset(header_valid));
+    }
+    let cooldown = header.into_iter().chain(body.map(|hint| hint.cooldown)).reduce(Cooldown::merge)?;
+    Some(cooldown.with_verified_reset(header_valid))
 }
 
-fn quota_hint(lane: Lane, headers: &HeaderMap, body: Option<Cooldown>, now: DateTime<Utc>) -> Option<Cooldown> {
+fn quota_hint(lane: Lane, headers: &HeaderMap, body: Option<BodyReset>, now: DateTime<Utc>) -> Option<Cooldown> {
     merge_quota_hints(lane, headers, header_cooldown(lane, headers, now), body)
 }
 
 fn quota_deadline(hint: Option<Cooldown>, fallback: u64, now: DateTime<Utc>) -> Cooldown {
-    hint.unwrap_or_else(|| Cooldown { until: cooldown_after(now, fallback.min(MAX_COOLDOWN_SECS as u64) as i64), verified_reset: false })
+    hint.unwrap_or_else(|| Cooldown::new(cooldown_after(now, fallback.min(MAX_COOLDOWN_SECS as u64) as i64), false, now))
 }
 
 #[cfg(test)]
 pub(crate) fn body_cooldown(lane: Lane, body: &[u8], fallback: u64, now: DateTime<Utc>) -> Cooldown {
-    quota_deadline((lane == Lane::Google).then(|| body_reset_hint(body, now)).flatten(), fallback, now)
+    cooldown_at(lane, &HeaderMap::new(), body, fallback, now)
+}
+
+#[cfg(test)]
+pub(crate) fn cooldown_at(lane: Lane, headers: &HeaderMap, body: &[u8], fallback: u64, now: DateTime<Utc>) -> Cooldown {
+    let body = (lane == Lane::Google).then(|| body_reset_hint(body, headers, now)).flatten();
+    quota_deadline(quota_hint(lane, headers, body, now), fallback, now)
 }
 
 #[cfg(test)]
 pub(crate) fn cooldown(lane: Lane, headers: &HeaderMap, body: &[u8], fallback: u64) -> DateTime<Utc> {
-    let now = Utc::now();
-    let body = (lane == Lane::Google).then(|| body_reset_hint(body, now)).flatten();
-    quota_deadline(quota_hint(lane, headers, body, now), fallback, now).until
+    cooldown_at(lane, headers, body, fallback, Utc::now()).until
 }
 
 async fn result(
@@ -2280,6 +2778,7 @@ async fn discard_google_quota_read(proxy: &Proxy, account: &Account, reader: &Qu
 }
 
 fn apply_quota(account: &mut Account, model: &str, until: Cooldown, now: DateTime<Utc>) {
+    let until = Cooldown { recorded_at: Some(now), ..until };
     if let Some(scope) = model_cooldown_scope(account.lane, model) {
         account.scoped_cooldowns.retain(|_, c| c.until > now);
         account.scoped_cooldowns.entry(scope).and_modify(|old| *old = old.merge(until)).or_insert(until);
@@ -2303,6 +2802,10 @@ struct Usage {
 }
 
 impl Usage {
+    fn has_output_tokens(self) -> bool {
+        self.explicit_output > 0 || self.thinking > 0
+    }
+
     fn observe(&mut self, raw: &Value, lane: Lane) {
         if let Value::Array(items) = raw {
             for item in items {
@@ -2415,7 +2918,6 @@ fn inspect_google(headers: &HeaderMap) -> bool {
 #[derive(Clone, Copy)]
 struct GoogleError {
     status: StatusCode,
-    reset: Option<Cooldown>,
 }
 
 impl GoogleError {
@@ -2425,8 +2927,7 @@ impl GoogleError {
         }
         let nested = raw.pointer("/response/error")?.as_object()?;
         let synthetic = json!({ "error": nested });
-        let (mut error, _) = Self::from_frame(&synthetic)?;
-        error.reset = google_reset_hint(raw, Utc::now()).0;
+        let (error, _) = Self::from_frame(&synthetic)?;
         Some((error, raw))
     }
 
@@ -2459,6 +2960,15 @@ impl GoogleError {
         ];
         let http = match (code, rpc) {
             (Some(8 | 429), _) | (_, Some("RESOURCE_EXHAUSTED")) => Some(429),
+            (Some(16 | 401), _) | (_, Some("UNAUTHENTICATED")) => Some(401),
+            (None, None)
+                if error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|message| google_expired_credentials(&message.to_ascii_lowercase())) =>
+            {
+                Some(401)
+            }
             _ => code
                 .and_then(|n| u16::try_from(n).ok())
                 .and_then(|n| if n >= 400 { Some(n) } else { RPC.get(usize::from(n)).map(|(_, http)| *http) })
@@ -2468,7 +2978,7 @@ impl GoogleError {
             .and_then(|n| StatusCode::from_u16(n).ok())
             .filter(|status| status.is_client_error() || status.is_server_error())
             .unwrap_or(StatusCode::BAD_GATEWAY);
-        Some((Self { status, reset: google_reset_hint(raw, Utc::now()).0 }, raw))
+        Some((Self { status }, raw))
     }
 
     fn classify(self, raw: &Value, account: &Account, source: AccountErrorSource) -> Option<AccountError> {
@@ -2496,6 +3006,94 @@ fn google_has_output(raw: &Value) -> bool {
     raw.get("candidates").or_else(|| raw.pointer("/response/candidates")).and_then(Value::as_array).is_some_and(|items| {
         items.iter().any(|candidate| candidate.pointer("/content/parts").and_then(Value::as_array).is_some_and(|parts| !parts.is_empty()))
     })
+}
+
+fn classify_google_stream_error(
+    raw: &Value,
+    account: &Account,
+    headers: &HeaderMap,
+    now: DateTime<Utc>,
+) -> Option<(AccountError, Option<BodyReset>)> {
+    let (error, detail) = raw
+        .as_array()
+        .and_then(|items| items.iter().find_map(GoogleError::from_worker_object))
+        .or_else(|| GoogleError::from_worker_object(raw))?;
+    let classified =
+        error.classify(detail, account, AccountErrorSource::Stream).unwrap_or_else(|| inference_error("provider rejected stream"));
+    Some((classified, google_reset_hint(detail, headers, now).0))
+}
+
+pub(crate) fn google_payload_has_generation_evidence(raw: &Value) -> bool {
+    let mut usage = Usage::default();
+    usage.observe(raw, Lane::Google);
+    usage.has_output_tokens() || json_has_window_start_completion(Lane::Google, raw)
+}
+
+fn json_has_window_start_completion(lane: Lane, raw: &Value) -> bool {
+    if let Value::Array(items) = raw {
+        return items.iter().any(|item| json_has_window_start_completion(lane, item));
+    }
+    if raw.get("error").is_some_and(|v| !v.is_null())
+        || raw.pointer("/response/error").is_some_and(|v| !v.is_null())
+        || matches!(raw.get("type").and_then(Value::as_str), Some("error" | "response.failed"))
+    {
+        return false;
+    }
+    match lane {
+        Lane::Google => {
+            google_has_output(raw)
+                || raw.get("candidates").or_else(|| raw.pointer("/response/candidates")).and_then(Value::as_array).is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|candidate| candidate.get("finishReason").and_then(Value::as_str).is_some_and(|reason| !reason.is_empty()))
+                })
+        }
+        Lane::Claude => {
+            raw.get("content").and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+                || raw.get("stop_reason").and_then(Value::as_str).is_some_and(|reason| !reason.is_empty())
+                || (raw.get("type").and_then(Value::as_str) == Some("content_block_delta")
+                    && raw.get("delta").is_some_and(|delta| {
+                        ["text", "partial_json", "thinking"]
+                            .into_iter()
+                            .any(|field| delta.get(field).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+                    }))
+                || (raw.get("type").and_then(Value::as_str) == Some("message_delta")
+                    && raw.pointer("/delta/stop_reason").and_then(Value::as_str).is_some_and(|reason| !reason.is_empty()))
+        }
+        Lane::Codex => {
+            (matches!(raw.get("type").and_then(Value::as_str), Some("response.completed" | "response.incomplete"))
+                && raw.get("response").is_some_and(|response| {
+                    matches!(response.get("status").and_then(Value::as_str), Some("completed" | "incomplete"))
+                        || response.get("output").and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+                }))
+                || (raw.get("type").and_then(Value::as_str) == Some("response.output_text.delta")
+                    && raw.get("delta").and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+                || (raw.get("type").and_then(Value::as_str) == Some("response.output_text.done")
+                    && raw.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+                || (raw.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && raw.get("item").is_some_and(|item| item.as_object().is_some_and(|obj| !obj.is_empty())))
+                || (matches!(raw.get("status").and_then(Value::as_str), Some("completed" | "incomplete"))
+                    && (raw.get("output").and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+                        || raw.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())))
+                || raw.get("output").and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+                || raw.get("choices").and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+        }
+        Lane::Go => raw.get("choices").and_then(Value::as_array).is_some_and(|items| !items.is_empty()),
+    }
+}
+
+fn sse_has_window_start_completion(lane: Lane, body: &[u8]) -> bool {
+    let mut frames = SseFrames::default();
+    frames.push(Bytes::copy_from_slice(body));
+    while let Some((event_bytes, complete)) = frames.take(true, false) {
+        if complete
+            && let DecodedSseEvent::Json(raw) = decode_sse_event_json(&event_bytes)
+            && json_has_window_start_completion(lane, &raw)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 const GOOGLE_FRAME_LIMIT: usize = 1024 * 1024;
@@ -2791,19 +3389,35 @@ async fn google_worker_json_prelude(
             }
         }
     }
-    if eof
-        && let Ok(raw) = serde_json::from_slice::<Value>(&buf)
-        && raw.is_object()
-    {
-        prelude.usage.observe(&raw, Lane::Google);
-        if let Some((error, err_raw)) = GoogleError::from_worker_object(&raw) {
-            prelude.error = Some((error, err_raw.clone()));
-        }
+    if eof && let Ok(raw) = serde_json::from_slice::<Value>(&buf) {
+        inspect_google_worker_json(&raw, &mut prelude);
     }
     if !buf.is_empty() {
         prelude.first = [Some(buf.into()), None];
     }
     prelude
+}
+
+fn inspect_google_worker_json(raw: &Value, prelude: &mut GooglePrelude) {
+    let items = raw.as_array().map_or_else(|| std::slice::from_ref(raw), Vec::as_slice);
+    for item in items {
+        use crate::worker::GoogleWorkerEnvelopeKind::{Data, Invalid, ProviderError};
+        match crate::worker::classify_google_worker_envelope(item) {
+            Invalid => break,
+            ProviderError => {
+                if let Some((error, detail)) = GoogleError::from_worker_object(item) {
+                    prelude.error = Some((error, detail.clone()));
+                }
+                break;
+            }
+            Data => {
+                prelude.usage.observe(item, Lane::Google);
+                if google_has_output(item) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn google_first(response: &mut reqwest::Response, first: Bytes, sse: bool, strict_sse_eof: bool) -> GooglePrelude {
@@ -2931,6 +3545,8 @@ struct Wire {
     proxy: Arc<Proxy>,
     guard: RecordOnDrop,
     _in_flight: InFlightGuard,
+    touch: Option<TouchGuard>,
+    touch_evidenced: bool,
     account: Account,
     status: StatusCode,
     started: Instant,
@@ -3001,6 +3617,7 @@ impl Wire {
     async fn google_frame(&mut self, mut frame: GoogleFrame) -> Bytes {
         if let Some((span, mut raw)) = frame.json.take() {
             self.usage.observe(&raw, Lane::Google);
+            self.touch_evidenced |= json_has_window_start_completion(Lane::Google, &raw);
             // Google worker responses defer all provider-error classification and
             // runtime-owned accounting to WorkerStreamOutcome so nothing is lost on drop.
             if self.guard.2.is_some() {
@@ -3011,10 +3628,11 @@ impl Wire {
             {
                 let classified = error.classify(detail, &self.account, AccountErrorSource::Stream);
                 let now = Utc::now();
-                let cooldown = classified
-                    .as_ref()
-                    .filter(|e| e.kind == AccountErrorKind::QuotaExhausted)
-                    .map(|_| quota_deadline(quota_hint(Lane::Google, self.upstream.headers(), error.reset, now), self.fallback, now));
+                let cooldown = classified.as_ref().filter(|e| e.kind == AccountErrorKind::QuotaExhausted).map(|_| {
+                    let headers = self.upstream.headers();
+                    let hint = google_reset_hint(detail, headers, now).0;
+                    quota_deadline(quota_hint(Lane::Google, headers, hint, now), self.fallback, now)
+                });
                 let first_error = self.guard.1.is_none();
                 if first_error {
                     result(&self.proxy, &self.account, &exchange.model, cooldown, false, self.request_at, None).await;
@@ -3048,7 +3666,7 @@ impl Wire {
         frame.bytes
     }
 
-    async fn record_stream_error(&mut self, error: AccountError, reset_hint: Option<Cooldown>) {
+    async fn record_stream_error(&mut self, error: AccountError, reset_hint: Option<BodyReset>) {
         self.sse_failed = true;
         let now = Utc::now();
         let limited = (error.kind == AccountErrorKind::QuotaExhausted)
@@ -3091,10 +3709,14 @@ impl Wire {
                     if self.guard.2.is_some() {
                         if let DecodedSseEvent::Json(raw) = decode_sse_event_json(&frame) {
                             self.usage.observe(&raw, self.account.lane);
+                            self.touch_evidenced |= json_has_window_start_completion(self.account.lane, &raw);
                         }
                         (frame, None, None)
                     } else {
-                        let (error, reset_hint) = SseObserver::frame(&frame, &mut self.usage, &self.account);
+                        let (error, reset_hint) = SseObserver::frame(&frame, &mut self.usage, &self.account, self.upstream.headers());
+                        if error.is_none() && !self.touch_evidenced {
+                            self.touch_evidenced = sse_has_window_start_completion(self.account.lane, &frame);
+                        }
                         if self.google_sse && !error.as_ref().is_some_and(|e| e.kind.is_blocking()) {
                             let mut lines = GoogleFrames::new(true);
                             lines.push(frame.clone());
@@ -3173,7 +3795,9 @@ impl Wire {
                     && let Ok(raw) = serde_json::from_slice(&self.usage_buf)
                 {
                     self.usage.observe(&raw, self.account.lane);
+                    self.touch_evidenced |= json_has_window_start_completion(self.account.lane, &raw);
                 }
+                let touch_evidenced = self.touch_evidenced || self.usage.has_output_tokens();
                 if self.status.is_success() && self.guard.1.is_none() && done.is_err() && !self.sse_failed {
                     if let Some(worker_outcome) = self.guard.2.as_ref() {
                         worker_outcome.dispatch_transport_error().await;
@@ -3207,11 +3831,16 @@ impl Wire {
                         failure: self.guard.1.take(),
                         sse_failed: self.sse_failed,
                         done_err: done.is_err(),
+                        touch: self.touch.take(),
+                        touch_evidenced,
                     });
                     return done.map(|_| None);
                 }
                 if self.status.is_success() && self.guard.1.is_none() && !self.sse_failed {
                     result(&self.proxy, &self.account, "", None, true, self.request_at, None).await;
+                    if done.is_ok() && touch_evidenced {
+                        complete_live_touch(&self.proxy, &self.account, self.touch.take(), None, self.allow_usage_refresh).await;
+                    }
                 }
                 if let Some(mut exchange) = self.guard.0.take() {
                     let outcome = if let Some((error, _, _)) = self.guard.1 {
@@ -3341,14 +3970,14 @@ struct SseObserver {
 }
 
 impl SseObserver {
-    fn frame(frame: &[u8], usage: &mut Usage, account: &Account) -> (Option<AccountError>, Option<Cooldown>) {
+    fn frame(frame: &[u8], usage: &mut Usage, account: &Account, headers: &HeaderMap) -> (Option<AccountError>, Option<BodyReset>) {
         let mut observer = Self::default();
         let mut rest = frame.strip_prefix(b"\xef\xbb\xbf").unwrap_or(frame);
         let mut first_error = None;
         let mut reset_hint = None;
         while !rest.is_empty() {
             let (len, end) = sse_line_break(rest).unwrap_or((rest.len(), rest.len()));
-            let (error, hint) = observer.observe(&rest[..len], usage, account);
+            let (error, hint) = observer.observe(&rest[..len], usage, account, headers);
             if hint.is_some() {
                 reset_hint = reset_hint.or(hint);
             }
@@ -3360,15 +3989,21 @@ impl SseObserver {
             }
             rest = &rest[end..];
         }
-        let (flushed, hint) = observer.flush(usage, account);
+        let (flushed, hint) = observer.flush(usage, account, headers);
         (flushed.or(first_error), reset_hint.or(hint))
     }
 
-    fn observe(&mut self, line: &[u8], usage: &mut Usage, account: &Account) -> (Option<AccountError>, Option<Cooldown>) {
+    fn observe(
+        &mut self,
+        line: &[u8],
+        usage: &mut Usage,
+        account: &Account,
+        headers: &HeaderMap,
+    ) -> (Option<AccountError>, Option<BodyReset>) {
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
-            return self.flush(usage, account);
+            return self.flush(usage, account, headers);
         }
         if let Some(event) = line.strip_prefix(b"event:") {
             self.event = match event.trim_ascii() {
@@ -3381,8 +4016,13 @@ impl SseObserver {
             self.data.push(b'\n');
             if let Ok(raw) = serde_json::from_slice::<Value>(data) {
                 usage.observe(&raw, account.lane);
-                let hint = (account.lane == Lane::Google).then(|| google_reset_hint(&raw, Utc::now()).0).flatten();
+                if account.lane == Lane::Google
+                    && let Some((error, hint)) = classify_google_stream_error(&raw, account, headers, Utc::now())
+                {
+                    return (Some(error), hint);
+                }
                 if let Some(error) = classify_sse_error(account.lane, &self.event, data, &account_secrets(account)) {
+                    let hint = (account.lane == Lane::Google).then(|| google_reset_hint(&raw, headers, Utc::now()).0).flatten();
                     return (Some(error), hint);
                 }
             }
@@ -3390,15 +4030,27 @@ impl SseObserver {
         (None, None)
     }
 
-    fn flush(&mut self, usage: &mut Usage, account: &Account) -> (Option<AccountError>, Option<Cooldown>) {
-        let mut hint = None;
+    fn flush(&mut self, usage: &mut Usage, account: &Account, headers: &HeaderMap) -> (Option<AccountError>, Option<BodyReset>) {
+        let mut classified = None;
+        let mut parsed = None;
         if let Ok(raw) = serde_json::from_slice::<Value>(&self.data) {
             usage.observe(&raw, account.lane);
             if account.lane == Lane::Google {
-                hint = google_reset_hint(&raw, Utc::now()).0;
+                classified = classify_google_stream_error(&raw, account, headers, Utc::now());
             }
+            parsed = Some(raw);
         }
-        let error = classify_sse_error(account.lane, &self.event, &self.data, &account_secrets(account));
+        let (error, hint) = match classified {
+            Some((error, hint)) => (Some(error), hint),
+            None => {
+                let error = classify_sse_error(account.lane, &self.event, &self.data, &account_secrets(account));
+                let hint = error
+                    .as_ref()
+                    .filter(|_| account.lane == Lane::Google)
+                    .and_then(|_| parsed.as_ref().and_then(|raw| google_reset_hint(raw, headers, Utc::now()).0));
+                (error, hint)
+            }
+        };
         self.event.clear();
         self.data.clear();
         (error, hint)

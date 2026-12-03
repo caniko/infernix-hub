@@ -32,7 +32,7 @@ pub(crate) fn quota_probe_429_backoff(consecutive_count: u32, retry_after: Optio
     }
 }
 
-fn parse_retry_after(headers: &HeaderMap, now: chrono::DateTime<Utc>) -> Option<Duration> {
+pub(crate) fn parse_retry_after(headers: &HeaderMap, now: chrono::DateTime<Utc>) -> Option<Duration> {
     let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
         let secs = raw.parse::<u64>().ok().filter(|s| *s > 0)?;
@@ -133,8 +133,53 @@ pub(crate) fn classify_sse_error(lane: Lane, event_name: &str, data: &[u8], secr
     classify(lane, None, &raw, &body, body.trim_start().starts_with('<'), Stream, secrets)
 }
 
-fn error_payload(raw: &Value) -> &Value {
+pub(crate) fn error_payload(raw: &Value) -> &Value {
     raw.get("error").or_else(|| raw.pointer("/response/error")).unwrap_or(raw)
+}
+
+pub(crate) fn google_expired_credentials(lower_message: &str) -> bool {
+    ["expired credentials", "access token has expired", "credentials have expired", "invalid authentication credentials"]
+        .iter()
+        .any(|phrase| lower_message.contains(phrase))
+}
+
+pub(crate) fn google_project_rejected(status: StatusCode, raw: &Value) -> bool {
+    if let Some(items) = raw.as_array() {
+        return items.iter().any(|item| google_project_rejected(status, item));
+    }
+    let error = error_payload(raw);
+    let rpc = error["status"].as_str();
+    if !matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+        && !(status == StatusCode::BAD_REQUEST && (rpc == Some("FAILED_PRECONDITION") || numeric_code(error) == Some(9)))
+    {
+        return false;
+    }
+    let message = error["message"].as_str().unwrap_or_default().to_ascii_lowercase();
+    if rpc == Some("INVALID_ARGUMENT")
+        || ["unknown model", "model not found", "context length", "invalid json"].iter().any(|text| message.contains(text))
+    {
+        return false;
+    }
+    error["details"].as_array().into_iter().flatten().any(|detail| {
+        matches!(
+            detail["reason"].as_str(),
+            Some("USER_PROJECT_DENIED" | "CONSUMER_INVALID" | "PROJECT_NOT_FOUND" | "PROJECT_INVALID" | "PROJECT_PERMISSION_DENIED")
+        ) || (detail["reason"].as_str() == Some("SERVICE_DISABLED")
+            && detail.pointer("/metadata/consumer").and_then(Value::as_str).is_some_and(|s| s.starts_with("projects/")))
+    }) || [
+        "cloud ai companion project",
+        "cloudaicompanionproject",
+        "consumer project",
+        "cloud project",
+        "project not found",
+        "project was not found",
+        "project does not exist",
+        "invalid project",
+        "invalid cloud project",
+        "permission on project",
+    ]
+    .iter()
+    .any(|text| message.contains(text))
 }
 
 fn numeric_code(error: &Value) -> Option<u16> {
@@ -320,10 +365,18 @@ fn classify(
             "session_expired",
             "token_revoked",
         ])
+        || (lane == Lane::Google && restricted && google_expired_credentials(&lower))
     {
         AuthExpired
     } else if http == Some(429)
-        || has(&["resource_exhausted", "rate_limit_exceeded", "quota_exceeded", "rate_limit_error", "usage_limit_reached"])
+        || has(&[
+            "resource_exhausted",
+            "rate_limit_exceeded",
+            "quota_exceeded",
+            "model_capacity_exhausted",
+            "rate_limit_error",
+            "usage_limit_reached",
+        ])
     {
         QuotaExhausted
     } else if http == Some(403)

@@ -127,8 +127,9 @@ async fn ingest_observations(
     State(s): State<AppState>,
     Caller(a): Caller,
     Path(id): Path<String>,
-    Json(batch): Json<ObservationBatch>,
+    Json(raw): Json<serde_json::Value>,
 ) -> R<ObservationAck> {
+    let batch = domain::providers::decode_pushed_observation_batch(raw).map_err(err(&a))?;
     domain::providers::ingest_pushed_observations(&s.hub, &a, &id, batch).await.map(Json).map_err(err(&a))
 }
 

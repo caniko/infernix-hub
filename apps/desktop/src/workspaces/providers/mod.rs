@@ -564,6 +564,7 @@ fn OperationButton(
     command: ProviderCommand,
     label: &'static str,
     #[props(optional)] revision: Option<i64>,
+    #[props(optional)] router_id: Option<String>,
     #[props(default)] confirm: bool,
     #[props(default)] disabled: bool,
     #[props(optional)] tone: Option<&'static str>,
@@ -588,10 +589,11 @@ fn OperationButton(
                     }
                     let Some(busy) = panel.begin() else { return; };
                     armed.set(None);
-                    let (client, id, account, command) = (client.clone(), provider.descriptor.id.clone(), account.clone(), command.clone());
+                    let (client, id, account, router_id, command) =
+                        (client.clone(), provider.descriptor.id.clone(), account.clone(), router_id.clone(), command.clone());
                     Runtime::current().spawn(panel.scope, async move {
                         let _busy = busy;
-                        execute_operation(panel, &client, &id, account.as_ref(), revision, command).await;
+                        execute_operation(panel, &client, &id, account.as_ref(), revision, router_id, command).await;
                     });
                 },
                 if confirming { "Confirm: {label}" } else { "{label}" }
@@ -609,6 +611,7 @@ async fn execute_operation(
     id: &str,
     account: Option<&ModelAccount>,
     revision: Option<i64>,
+    router_id: Option<String>,
     command: ProviderCommand,
 ) {
     if matches!(&command, ProviderCommand::Credential(CredentialCommand::BeginOAuth { .. })) {
@@ -621,6 +624,7 @@ async fn execute_operation(
         target_account_id: account.map(|a| a.id.clone()),
         target_host: account.and_then(|a| a.host.clone()),
         target_user: account.and_then(|a| a.unix_user.clone()),
+        target_router_id: router_id,
         command,
     };
     let result = async {
