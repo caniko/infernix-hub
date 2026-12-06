@@ -425,6 +425,7 @@ async fn fixture_providers_and_activity_over_http() {
     let token = Uuid::new_v4().to_string();
     domain::system::issue_token(&state.hub.db, "operator", contracts::Role::Operator, Some(token.clone())).await.unwrap();
     let db = state.hub.db.clone();
+    let hub = state.hub.clone();
     let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
     let http = reqwest::Client::new();
     let get = |path: &str| http.get(format!("http://{addr}/v1/{path}")).bearer_auth(&token);
@@ -1007,12 +1008,367 @@ async fn fixture_providers_and_activity_over_http() {
     assert!(!quota.samples.is_empty());
 
     assert_capacity_over_http(&db, &get, &post).await;
+    assert_sql_forecast_parity(&db, &get).await;
+    assert_collector_operation_lookup(&db, &http, addr, &token).await;
+    assert_activity_capture_retention(&hub, &post).await;
+    assert_activity_ingest_replay_and_clear(&db, &post).await;
 
     server.abort();
     let _ = server.await;
     db.close().await;
     domain::sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
     let _ = std::fs::remove_dir_all(assets);
+}
+
+async fn assert_collector_operation_lookup(db: &domain::sqlx::PgPool, http: &reqwest::Client, addr: std::net::SocketAddr, operator: &str) {
+    use contracts::{Role, providers::ProviderOperation};
+    use domain::{sqlx, system::issue_token};
+
+    let a = issue_token(db, "lookup-a", Role::Collector, None).await.unwrap();
+    let b = issue_token(db, "lookup-b", Role::Collector, None).await.unwrap();
+    let legacy = issue_token(db, "lookup-legacy", Role::Collector, None).await.unwrap();
+    for (name, host, user, providers) in [
+        ("lookup-a", "host-a", "user-a", json!(["claude"])),
+        ("lookup-b", "host-b", "user-a", json!(["claude"])),
+        ("lookup-b", "host-a", "user-b", json!(["claude"])),
+        ("lookup-b", "host-a", "user-a", json!(["opencode"])),
+    ] {
+        sqlx::query(
+            "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, can_claim_operations)
+             values ($1, $2, $3, $4, $5, true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(name)
+        .bind(host)
+        .bind(user)
+        .bind(providers)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    let get = |id, token: &str| http.get(format!("http://{addr}/v1/providers/operations/{id}")).bearer_auth(token).send();
+    for (host, owner, other) in [("host-a", &a, &b), ("host-b", &b, &a)] {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "insert into model_operations
+                (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, target_host, target_user)
+             values ($1, 'claude', 'operator', $2, 'fixture', 'account.set_priority', $3, $4, 'user-a')",
+        )
+        .bind(id)
+        .bind(id.to_string())
+        .bind(json!({"facet":"account", "payload":{"op":"set_priority", "account_id":"fixture", "priority":6}}))
+        .bind(host)
+        .execute(db)
+        .await
+        .unwrap();
+        assert_eq!(get(id, owner).await.unwrap().status(), 200);
+        assert_eq!(get(id, other).await.unwrap().status(), 404);
+        assert_eq!(get(id, &legacy).await.unwrap().status(), 404);
+
+        let receipt = json!({"revision": 1});
+        sqlx::query("update model_operations set status = 'succeeded', claimed_by = $2, receipt = $3 where id = $1")
+            .bind(id)
+            .bind(if host == "host-a" { "collector:lookup-a" } else { "collector:lookup-b" })
+            .bind(&receipt)
+            .execute(db)
+            .await
+            .unwrap();
+        assert_eq!(get(id, other).await.unwrap().status(), 404);
+        for token in [owner.as_str(), operator] {
+            let operation: ProviderOperation = get(id, token).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(operation.id, id);
+            assert_eq!(operation.receipt, Some(receipt.clone()));
+        }
+    }
+}
+
+async fn assert_activity_capture_retention(hub: &domain::Hub, post: &impl Fn(&str) -> reqwest::RequestBuilder) {
+    use chrono::{DateTime, Duration, Utc};
+    use contracts::providers::{ActivityIngestAck, CaptureState, ClearDataIn, ClearTarget};
+    use domain::sqlx;
+
+    let db = &hub.db;
+
+    sqlx::query(
+        "update settings set value = value || '{\"capture_bodies_enabled\":true,\"body_retention_days\":1}'::jsonb
+                where key = 'provider_capture_policy'",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let fixture = integrations::providers::FullFixtureModelProvider::new("claude", "Claude", "claude");
+    let mut batch = fixture.seed_activity();
+    let fixture = batch.exchanges.pop().unwrap();
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let captured = |id: &str, hours| {
+        let mut event = fixture.clone();
+        event.source_exchange_id = id.into();
+        event.occurred_at = now - Duration::hours(hours);
+        event.searchable_text = Some("fixture capture".into());
+        let attempt = event.attempts.last_mut().unwrap();
+        attempt.capture_state = CaptureState::Transformed;
+        attempt.captured_body = Some(json!({"request":"fixture capture"}));
+        attempt.started_at = event.occurred_at;
+        attempt.finished_at = Some(event.occurred_at + Duration::seconds(1));
+        event
+    };
+    batch.exchanges = vec![captured("capture-expired", 48), captured("capture-delayed", 12)];
+    let ack: ActivityIngestAck =
+        post("activity/ingest").json(&batch).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(ack.accepted, 2, "expiry must not discard exchange metadata");
+    let stored: Vec<(String, Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+        "select e.source_exchange_id, c.expires_at, e.searchable_text from activity_exchanges e
+         left join activity_captures c on e.id = c.exchange_id
+         where e.source_exchange_id in ('capture-delayed', 'capture-expired') order by e.source_exchange_id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        [
+            ("capture-delayed".into(), Some(now + Duration::hours(12) + Duration::seconds(1)), Some("fixture capture".into())),
+            ("capture-expired".into(), None, None),
+        ]
+    );
+
+    let text_only = |id: &str| {
+        let mut event = captured(id, 12);
+        event.attempts.clear();
+        event
+    };
+    batch.exchanges = vec![captured("capture-clear", 12), text_only("text-expired"), text_only("text-clear")];
+    let ack: ActivityIngestAck =
+        post("activity/ingest").json(&batch).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(ack.accepted, 3);
+    sqlx::query(
+        "update activity_captures set expires_at = now() - interval '1 second'
+         where exchange_id in (select id from activity_exchanges where source_exchange_id = 'capture-delayed')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("update activity_exchanges set occurred_at = now() - interval '2 days' where source_exchange_id = 'text-expired'")
+        .execute(db)
+        .await
+        .unwrap();
+    let remaining = || async {
+        sqlx::query_as::<_, (String, bool, bool)>(
+            "select e.source_exchange_id, c.id is not null, e.searchable_text is not null from activity_exchanges e
+             left join activity_captures c on e.id = c.exchange_id
+             where e.source_exchange_id in ('capture-clear', 'capture-delayed', 'text-clear', 'text-expired')
+             order by e.source_exchange_id",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    domain::providers::capture::enforce_retention(hub).await.unwrap();
+    assert_eq!(
+        remaining().await,
+        [
+            ("capture-clear".into(), true, true),
+            ("capture-delayed".into(), false, false),
+            ("text-clear".into(), false, true),
+            ("text-expired".into(), false, false),
+        ]
+    );
+    post("activity/clear").json(&ClearDataIn { target: ClearTarget::CapturedBodies }).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(
+        remaining().await,
+        [
+            ("capture-clear".into(), false, false),
+            ("capture-delayed".into(), false, false),
+            ("text-clear".into(), false, false),
+            ("text-expired".into(), false, false),
+        ]
+    );
+}
+
+async fn assert_activity_ingest_replay_and_clear(db: &domain::sqlx::PgPool, post: &impl Fn(&str) -> reqwest::RequestBuilder) {
+    use chrono::{Duration, Utc};
+    use contracts::providers::{ActivityIngestAck, ActivityPurpose, ClearDataIn, ClearTarget};
+    use domain::sqlx;
+
+    let fixture = integrations::providers::FullFixtureModelProvider::new("claude", "Claude", "claude");
+    let mut batch = fixture.seed_activity();
+    let mut event = batch.exchanges.pop().unwrap();
+    event.client = "concurrent-activity-test".into();
+    event.purpose = ActivityPurpose::Ordinary;
+    event.occurred_at = Utc::now() - Duration::minutes(1);
+    event.input_tokens = 11;
+    let exchange = |id: &str| {
+        let mut event = event.clone();
+        event.source_exchange_id = id.into();
+        event
+    };
+    let left = ActivityIngestBatch { exchanges: vec![exchange("a"), exchange("b"), exchange("left")], ..batch.clone() };
+    let right = ActivityIngestBatch { exchanges: vec![exchange("b"), exchange("a"), exchange("right")], ..batch.clone() };
+    let ingest = |batch: ActivityIngestBatch| async move {
+        post("activity/ingest").json(&batch).send().await.unwrap().error_for_status().unwrap().json::<ActivityIngestAck>().await.unwrap()
+    };
+    let total = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "select coalesce(sum(requests), 0)::bigint, coalesce(sum(input_tokens), 0)::bigint
+             from activity_totals where client = 'concurrent-activity-test'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    };
+    let ids = || async {
+        sqlx::query_scalar::<_, String>(
+            "select source_exchange_id from activity_exchanges where client = 'concurrent-activity-test' order by source_exchange_id",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let clear = |target| async move {
+        post("activity/clear").json(&ClearDataIn { target }).send().await.unwrap().error_for_status().unwrap();
+    };
+    let (a, b) = tokio::join!(ingest(left.clone()), ingest(right));
+    assert_eq!(a.accepted + b.accepted, 4);
+    assert_eq!(a.deduplicated + b.deduplicated, 2);
+    assert_eq!(ids().await, ["a", "b", "left", "right"]);
+    assert_eq!(total().await, (4, 44));
+
+    clear(ClearTarget::ActivityDetails).await;
+    let replay = ingest(left.clone()).await;
+    assert_eq!((replay.accepted, replay.deduplicated), (0, 3));
+    assert!(ids().await.is_empty());
+    assert_eq!(total().await, (4, 44));
+    batch.exchanges = vec![exchange("late-after-details")];
+    assert_eq!(ingest(batch.clone()).await.accepted, 1, "detail clear must not establish a cutoff");
+    assert_eq!(total().await, (5, 55));
+
+    let mut clock_ahead = exchange("clock-ahead-before-clear");
+    clock_ahead.occurred_at = Utc::now() + Duration::hours(2);
+    let mut clock_ahead_without_detail = clock_ahead.clone();
+    clock_ahead_without_detail.source_exchange_id = "clock-ahead-without-detail".into();
+    batch.exchanges = vec![clock_ahead_without_detail.clone()];
+    assert_eq!(ingest(batch.clone()).await.accepted, 1);
+    clear(ClearTarget::ActivityDetails).await;
+    batch.exchanges = vec![clock_ahead.clone()];
+    assert_eq!(ingest(batch.clone()).await.accepted, 1);
+    clear(ClearTarget::ActivityAll).await;
+    let cutoff: chrono::DateTime<Utc> = sqlx::query_scalar("select cleared_at from activity_clear_cutoff").fetch_one(db).await.unwrap();
+    let mut at_cutoff = exchange("at-cutoff");
+    at_cutoff.occurred_at = cutoff;
+    let mut fresh = exchange("after-cutoff");
+    fresh.occurred_at = cutoff + Duration::microseconds(1);
+    let replay = ActivityIngestBatch {
+        exchanges: left
+            .exchanges
+            .into_iter()
+            .chain([exchange("unseen-before-clear"), at_cutoff, fresh, clock_ahead, clock_ahead_without_detail])
+            .collect(),
+        ..batch
+    };
+    let ack = ingest(replay.clone()).await;
+    assert_eq!((ack.accepted, ack.deduplicated), (1, 7));
+    assert_eq!(ids().await, ["after-cutoff"]);
+    assert_eq!(total().await, (1, 11));
+    let ack = ingest(replay).await;
+    assert_eq!((ack.accepted, ack.deduplicated), (0, 8));
+    assert_eq!(total().await, (1, 11));
+}
+
+async fn assert_sql_forecast_parity(db: &domain::sqlx::PgPool, get: &impl Fn(&str) -> reqwest::RequestBuilder) {
+    use chrono::{Duration, Utc};
+    use contracts::providers::{ProviderQuotaReport, QuotaQuery};
+    use domain::{providers::compute_forecasts, sqlx};
+
+    sqlx::query(
+        "insert into model_provider_instances (id, label, family, mode, verification)
+         values ('forecast-parity', 'Forecast parity', 'test', 'fixture', 'fixture_tested')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into model_accounts (provider_id, id, source_account_id, display_name)
+         values ('forecast-parity', 'acct', 'acct', 'Account')",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let base = Utc::now() - Duration::minutes(1);
+    sqlx::query(
+        "insert into model_quota_samples
+            (provider_id, account_id, window_key, kind, label, scope_model, unit, used_percent, remaining_percent,
+             resets_at, observed_at, observation_state)
+         select 'forecast-parity', 'acct', win, kind, win, scope, unit, used, remaining,
+                $1::timestamptz + reset_min * interval '1 minute', $1 + age_min * interval '1 minute', state
+         from (values
+           ('weekly', 'weekly', '~models', 'percent', 10., null, 600, -755, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 14., null, 600, -695, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 14., null, 600, -635, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 30., null, 600, -270, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 35., null, 606, -240, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 40., null, null, -210, 'stale_last_good'),
+           ('weekly', 'weekly', '~models', 'percent', 50., null, null, -180, 'unavailable'),
+           ('weekly', 'weekly', '~models', 'percent', 55., null, null, -150, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 54., null, null, -120, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', null, 41., null, -90, 'measured'),
+           ('weekly', 'weekly', '~models', 'percent', 90., null, null, -30, 'measured'),
+           ('weekly', 'weekly', ' ~models ', 'percent', 64., null, null, -30, 'measured'),
+           ('weekly', 'weekly', '~models', 'requests', 99., null, null, -5, 'measured'),
+           ('5h', 'session', '~models', 'percent', 10., null, null, -60, 'measured'),
+           ('5h', 'session', '~models', 'percent', 10., null, null, -1, 'measured')
+         ) as sample(win, kind, scope, unit, used, remaining, reset_min, age_min, state)",
+    )
+    .bind(base)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into model_quota_latest
+            (sample_id, provider_id, account_id, window_key, scope_model_key, label, kind, unit,
+             used_percent, remaining_percent, cadence, scope_model, status, observation_state, observed_at, stale)
+         select distinct on (window_key) id, provider_id, account_id, window_key, '~~models', label, kind, unit,
+                case window_key when 'weekly' then 70 else 10 end, null, cadence, btrim(scope_model), status, observation_state, observed_at, stale
+         from model_quota_samples where provider_id = 'forecast-parity' and unit = 'percent'
+         order by window_key, observed_at desc, id desc",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let quota = |query: QuotaQuery| async move {
+        get("providers/forecast-parity/quota")
+            .query(&query)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<ProviderQuotaReport>()
+            .await
+            .unwrap()
+    };
+    let query = QuotaQuery { lookback_hours: Some(24), range_hours: Some(24), horizon_hours: Some(2), ..Default::default() };
+    let wide = quota(query.clone()).await;
+    let expected = compute_forecasts(&wide.samples, &wide.accounts, 24, 2, wide.as_of);
+    assert_eq!(wide.forecasts, expected);
+    let weekly = wide.forecasts.iter().find(|f| f.window_key == "weekly" && f.account_id.as_deref() == Some("acct")).unwrap();
+    assert!((weekly.drain_pct_per_hour - 4.75).abs() < 1e-10);
+    assert_eq!(weekly.points[0].remaining_percent, 30.0, "latest snapshot takes precedence over historical usage");
+    let short = wide.forecasts.iter().find(|f| f.window_key == "5h" && f.account_id.as_deref() == Some("acct")).unwrap();
+    assert_eq!(short.points[0].remaining_percent, 30.0, "the longer window binds the shorter curve");
+    assert!(short.points.last().unwrap().remaining_percent < 30.0);
+
+    // The full chart refuses non-finite JSON numbers; the SQL estimator must still
+    // use remaining_percent when a non-chart historical sample has a non-finite used value.
+    sqlx::query("update model_quota_samples set used_percent = 'NaN' where provider_id = 'forecast-parity' and remaining_percent = 41")
+        .execute(db)
+        .await
+        .unwrap();
+    let narrow = quota(QuotaQuery { window_key: Some("5h".into()), range_hours: Some(1), ..query }).await;
+    assert!(!narrow.samples.is_empty() && narrow.samples.iter().all(|sample| sample.window_key == "5h"));
+    let mut expected = compute_forecasts(&wide.samples, &narrow.accounts, 24, 2, narrow.as_of);
+    expected.retain(|f| f.window_key == "5h");
+    assert_eq!(narrow.forecasts, expected);
 }
 
 async fn assert_capacity_over_http(

@@ -222,45 +222,7 @@ async fn upsert(
         (false, Vec::new())
     };
 
-    // Refresh the display text of an open provider incident without notifying
-    // again. A severity change or recurrence starts a new notification.
-    let mut changed = sqlx::query(
-        "insert into notifications (id, company_id, source, dedupe_key, severity, title, body, subject_type, subject_id, url, owner, resolved_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, case when $12 then now() end)
-         on conflict (company_id, dedupe_key) do update set
-           severity = excluded.severity, title = excluded.title, body = excluded.body,
-            subject_type = excluded.subject_type, subject_id = excluded.subject_id,
-            url = case when excluded.source = 'fleet' and notifications.resolved_at is null
-                       then coalesce(excluded.url, notifications.url) else excluded.url end,
-           (read_at, seq) = (
-               select case when preserve_ack then notifications.read_at end,
-                      case when preserve_ack then notifications.seq else nextval('notifications_seq') end
-               from (select notifications.resolved_at is null
-                            and starts_with(excluded.source, 'providers-health:')
-                            and notifications.severity = excluded.severity
-                     as preserve_ack) incident
-           ),
-           resolved_at = case when $12 then coalesce(notifications.resolved_at, now()) end, updated_at = now()
-          where notifications.owner is not distinct from excluded.owner and notifications.source = excluded.source and
-            ((not $12 and notifications.resolved_at is not null)
-             or (notifications.severity, notifications.title, notifications.body)
-                 is distinct from (excluded.severity, excluded.title, excluded.body))",
-    )
-    .bind(Uuid::new_v4())
-    .bind(company_id)
-    .bind(&raise.source)
-    .bind(&raise.dedupe_key)
-    .bind(raise.severity.as_str())
-    .bind(&raise.title)
-    .bind(&raise.body)
-    .bind(&raise.subject_type)
-    .bind(&raise.subject_id)
-    .bind(&raise.url)
-    .bind(owner)
-    .bind(historical)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected() as usize;
+    let mut changed = upsert_rows(tx, company_id, owner, &raise.source, std::slice::from_ref(raise), historical).await?;
     if day.is_some() {
         // Supersession announces the resolution without making an old summary fresh.
         if !older_keys.is_empty() {
@@ -283,6 +245,59 @@ async fn upsert(
     Ok(changed)
 }
 
+/// Both single raises and sync batches hold the global writer lock through commit.
+async fn upsert_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    company_id: &str,
+    owner: Option<&str>,
+    source: &str,
+    rows: &[Raise],
+    historical: bool,
+) -> DResult<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let result = sqlx::query(
+        "insert into notifications (id, company_id, source, dedupe_key, severity, title, body, subject_type, subject_id, url, owner, resolved_at)
+         select id, $1, $2, dedupe_key, severity, title, body, subject_type, subject_id, url, $3, case when $4 then now() end
+         from unnest($5::uuid[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[])
+           as incoming(id, dedupe_key, severity, title, body, subject_type, subject_id, url)
+         on conflict (company_id, dedupe_key) do update set
+           severity = excluded.severity, title = excluded.title, body = excluded.body,
+           subject_type = excluded.subject_type, subject_id = excluded.subject_id,
+           url = case when excluded.source = 'fleet' and notifications.resolved_at is null
+                      then coalesce(excluded.url, notifications.url) else excluded.url end,
+           (read_at, seq) = (
+               select case when preserve_ack then notifications.read_at end,
+                      case when preserve_ack then notifications.seq else nextval('notifications_seq') end
+               from (select notifications.resolved_at is null
+                            and starts_with(excluded.source, 'providers-health:')
+                            and notifications.severity = excluded.severity
+                     as preserve_ack) incident
+           ),
+           resolved_at = case when $4 then coalesce(notifications.resolved_at, now()) end, updated_at = now()
+         where notifications.owner is not distinct from excluded.owner and notifications.source = excluded.source and
+           ((not $4 and notifications.resolved_at is not null)
+            or (notifications.severity, notifications.title, notifications.body)
+                is distinct from (excluded.severity, excluded.title, excluded.body))",
+    )
+    .bind(company_id)
+    .bind(source)
+    .bind(owner)
+    .bind(historical)
+    .bind(rows.iter().map(|_| Uuid::new_v4()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.dedupe_key.as_str()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.severity.as_str()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.body.as_str()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.subject_type.as_deref()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.subject_id.as_deref()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|r| r.url.as_deref()).collect::<Vec<_>>())
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() as usize)
+}
+
 /// One producer pass: upsert the current set for `source`, then resolve every
 /// row of that source the pass did not mention. Returns how many rows changed.
 pub async fn sync(hub: &Hub, source: &str, current: Vec<Raise>) -> DResult<usize> {
@@ -303,9 +318,28 @@ async fn sync_owned(hub: &Hub, owner: Option<&str>, source: &str, current: Vec<R
     let route = hub.config.fleet_issues.as_ref().filter(|_| source == "fleet");
     let mut tx = hub.db.begin().await?;
     lock_writers(&mut tx).await?;
+    let keys: Vec<&str> = current.iter().map(|r| r.dedupe_key.as_str()).collect();
+    if !keys.is_empty()
+        && sqlx::query_scalar(
+            "select exists(select 1 from notifications where company_id = $1 and dedupe_key = any($2)
+                       and (owner is distinct from $3 or source <> $4))",
+        )
+        .bind(&hub.config.company_id)
+        .bind(&keys)
+        .bind(owner)
+        .bind(source)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(invalid("invalid_dedupe_key", "key belongs to another notification owner or source"));
+    }
     let mut changed = 0;
-    for raise in &current {
-        changed += upsert(&mut tx, &hub.config, owner, raise, false).await?;
+    if source == "summary" && owner.is_none() {
+        for raise in &current {
+            changed += upsert(&mut tx, &hub.config, owner, raise, false).await?;
+        }
+    } else {
+        changed = upsert_rows(&mut tx, &hub.config.company_id, owner, source, &current, false).await?;
     }
     if let Some(route) = route {
         // When several failed nightly runs arrive in one pass, only the last
@@ -315,7 +349,6 @@ async fn sync_owned(hub: &Hub, owner: Option<&str>, source: &str, current: Vec<R
             changed += fleet_issues::reconcile_fleet_episode(&mut tx, &hub.config.company_id, route, raise).await?;
         }
     }
-    let keys: Vec<&str> = current.iter().map(|r| r.dedupe_key.as_str()).collect();
     let resolved: Vec<(Uuid, String, String)> = sqlx::query_as(
         "update notifications
          set resolved_at = now(), seq = nextval('notifications_seq'), updated_at = now()

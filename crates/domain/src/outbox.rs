@@ -1,6 +1,6 @@
 //! Transactional outbox. Commands are written with the state change that
-//! causes them; the worker delivers them. Retrying a delivery re-sends the
-//! same command (same idempotency key) — it never re-runs a workflow stage.
+//! causes them. The worker claims a committed lease before delivery and
+//! fences each acknowledgement with the lease token.
 
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ pub const PAPERCLIP_COMMENT_ISSUE: &str = "paperclip.comment_issue";
 pub const PAPERCLIP_UPDATE_ISSUE: &str = "paperclip.update_issue";
 pub const PAPERCLIP_CREATE_APPROVAL: &str = "paperclip.create_approval";
 pub const WINDMILL_RUN_GENERATION: &str = "windmill.run_generation";
+pub const WINDMILL_CANCEL_JOB: &str = "windmill.cancel_job";
 pub const WINDMILL_SCHEDULE_PUBLICATION: &str = "windmill.schedule_publication";
 pub const PUBLISHER_SEND_REPLY: &str = "publisher.send_reply";
 pub const MAX_ATTEMPTS: i32 = 12;
@@ -27,6 +28,7 @@ pub const CORE_TOPICS: &[&str] = &[
     PAPERCLIP_UPDATE_ISSUE,
     PAPERCLIP_CREATE_APPROVAL,
     WINDMILL_RUN_GENERATION,
+    WINDMILL_CANCEL_JOB,
     WINDMILL_SCHEDULE_PUBLICATION,
     PUBLISHER_SEND_REPLY,
 ];
@@ -72,68 +74,93 @@ pub struct OutboxRow {
     pub payload: Value,
     pub attempts: i32,
     pub correlation_id: Option<String>,
+    pub lease_token: Uuid,
 }
 
-/// Claim due rows. `skip locked` lets several workers share the table.
-pub async fn claim_due(tx: &mut sqlx::PgConnection, limit: i64) -> DResult<Vec<OutboxRow>> {
-    let rows: Vec<(Uuid, String, String, Value, i32, Option<String>)> = sqlx::query_as(
-        "select id, topic, idempotency_key, payload, attempts, correlation_id from outbox
-         where state = 'pending' and next_attempt_at <= now()
-         order by next_attempt_at limit $1 for update skip locked",
+/// Claim one due row. The single autocommitted statement releases the row
+/// lock before the caller does admission checks or delivers the command.
+pub async fn claim_due(db: &sqlx::PgPool) -> DResult<Option<OutboxRow>> {
+    let lease_token = Uuid::new_v4();
+    let row: Option<(Uuid, String, String, Value, i32, Option<String>)> = sqlx::query_as(
+        "with due as (
+             select id from outbox where state = 'pending' and next_attempt_at <= now()
+               and (leased_until is null or leased_until <= now())
+             order by next_attempt_at, id limit 1 for update skip locked
+         )
+         update outbox o set lease_token = $1, leased_until = now() + interval '5 minutes'
+         from due where o.id = due.id
+         returning o.id, o.topic, o.idempotency_key, o.payload, o.attempts, o.correlation_id",
     )
-    .bind(limit)
-    .fetch_all(tx)
+    .bind(lease_token)
+    .fetch_optional(db)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, topic, idempotency_key, payload, attempts, correlation_id)| OutboxRow {
-            id,
-            topic,
-            idempotency_key,
-            payload,
-            attempts,
-            correlation_id,
-        })
-        .collect())
+    Ok(row.map(|(id, topic, idempotency_key, payload, attempts, correlation_id)| OutboxRow {
+        id,
+        topic,
+        idempotency_key,
+        payload,
+        attempts,
+        correlation_id,
+        lease_token,
+    }))
 }
 
-pub async fn mark_delivered(tx: &mut sqlx::PgConnection, id: Uuid) -> DResult<()> {
-    sqlx::query("update outbox set state = 'delivered', delivered_at = now(), attempts = attempts + 1, last_error = null where id = $1")
-        .bind(id)
-        .execute(tx)
-        .await?;
+/// Lock the live claim while changing the state that authorizes a remote write.
+pub async fn lock_claim(tx: &mut sqlx::PgConnection, row: &OutboxRow) -> DResult<bool> {
+    Ok(sqlx::query_scalar::<_, Uuid>(
+        "select id from outbox where id = $1 and lease_token = $2 and leased_until > now() and state = 'pending' for update",
+    )
+    .bind(row.id)
+    .bind(row.lease_token)
+    .fetch_optional(tx)
+    .await?
+    .is_some())
+}
+
+pub async fn mark_delivered(tx: &mut sqlx::PgConnection, row: &OutboxRow) -> DResult<()> {
+    sqlx::query(
+        "update outbox set state = 'delivered', delivered_at = now(), attempts = attempts + 1, last_error = null,
+            lease_token = null, leased_until = null where id = $1 and lease_token = $2 and state = 'pending'",
+    )
+    .bind(row.id)
+    .bind(row.lease_token)
+    .execute(tx)
+    .await?;
     Ok(())
 }
 
-/// Back off exponentially (capped at 10 min). Returns whether the claim transitioned to dead.
-pub async fn fail(tx: &mut sqlx::PgConnection, id: Uuid, error: &str, permanent: bool) -> DResult<bool> {
-    let dead = sqlx::query_scalar(
+/// Back off exponentially (capped at 10 min). `None` means the claim was superseded.
+pub async fn fail(tx: &mut sqlx::PgConnection, row: &OutboxRow, error: &str, permanent: bool) -> DResult<Option<bool>> {
+    Ok(sqlx::query_scalar(
         "update outbox set attempts = attempts + 1, last_error = $2,
            state = case when $3 or attempts + 1 >= $4 then 'dead' else 'pending' end,
-           next_attempt_at = now() + least(interval '10 minutes', interval '2 seconds' * power(2, attempts))
-         where id = $1 and state = 'pending' returning state = 'dead'",
+           next_attempt_at = now() + least(interval '10 minutes', interval '2 seconds' * power(2, attempts)),
+           lease_token = null, leased_until = null
+         where id = $1 and lease_token = $5 and state = 'pending' returning state = 'dead'",
     )
-    .bind(id)
+    .bind(row.id)
     .bind(error)
     .bind(permanent)
     .bind(MAX_ATTEMPTS)
+    .bind(row.lease_token)
     .fetch_optional(tx)
-    .await?;
-    Ok(dead.unwrap_or(false))
+    .await?)
 }
 
-/// Postpone a delivery without spending a retry (e.g. waiting for GPU
-/// admission). Returns true when the reason changed.
-pub async fn defer(tx: &mut sqlx::PgConnection, id: Uuid, secs: i64, reason: &str) -> DResult<bool> {
-    let changed: bool = sqlx::query_scalar(
-        "update outbox o set next_attempt_at = now() + make_interval(secs => $2), last_error = $3
-         from (select last_error from outbox where id = $1) prev where o.id = $1
+/// Postpone without spending a retry. Return whether the reason changed.
+pub async fn defer(tx: &mut sqlx::PgConnection, row: &OutboxRow, secs: i64, reason: &str) -> DResult<bool> {
+    let changed = sqlx::query_scalar(
+        "update outbox o set next_attempt_at = now() + make_interval(secs => $2), last_error = $3,
+           lease_token = null, leased_until = null
+         from (select last_error from outbox where id = $1) prev
+         where o.id = $1 and o.lease_token = $4 and o.state = 'pending'
          returning prev.last_error is distinct from $3",
     )
-    .bind(id)
+    .bind(row.id)
     .bind(secs as f64)
     .bind(reason)
-    .fetch_one(tx)
+    .bind(row.lease_token)
+    .fetch_optional(tx)
     .await?;
-    Ok(changed)
+    Ok(changed.unwrap_or(false))
 }

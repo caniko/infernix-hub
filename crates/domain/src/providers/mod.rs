@@ -4031,7 +4031,6 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
     let lookback_hours = query.lookback_hours.unwrap_or(6).clamp(1, 168);
     let horizon_hours = query.horizon_hours.unwrap_or(12).clamp(1, 168);
     let since = as_of - Duration::hours(range_hours as i64);
-    let fetch_since = as_of - Duration::hours(range_hours.max(lookback_hours) as i64);
 
     let rows: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(s) from (
@@ -4078,7 +4077,7 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
          limit $7",
     )
     .bind(provider_id)
-    .bind(fetch_since)
+    .bind(since)
     .bind(as_of)
     .bind(&query.account_id)
     .bind(&query.window_key)
@@ -4087,73 +4086,20 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
     .fetch_all(&hub.db)
     .await?;
     let mut samples: Vec<QuotaSample> = crate::decode(rows)?;
-    let fetch_truncated = samples.len() > HISTORY_LIMIT;
     let history_truncated = samples.get(HISTORY_LIMIT).is_some_and(|sample| sample.observed_at >= since);
     samples.truncate(HISTORY_LIMIT);
     samples.reverse();
 
-    // R59.4 + R59.5 + R60.5:
-    // - Whenever `query.window_key` is set OR the 4,000-row history fetch truncated older rows,
-    //   load the uncapped lookback window across ALL windows (for the requested account scope) so
-    //   binding longer windows (e.g. draining `weekly` capping `5h`) supply identical drain rates
-    //   regardless of `window_key` filtering or high-volume short-window churn.
-    // - When `query.account_id` is set, scope `compute_forecasts` strictly to that account and omit
-    //   pool forecasts so other accounts are never synthesized as flat zero-drain curves.
-    let forecast_samples: Vec<QuotaSample> = if query.window_key.is_some() || fetch_truncated {
-        let lookback_since = as_of - Duration::hours(lookback_hours as i64);
-        let lb_rows: Vec<Value> = sqlx::query_scalar(
-            "select to_jsonb(s) from (
-                select distinct on (
-                    account_id,
-                    window_key,
-                    case
-                        when nullif(btrim(coalesce(scope_model, ''), E' \\t\\n\\r\\f'), '') is not null then
-                            case when left(btrim(scope_model, E' \\t\\n\\r\\f'), 1) = '~'
-                                 then '~' || btrim(scope_model, E' \\t\\n\\r\\f')
-                                 else btrim(scope_model, E' \\t\\n\\r\\f') end
-                        when kind = 'model_scoped' and nullif(btrim(coalesce(label, ''), E' \\t\\n\\r\\f'), '') is not null then
-                            '~L:' || btrim(label, E' \\t\\n\\r\\f')
-                        else ''
-                    end,
-                    observed_at
-                )
-                       id, provider_id, account_id, window_key,
-                       nullif(btrim(coalesce(scope_model, ''), E' \\t\\n\\r\\f'), '') as scope_model, label, kind, unit,
-                       used_percent, remaining_percent, used_amount, limit_amount,
-                       resets_at, window_duration_mins, cadence, status, observation_state,
-                       observed_at, recorded_at, stale, error_reason
-                from model_quota_samples
-                where provider_id = $1
-                  and observed_at between $2 and $3
-                  and ($4::text is null or account_id = $4)
-                  and ($5::text[] is null or account_id = any($5))
-                order by account_id,
-                         window_key,
-                         case
-                             when nullif(btrim(coalesce(model_quota_samples.scope_model, ''), E' \\t\\n\\r\\f'), '') is not null then
-                                 case when left(btrim(model_quota_samples.scope_model, E' \\t\\n\\r\\f'), 1) = '~'
-                                      then '~' || btrim(model_quota_samples.scope_model, E' \\t\\n\\r\\f')
-                                      else btrim(model_quota_samples.scope_model, E' \\t\\n\\r\\f') end
-                             when model_quota_samples.kind = 'model_scoped' and nullif(btrim(coalesce(model_quota_samples.label, ''), E' \\t\\n\\r\\f'), '') is not null then
-                                 '~L:' || btrim(model_quota_samples.label, E' \\t\\n\\r\\f')
-                             else ''
-                         end,
-                         observed_at,
-                         id desc
-             ) s
-             order by s.observed_at asc, s.id asc",
-        )
-        .bind(provider_id)
-        .bind(lookback_since)
-        .bind(as_of)
-        .bind(&query.account_id)
-        .bind(routed.as_deref())
-        .fetch_all(&hub.db)
-        .await?;
-        crate::decode(lb_rows)?
-    } else {
-        samples.clone()
-    };
+    // Chart limits and filters never change the sample pairs used by a forecast.
+    let inputs = quota_forecast_inputs(
+        &hub.db,
+        provider_id,
+        as_of - Duration::hours(lookback_hours as i64),
+        as_of,
+        query.account_id.as_deref(),
+        routed.as_deref(),
+    )
+    .await?;
     let filtered_accounts: Vec<ModelAccount>;
     let forecast_accounts: &[ModelAccount] = if let Some(ref target_acct) = query.account_id {
         filtered_accounts = accounts.iter().filter(|a| a.id == *target_acct).cloned().collect();
@@ -4161,19 +4107,131 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
     } else {
         &accounts
     };
-    let mut forecasts = compute_forecasts(&forecast_samples, forecast_accounts, lookback_hours, horizon_hours, as_of);
+    let mut forecasts = forecasts_from_inputs(inputs, forecast_accounts, lookback_hours, horizon_hours, as_of);
     if let Some(ref target_acct) = query.account_id {
         forecasts.retain(|f| f.account_id.as_deref() == Some(target_acct.as_str()));
     }
-    if let Some(ref target_wk) = query.window_key {
-        forecasts.retain(|f| f.window_key == *target_wk);
+    if let Some(target_window) = &query.window_key {
+        forecasts.retain(|forecast| forecast.window_key == *target_window);
     }
-    // The forecast lookback can be wider than the history requested by the chart.
-    samples.drain(..samples.partition_point(|sample| sample.observed_at < since));
     let past_windows = compute_past_windows(&samples);
     let pools = compute_pools(provider_id, &accounts, &forecasts, as_of);
 
     Ok(ProviderQuotaReport { provider: desc, accounts, pools, samples, history_truncated, past_windows, forecasts, as_of })
+}
+
+type ForecastKey = (String, String, String);
+
+struct ForecastInput {
+    scope_model: Option<String>,
+    remaining: f64,
+    resets_at: Option<DateTime<Utc>>,
+    positive_delta: f64,
+    elapsed_seconds: i64,
+}
+
+async fn quota_forecast_inputs(
+    db: &sqlx::PgPool,
+    provider_id: &str,
+    since: DateTime<Utc>,
+    as_of: DateTime<Utc>,
+    account_id: Option<&str>,
+    routed: Option<&[String]>,
+) -> DResult<BTreeMap<ForecastKey, ForecastInput>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        account_id: String,
+        window_key: String,
+        scope_key: String,
+        scope_model: Option<String>,
+        remaining: f64,
+        resets_at: Option<DateTime<Utc>>,
+        positive_delta: f64,
+        elapsed_seconds: i64,
+    }
+
+    let rows = sqlx::query_as::<_, Row>(
+        r"with normalized as (
+            select id, account_id, window_key, kind,
+                   nullif(btrim(coalesce(scope_model, ''), E' \t\n\r\f'), '') as scope_model,
+                   nullif(btrim(label, E' \t\n\r\f'), '') as label,
+                   unit, observation_state, used_percent, remaining_percent, resets_at, observed_at
+            from model_quota_samples
+            where provider_id = $1 and observed_at between $2 and $3
+              and ($4::text is null or account_id = $4)
+              and ($5::text[] is null or account_id = any($5))
+        ), keyed as (
+            select *, case
+                when left(scope_model, 1) = '~' then '~' || scope_model
+                when scope_model is not null then scope_model
+                when kind = 'model_scoped' and label is not null then '~L:' || label
+                else ''
+            end as scope_key
+            from normalized
+        ), deduped as (
+            select distinct on (account_id, window_key, scope_key, observed_at) *
+            from keyed
+            order by account_id, window_key, scope_key, observed_at, id desc
+        ), eligible as (
+            select account_id, window_key, scope_key, scope_model, resets_at, observed_at,
+                   case when unit = 'percent' and observation_state in ('measured', 'stale_last_good') then
+                       coalesce(
+                           case when abs(used_percent) < 'Infinity'::float8 then used_percent end,
+                           case when abs(remaining_percent) < 'Infinity'::float8 then 100.0 - remaining_percent end
+                       )
+                   end as used,
+                   case when abs(remaining_percent) < 'Infinity'::float8 then remaining_percent end as remaining
+            from deduped
+        ), clamped as (
+            select account_id, window_key, scope_key, scope_model, resets_at, observed_at,
+                   case when used is not null then greatest(0.0, least(100.0, used)) end as used,
+                   greatest(0.0, least(100.0, coalesce(remaining, 100.0 - used))) as remaining
+            from eligible
+        ), paired as (
+            -- Keep ineligible rows in the ordering so their neighbors never form a pair.
+            select *, used - lag(used) over series as delta,
+                   trunc(extract(epoch from observed_at - lag(observed_at) over series))::bigint as seconds,
+                   abs(extract(epoch from resets_at - lag(resets_at) over series)) as reset_shift
+            from clamped
+            window series as (partition by account_id, window_key, scope_key order by observed_at)
+        ), inputs as (
+            select *, delta >= 0 and seconds between 1 and 21600 and coalesce(reset_shift <= 300, true) as counts
+            from paired
+            where used is not null
+        ), totals as (
+            select *, coalesce(sum(delta) filter (where counts) over series, 0.0) as positive_delta,
+                   coalesce(sum(seconds) filter (where counts) over series, 0)::bigint as elapsed_seconds
+            from inputs
+            window series as (partition by account_id, window_key, scope_key)
+        )
+        select distinct on (account_id, window_key, scope_key)
+               account_id, window_key, scope_key, scope_model, remaining, resets_at, positive_delta, elapsed_seconds
+        from totals
+        order by account_id, window_key, scope_key, observed_at desc",
+    )
+    .bind(provider_id)
+    .bind(since)
+    .bind(as_of)
+    .bind(account_id)
+    .bind(routed)
+    .fetch_all(db)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                (r.account_id, r.window_key, r.scope_key),
+                ForecastInput {
+                    scope_model: r.scope_model,
+                    remaining: r.remaining,
+                    resets_at: r.resets_at,
+                    positive_delta: r.positive_delta,
+                    elapsed_seconds: r.elapsed_seconds,
+                },
+            )
+        })
+        .collect())
 }
 
 async fn load_descriptors(hub: &Hub) -> DResult<Vec<ProviderDescriptor>> {
@@ -4908,20 +4966,53 @@ pub fn compute_forecasts(
     now: DateTime<Utc>,
 ) -> Vec<QuotaForecast> {
     let cutoff = now - Duration::hours(lookback_hours as i64);
-    let mut by_acct_win = BTreeMap::<(String, String, String), Vec<&QuotaSample>>::new();
-    let mut sampled_windows = BTreeSet::<(String, String)>::new();
-    let mut candidate_keys = BTreeSet::<(String, String, String)>::new();
+    let mut by_acct_win = BTreeMap::<ForecastKey, Vec<&QuotaSample>>::new();
     for s in samples {
         if (cutoff..=now).contains(&s.observed_at) {
             let (acct_id, win_key, scope_key) = quota_series_key(s);
-            let key = (acct_id.to_owned(), win_key.to_owned(), scope_key.clone());
-            if sample_percent_used(s).is_some() {
-                sampled_windows.insert((win_key.to_owned(), scope_key));
-                candidate_keys.insert(key.clone());
-            }
-            by_acct_win.entry(key).or_default().push(s);
+            by_acct_win.entry((acct_id.to_owned(), win_key.to_owned(), scope_key)).or_default().push(s);
         }
     }
+    let inputs = by_acct_win
+        .into_iter()
+        .filter_map(|(key, series)| {
+            let last = series.iter().rev().copied().find(|sample| sample_percent_used(sample).is_some())?;
+            let mut positive_delta = 0.0;
+            let mut elapsed_seconds = 0;
+            for pair in series.windows(2) {
+                let (Some(u0), Some(u1)) = (sample_percent_used(pair[0]), sample_percent_used(pair[1])) else {
+                    continue;
+                };
+                let seconds = (pair[1].observed_at - pair[0].observed_at).num_seconds();
+                if (1..=21600).contains(&seconds) && u1 >= u0 && !reset_boundary_crossed(pair[0].resets_at, pair[1].resets_at) {
+                    positive_delta += u1 - u0;
+                    elapsed_seconds += seconds;
+                }
+            }
+            Some((
+                key,
+                ForecastInput {
+                    scope_model: last.scope_model.clone(),
+                    remaining: sample_percent_remaining(last).unwrap_or(100.0),
+                    resets_at: last.resets_at,
+                    positive_delta,
+                    elapsed_seconds,
+                },
+            ))
+        })
+        .collect();
+    forecasts_from_inputs(inputs, accounts, lookback_hours, horizon_hours, now)
+}
+
+fn forecasts_from_inputs(
+    inputs: BTreeMap<ForecastKey, ForecastInput>,
+    accounts: &[ModelAccount],
+    lookback_hours: u32,
+    horizon_hours: u32,
+    now: DateTime<Utc>,
+) -> Vec<QuotaForecast> {
+    let sampled_windows: BTreeSet<_> = inputs.keys().map(|(_, window, scope)| (window.as_str(), scope.as_str())).collect();
+    let mut candidate_keys: BTreeSet<_> = inputs.keys().cloned().collect();
 
     let eligible_ids: BTreeSet<&str> = distinct_eligible_accounts(accounts.iter()).into_iter().map(|a| a.id.as_str()).collect();
     let window_raw_remaining = |w: &QuotaWindow| {
@@ -4941,7 +5032,7 @@ pub fn compute_forecasts(
                 && window_raw_remaining(win).is_some()
             {
                 let sk = quota_window_scope_key(win);
-                if sampled_windows.contains(&(win.window_key.clone(), sk.clone())) {
+                if sampled_windows.contains(&(win.window_key.as_str(), sk.as_str())) {
                     candidate_keys.insert((account.id.clone(), win.window_key.clone(), sk));
                 }
             }
@@ -4955,33 +5046,10 @@ pub fn compute_forecasts(
     let mut pool_members = BTreeMap::<(String, String), Vec<PoolMember>>::new();
 
     for (account_id, window_key, scope_key) in candidate_keys {
-        let series = by_acct_win.get(&(account_id.clone(), window_key.clone(), scope_key.clone()));
-        let last = series.and_then(|s| s.iter().rev().copied().find(|sample| sample_percent_used(sample).is_some()));
-        // R59.6 + R60.6: accumulate positive delta segments only within the same quota cycle
-        // (skipping incompatible units/states, negative drops, wide gaps, and reset boundaries).
-        let mut positive_delta = 0.0;
-        let mut elapsed_hours = 0.0;
-        if let Some(series) = series {
-            for pair in series.windows(2) {
-                let (Some(u0), Some(u1)) = (sample_percent_used(pair[0]), sample_percent_used(pair[1])) else {
-                    continue;
-                };
-                if reset_boundary_crossed(pair[0].resets_at, pair[1].resets_at) {
-                    continue;
-                }
-                let dt_h = (pair[1].observed_at - pair[0].observed_at).num_seconds().max(0) as f64 / 3600.0;
-                if dt_h <= 0.0 || dt_h > 6.0 {
-                    // Skip observation gaps wider than 6h so gaps don't flatten burn rate.
-                    continue;
-                }
-                let du = u1 - u0;
-                if du >= 0.0 {
-                    positive_delta += du;
-                    elapsed_hours += dt_h;
-                }
-            }
-        }
-        let drain_per_hour = if elapsed_hours > 0.01 { (positive_delta / elapsed_hours).max(0.0) } else { 0.0 };
+        let input = inputs.get(&(account_id.clone(), window_key.clone(), scope_key.clone()));
+        let drain_per_hour = input
+            .filter(|input| input.elapsed_seconds > 36)
+            .map_or(0.0, |input| input.positive_delta / (input.elapsed_seconds as f64 / 3600.0));
         let account = accounts.iter().find(|a| a.id == account_id);
         let current_win = account.and_then(|a| {
             a.windows.iter().find(|w| {
@@ -4993,16 +5061,15 @@ pub fn compute_forecasts(
         });
         let scope_model = current_win
             .and_then(|w| w.scope_model.as_deref())
-            .or_else(|| last.and_then(|s| s.scope_model.as_deref()))
+            .or_else(|| input.and_then(|s| s.scope_model.as_deref()))
             .map(trim_quota_scope)
             .filter(|s| !s.is_empty());
-        let current_remaining =
-            current_win.and_then(window_raw_remaining).unwrap_or_else(|| last.and_then(sample_percent_remaining).unwrap_or(100.0));
+        let current_remaining = current_win.and_then(window_raw_remaining).unwrap_or_else(|| input.map_or(100.0, |s| s.remaining));
         // R58.5: when a current snapshot is present, trust its `resets_at` (even if `None`) rather
         // than resurrecting a cleared/stale historical `resets_at` from the last sample.
         let resets_at = match current_win {
             Some(w) => w.resets_at,
-            None => last.and_then(|s| s.resets_at),
+            None => input.and_then(|s| s.resets_at),
         };
 
         let capacity = account.and_then(|a| a.tier_multiplier).filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
@@ -9598,15 +9665,36 @@ where
 
 pub async fn get_operation(hub: &Hub, actor: &Actor, op_id: Uuid) -> DResult<ProviderOperation> {
     actor.require(OPERATOR_OR_COLLECTOR)?;
+    // Unscoped legacy collectors may only read operations they actually claimed.
+    // A partially targeted operation is not attributable to a scope until claimed.
     let row: Option<Value> = sqlx::query_scalar(
         "select to_jsonb(o) from (
             select id, provider_id, actor, idempotency_key, command_kind, command,
                    target_account_id, target_host, target_user, router_id as target_router_id,
                    expected_revision, status, receipt, error, created_at, updated_at
-            from model_operations where id = $1
+            from model_operations o where id = $1 and (
+                $2 or (
+                    (o.claimed_by is null or o.claimed_by = $3)
+                    and (
+                        exists (
+                            select 1 from model_source_grants g
+                            where g.principal_name = $4 and g.can_claim_operations
+                              and (o.target_host = g.host or (o.target_host is null and o.claimed_by = $3))
+                              and (o.target_user = g.unix_user or (o.target_user is null and o.claimed_by = $3))
+                              and (g.provider_ids = '[]'::jsonb or g.provider_ids ? '*' or g.provider_ids ? o.provider_id)
+                        )
+                        or (o.claimed_by = $3 and not exists (
+                            select 1 from model_source_grants g where g.principal_name = $4
+                        ))
+                    )
+                )
+            )
          ) o",
     )
     .bind(op_id)
+    .bind(actor.principal.role == contracts::Role::Operator)
+    .bind(actor.name())
+    .bind(&actor.principal.name)
     .fetch_optional(&hub.db)
     .await?;
     let row = row.ok_or(DomainError::NotFound("provider operation"))?;

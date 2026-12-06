@@ -19,34 +19,114 @@ mod state;
 mod theme;
 mod workspaces;
 
-use std::time::Duration;
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Write},
+    os::unix::{fs::OpenOptionsExt, net::UnixStream},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use dioxus::prelude::*;
+use tokio::{io::AsyncReadExt, net::UnixListener};
 
 pub use state::Workspace;
 use state::{Loaded, Store};
 
-fn main() {
+const ACTIVATION_LIMIT: u64 = 64;
+
+fn parse_activation(bytes: &[u8]) -> Option<Workspace> {
+    if bytes.is_empty() || bytes.len() as u64 > ACTIVATION_LIMIT {
+        return None;
+    }
+    let name = std::str::from_utf8(bytes).ok()?;
+    if !name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-') {
+        return None;
+    }
+    Workspace::from_name(name)
+}
+
+/// Reserve the console or forward to the existing one. The lock does not
+/// advertise readiness; only the mounted WebView can bind the socket.
+fn reserve_activation(socket: &Path, workspace: Workspace) -> io::Result<Option<File>> {
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(socket.with_extension("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => {
+            let mut attempts = 0;
+            loop {
+                match UnixStream::connect(socket) {
+                    Ok(mut stream) => {
+                        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+                        stream.write_all(workspace.slug().as_bytes())?;
+                        return Ok(None);
+                    }
+                    Err(error) if attempts < 20 && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+struct ActivationSocket {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl ActivationSocket {
+    fn bind(path: PathBuf) -> io::Result<Self> {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        Ok(Self { listener: UnixListener::bind(&path)?, path })
+    }
+
+    async fn next(&self) -> io::Result<Option<Workspace>> {
+        let (stream, _) = self.listener.accept().await?;
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), stream.take(ACTIVATION_LIMIT + 1).read_to_end(&mut bytes)).await??;
+        Ok(parse_activation(&bytes))
+    }
+}
+
+impl Drop for ActivationSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn main() -> io::Result<()> {
     use dioxus::desktop::{Config, LogicalSize, WindowBuilder, tao::window::Theme};
+    let (workspace, unknown) = state::start_workspace(&std::env::args().collect::<Vec<_>>());
+    if let Some(name) = unknown {
+        eprintln!("--workspace {name:?} is not a workspace; starting at {}.", workspace.label());
+    }
+    let socket = std::env::var_os("XDG_RUNTIME_DIR").map(|runtime| PathBuf::from(runtime).join("fleetix-hub-console.sock"));
+    let _activation_lock = if let Some(socket) = &socket {
+        let Some(lock) = reserve_activation(socket, workspace)? else { return Ok(()) };
+        Some(lock)
+    } else {
+        None
+    };
     let window_theme = if theme::is_dark_theme() { Theme::Dark } else { Theme::Light };
     let window =
         WindowBuilder::new().with_title("fleetix hub").with_inner_size(LogicalSize::new(1440.0, 900.0)).with_theme(Some(window_theme));
     let cfg = Config::new().with_window(window).with_menu(None).with_background_color(theme::window_background_rgba());
-    dioxus::LaunchBuilder::desktop().with_cfg(cfg).launch(App);
+    dioxus::LaunchBuilder::desktop().with_cfg(cfg).with_context((workspace, socket)).launch(App);
+    Ok(())
 }
 
 #[component]
 fn App() -> Element {
     let client = use_hook(api::make_client);
-    // `--workspace NAME` picks the start workspace (the tray passes
-    // `notifications`); an unknown name keeps the default and says so.
-    let start = use_hook(|| {
-        let (workspace, unknown) = state::start_workspace(&std::env::args().collect::<Vec<_>>());
-        if let Some(name) = unknown {
-            eprintln!("--workspace {name:?} is not a workspace; starting at {}.", workspace.label());
-        }
-        workspace
-    });
+    let (start, socket) = use_context::<(Workspace, Option<PathBuf>)>();
     let store = Store {
         workspace: use_signal(|| start),
         status: use_signal(Loaded::default),
@@ -383,6 +463,40 @@ fn App() -> Element {
         document::Title { "fleetix hub" }
         style { dangerous_inner_html: theme::style_sheet() }
         div { class: "app",
+            onmounted: move |_| {
+                let socket = socket.clone();
+                let desktop = dioxus::desktop::window();
+                async move {
+                    let Some(path) = socket else { return };
+                    let socket = match ActivationSocket::bind(path) {
+                        Ok(socket) => socket,
+                        Err(error) => {
+                            eprintln!("fleetix-hub-desktop: cannot bind activation socket: {error}");
+                            return;
+                        }
+                    };
+                    loop {
+                        let workspace = match socket.next().await {
+                            Ok(Some(workspace)) => workspace,
+                            Ok(None) => continue,
+                            Err(error) => {
+                                eprintln!("fleetix-hub-desktop: activation: {error}");
+                                continue;
+                            }
+                        };
+                        store.set_workspace(workspace);
+                        desktop.window.set_visible(true);
+                        desktop.window.set_minimized(false);
+                        // Tao queues show/restore and ignores focus requests until they take effect.
+                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                            while desktop.window.is_minimized() || !desktop.window.is_visible() {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }).await;
+                        desktop.window.set_focus();
+                    }
+                }
+            },
             if operations {
                 FleetPoll {}
             }
@@ -474,4 +588,32 @@ fn FleetPoll() -> Element {
         }
     });
     VNode::empty()
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+
+    #[test]
+    fn activation_messages_are_bounded_workspace_slugs() {
+        assert_eq!(parse_activation(b"providers"), Some(Workspace::Providers));
+        assert_eq!(parse_activation(b"notifications"), Some(Workspace::Notifications));
+        for invalid in [b"".as_slice(), b"no-such-workspace", b"providers\nmail", b"providers\0", b"\xff", &[b'x'; 65]] {
+            assert_eq!(parse_activation(invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn activation_socket_is_published_only_when_bound_and_removed_on_drop() {
+        let path = std::env::temp_dir().join(format!("ihub-{}.sock", uuid::Uuid::new_v4().simple()));
+        let lock = reserve_activation(&path, Workspace::Today).unwrap().unwrap();
+        assert_eq!(UnixStream::connect(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let socket = ActivationSocket::bind(path.clone()).unwrap();
+        assert!(reserve_activation(&path, Workspace::Mail).unwrap().is_none());
+        assert_eq!(socket.next().await.unwrap(), Some(Workspace::Mail));
+        drop(socket);
+        assert_eq!(UnixStream::connect(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        drop(lock);
+        fs::remove_file(path.with_extension("lock")).unwrap();
+    }
 }

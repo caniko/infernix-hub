@@ -75,10 +75,14 @@ fn status_error(status: u16, bytes: &[u8], write: bool) -> PortError {
 ///   becomes [`PortError::Ambiguous`], because the server may have applied it.
 pub(crate) async fn read_json(resp: reqwest::Response, not_found: bool, write: bool) -> Result<Value, PortError> {
     let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.map_err(|e| PortError::Ambiguous(format!("reading response body: {e}")))?;
     if not_found && status == 404 {
         return Err(PortError::NotFound);
     }
+    if status == 429 {
+        let bytes = resp.bytes().await.unwrap_or_default();
+        return Err(status_error(status, &bytes, write));
+    }
+    let bytes = resp.bytes().await.map_err(|e| PortError::Ambiguous(format!("reading response body: {e}")))?;
     if !(200..300).contains(&status) {
         return Err(status_error(status, &bytes, write));
     }
@@ -91,10 +95,14 @@ pub(crate) async fn read_json(resp: reqwest::Response, not_found: bool, write: b
 /// Read a response as text (Windmill returns bare uuids and plain-text bodies).
 pub(crate) async fn read_text(resp: reqwest::Response, not_found: bool, write: bool) -> Result<String, PortError> {
     let status = resp.status().as_u16();
-    let bytes = resp.bytes().await.map_err(|e| PortError::Ambiguous(format!("reading response body: {e}")))?;
     if not_found && status == 404 {
         return Err(PortError::NotFound);
     }
+    if status == 429 {
+        let bytes = resp.bytes().await.unwrap_or_default();
+        return Err(status_error(status, &bytes, write));
+    }
+    let bytes = resp.bytes().await.map_err(|e| PortError::Ambiguous(format!("reading response body: {e}")))?;
     if !(200..300).contains(&status) {
         return Err(status_error(status, &bytes, write));
     }

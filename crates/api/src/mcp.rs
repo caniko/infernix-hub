@@ -13,7 +13,7 @@
 use std::future::Future;
 
 use contracts::client::{ClientError, HubClient};
-use contracts::{RaiseNotificationIn, Severity};
+use contracts::{ListPage, ListPageQuery, RaiseNotificationIn, Severity};
 use fleetix::mcp_server::{Effect, Server};
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::handler::server::router::tool::ToolRoute;
@@ -99,15 +99,7 @@ fn routes(ctx: &ClientContext) -> Vec<(Effect, ToolRoute<()>)> {
             ),
         ),
         (Effect::Read, content_tool(hub.clone())),
-        (
-            Effect::Read,
-            read_tool(
-                "hub_relationships",
-                "Engagement threads with their owner, owner epoch and follow-up time.",
-                hub.clone(),
-                |hub| async move { hub.relationships().await.map(|value| json_text!(value)) },
-            ),
-        ),
+        (Effect::Read, relationships_tool(hub.clone())),
         (
             Effect::Read,
             read_tool(
@@ -157,6 +149,7 @@ fn routes(ctx: &ClientContext) -> Vec<(Effect, ToolRoute<()>)> {
             ),
         ),
         (Effect::Read, provider_quota_tool(hub.clone())),
+        (Effect::Read, provider_operation_tool(hub.clone())),
         (
             Effect::Read,
             read_tool(
@@ -458,19 +451,64 @@ where
     })
 }
 
+fn page_query_schema() -> Value {
+    json!({
+        "limit": { "type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Page size, clamped to 1–200." },
+        "cursor": { "type": "string", "description": "Opaque next_cursor from the previous page." }
+    })
+}
+
+fn render_page<T: serde::Serialize>(result: Result<ListPage<T>, ClientError>) -> CallToolResult {
+    match result {
+        Ok(page) => render(json_text!(json!({"items": page.items, "next_cursor": page.next_cursor}))),
+        Err(error) => failed(error.to_string()),
+    }
+}
+
+fn relationships_tool(hub: HubClient) -> ToolRoute<()> {
+    ToolRoute::new(
+        Tool::new(
+            "hub_relationships",
+            "Engagement threads with their owner, owner epoch and follow-up time. Pass limit or cursor for a paginated result.",
+            schema(page_query_schema(), &[]),
+        ),
+        move |Parameters(args): Parameters<Value>| {
+            let hub = hub.clone();
+            async move {
+                if args.get("limit").is_none() && args.get("cursor").is_none() {
+                    return match hub.relationships().await {
+                        Ok(items) => render(json_text!(items)),
+                        Err(error) => failed(error.to_string()),
+                    };
+                }
+                match ListPageQuery::deserialize(args) {
+                    Ok(query) => render_page(hub.relationships_page(&query).await),
+                    Err(error) => failed(error.to_string()),
+                }
+            }
+        },
+    )
+}
+
 /// Content list, or one item with its generations, assets, releases, intents
 /// and history when `id` is given.
 fn content_tool(hub: HubClient) -> ToolRoute<()> {
+    let mut properties = page_query_schema();
+    properties["id"] = json!({ "type": "string", "description": "Content item UUID; omit to list items." });
     ToolRoute::new(
         Tool::new(
             "hub_content",
-            "Content items, or one item with its generations, assets, releases, intents and history when `id` is given.",
-            schema(json!({ "id": { "type": "string", "description": "Content item UUID; omit to list every item." } }), &[]),
+            "Content items, or one item with its generations, assets, releases, intents and history when id is given. Pass limit or cursor for a paginated list.",
+            schema(properties, &[]),
         ),
         move |Parameters(args): Parameters<Value>| {
             let hub = hub.clone();
             async move {
                 match args.get("id").and_then(Value::as_str) {
+                    None if args.get("limit").is_some() || args.get("cursor").is_some() => match ListPageQuery::deserialize(args) {
+                        Ok(query) => render_page(hub.content_page(&query).await),
+                        Err(error) => failed(error.to_string()),
+                    },
                     None => match hub.content().await {
                         Ok(items) => render(json_text!(items)),
                         Err(error) => failed(error.to_string()),
@@ -930,6 +968,22 @@ fn provider_quota_tool(hub: HubClient) -> ToolRoute<()> {
     )
 }
 
+fn provider_operation_tool(hub: HubClient) -> ToolRoute<()> {
+    mail_tool(
+        hub,
+        Tool::new(
+            "hub_provider_operation",
+            "Read the status and receipt of a provider operation. Requires an Operator or Collector token.",
+            schema(json!({"op_id": {"type": "string", "format": "uuid"}}), &["op_id"]),
+        ),
+        |hub, args| async move {
+            let op_id =
+                args.get("op_id").and_then(Value::as_str).and_then(|id| uuid::Uuid::parse_str(id).ok()).ok_or("op_id must be a UUID")?;
+            hub.provider_operation(op_id).await.map(|operation| json_text!(operation)).map_err(|error| error.to_string())
+        },
+    )
+}
+
 fn provider_select_account_tool(hub: HubClient) -> ToolRoute<()> {
     ToolRoute::new(
         Tool::new(
@@ -1029,6 +1083,7 @@ mod tests {
                 ("hub_post_summary", Effect::Write),
                 ("hub_providers", Effect::Read),
                 ("hub_provider_quota", Effect::Read),
+                ("hub_provider_operation", Effect::Read),
                 ("hub_activity_overview", Effect::Read),
                 ("hub_provider_select_account", Effect::Write),
                 ("hub_mail_accounts", Effect::Read),

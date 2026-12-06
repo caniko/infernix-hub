@@ -14,6 +14,8 @@ use crate::{
     state::{Store, UiError},
 };
 
+const PAGE_SIZE: u32 = 50;
+
 fn mail_selection_revoked(id: Uuid, result: &Result<Vec<MailMessageSummary>, UiError>) -> bool {
     match result {
         Ok(items) => !items.iter().any(|item| item.id == id),
@@ -26,9 +28,7 @@ pub fn MailView() -> Element {
     let client = use_context::<HubClient>();
     let store = use_context::<Store>();
     let mut search_input = use_signal(String::new);
-    let mut search = use_signal(String::new);
-    let mut include_junk = use_signal(|| false);
-    let mut classification = use_signal(|| None::<String>);
+    let mut query = use_signal(|| MailSearchQuery { limit: Some(PAGE_SIZE + 1), ..Default::default() });
     let mut selected = use_signal(|| None::<Uuid>);
     let mut insights = use_signal(|| false);
     let mut syncing = use_signal(|| false);
@@ -46,22 +46,29 @@ pub fn MailView() -> Element {
     let messages_client = client.clone();
     let mut messages = use_resource(move || {
         let client = messages_client.clone();
-        let q = search();
-        let query = MailSearchQuery {
-            q: (!q.is_empty()).then_some(q),
-            include_junk: include_junk(),
-            classification: classification(),
-            ..Default::default()
-        };
+        let requested = query.cloned();
         async move {
-            let result = api::timed(client.list_mail_messages(&query)).await;
-            let current = *selected.peek();
-            if current.is_some_and(|id| mail_selection_revoked(id, &result)) {
-                selected.set(None);
+            let mut result = api::timed(client.list_mail_messages(&requested)).await;
+            let has_more = result.as_mut().is_ok_and(|items| {
+                let has_more = items.len() > PAGE_SIZE as usize;
+                items.truncate(PAGE_SIZE as usize);
+                has_more
+            });
+            if *query.peek() == requested {
+                let current = *selected.peek();
+                if current.is_some_and(|id| mail_selection_revoked(id, &result)) {
+                    selected.set(None);
+                }
             }
-            result
+            (requested, result, has_more)
         }
     });
+    let current = query.cloned();
+    let offset = current.offset.unwrap_or_default();
+    let page = messages.cloned().filter(|(requested, ..)| *requested == current);
+    let has_more = page.as_ref().is_some_and(|(_, _, has_more)| *has_more);
+    let mail_accounts = accounts.cloned().and_then(Result::ok).unwrap_or_default();
+    let providers: std::collections::BTreeSet<_> = mail_accounts.iter().map(|account| &account.provider).collect();
 
     rsx! {
         aside { class: "context", aria_label: "Mail messages",
@@ -71,22 +78,54 @@ pub fn MailView() -> Element {
             form { class: "stack", role: "search",
                     onsubmit: move |event| {
                         event.prevent_default();
-                        search.set(search_input().trim().to_string());
+                        let q = search_input().trim().to_string();
+                        let mut query = query.write();
+                        query.q = (!q.is_empty()).then_some(q);
+                        query.offset = None;
                     },
                 input {
                     class: "input", r#type: "search", aria_label: "Search mail", placeholder: "Search mail", value: search_input(),
                     oninput: move |event| search_input.set(event.value()),
                 }
+                select { class: "input", aria_label: "Mail account", value: current.account_id.map(|id| id.to_string()).unwrap_or_default(),
+                    onchange: move |event| {
+                        let mut query = query.write();
+                        query.account_id = event.value().parse().ok();
+                        query.offset = None;
+                    },
+                    option { value: "", "All accounts" }
+                    for account in &mail_accounts {
+                        option { key: "{account.id}", value: "{account.id}", "{account.label}" }
+                    }
+                }
+                select { class: "input", aria_label: "Mail provider", value: current.provider.clone().unwrap_or_default(),
+                    onchange: move |event| {
+                        let provider = event.value();
+                        let mut query = query.write();
+                        query.provider = (!provider.is_empty()).then_some(provider);
+                        query.offset = None;
+                    },
+                    option { value: "", "All providers" }
+                    for provider in providers {
+                        option { key: "{provider}", value: "{provider}", "{provider}" }
+                    }
+                }
                 div { class: "row",
                     button { class: "btn secondary btn-xs", r#type: "submit", "Search" }
                     label { class: "row",
-                        input { r#type: "checkbox", checked: include_junk(), onchange: move |event| include_junk.set(event.checked()) }
+                        input { r#type: "checkbox", checked: current.include_junk,
+                            onchange: move |event| {
+                                let mut query = query.write();
+                                query.include_junk = event.checked();
+                                query.offset = None;
+                            },
+                        }
                         "Include junk"
                     }
                 }
             }
             div { class: "context-list",
-                match messages.cloned() {
+                match page.map(|(_, items, _)| items) {
                     None => rsx! { Loading { text: "Loading messages…".to_string() } },
                     Some(Err(e)) => rsx! { ErrorCard { code: e.code, message: e.message } },
                     Some(Ok(items)) if items.is_empty() => rsx! { p { class: "muted", "No matching messages." } },
@@ -101,6 +140,15 @@ pub fn MailView() -> Element {
                             }
                         }
                     },
+                }
+            }
+            if offset > 0 || has_more {
+                nav { class: "row", aria_label: "Mail pages",
+                    button { class: "btn secondary btn-xs", disabled: offset == 0,
+                        onclick: move |_| query.write().offset = Some(offset.saturating_sub(PAGE_SIZE)), "Previous" }
+                    span { "Page {offset / PAGE_SIZE + 1}" }
+                    button { class: "btn secondary btn-xs", disabled: !has_more,
+                        onclick: move |_| query.write().offset = offset.checked_add(PAGE_SIZE), "Next" }
                 }
             }
         }
@@ -174,13 +222,25 @@ pub fn MailView() -> Element {
                     }
                     div { class: "filter-row content-bounded", role: "group", aria_label: "Message classification",
                         button {
-                            class: "filter-chip", aria_pressed: classification().is_none(),
-                            onclick: move |_| classification.set(None), "All classifications"
+                            class: "filter-chip", aria_pressed: current.classification.is_none(),
+                            onclick: move |_| {
+                                let mut query = query.write();
+                                query.classification = None;
+                                query.offset = None;
+                            },
+                            "All classifications"
                         }
                         for class in bi.by_classification.keys() {
                             button {
-                                key: "{class}", class: "filter-chip", aria_pressed: classification().as_ref() == Some(class),
-                                onclick: { let class = class.clone(); move |_| classification.set(Some(class.clone())) },
+                                key: "{class}", class: "filter-chip", aria_pressed: current.classification.as_ref() == Some(class),
+                                onclick: {
+                                    let class = class.clone();
+                                    move |_| {
+                                        let mut query = query.write();
+                                        query.classification = Some(class.clone());
+                                        query.offset = None;
+                                    }
+                                },
                                 "{class}"
                             }
                         }

@@ -131,6 +131,70 @@ impl H {
 }
 
 #[tokio::test]
+async fn calendar_startup_only_revokes_sources_for_the_authoritative_config() {
+    let Some(db) = fresh_db().await else { return };
+    let mut settings = Settings::fixture(&db, "127.0.0.1:0");
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let config_file = std::env::temp_dir().join(format!("ihub-calendar-{}.json", Uuid::new_v4()));
+    tokio::fs::write(&config_file, r#"{"sources":[{"owner":"member","provider":"ics_url","label":"work"}]}"#).await.unwrap();
+    settings.calendar_config = Some(config_file.clone());
+    let (api, _) = bootstrap::build(&settings).await.unwrap();
+    let actor = domain::Actor::system();
+    assert!(api.hub.calendar_source_system(&actor, "member", "work").await.unwrap().enabled);
+    tokio::fs::remove_file(config_file).await.unwrap();
+    settings.calendar_config = None;
+    let (worker, _) = bootstrap::build_worker(&settings).await.unwrap();
+    assert!(worker.hub.calendar_source_system(&actor, "member", "work").await.unwrap().enabled);
+    let (api, _) = bootstrap::build(&settings).await.unwrap();
+    let source = api.hub.calendar_source_system(&actor, "member", "work").await.unwrap();
+    assert!(!source.enabled);
+    assert_eq!(source.status, "disabled");
+}
+
+#[tokio::test]
+async fn outbox_leases_commit_before_delivery_fence_expired_owners_and_budget_the_tick() {
+    use domain::{outbox, sqlx};
+    let Some(h) = harness().await else { return };
+    let db = &h.hub.db;
+    sqlx::query("insert into outbox (id, topic, idempotency_key, payload) values ($1, 'test', 'lease', '{}')")
+        .bind(Uuid::new_v4())
+        .execute(db)
+        .await
+        .unwrap();
+    let first = outbox::claim_due(db).await.unwrap().unwrap();
+    assert!(outbox::claim_due(db).await.unwrap().is_none());
+    let mut tx = db.begin().await.unwrap();
+    sqlx::query("select id from outbox where id = $1 for update nowait").bind(first.id).execute(&mut *tx).await.unwrap();
+    sqlx::query("update outbox set leased_until = now() where id = $1").bind(first.id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let second = outbox::claim_due(db).await.unwrap().unwrap();
+    assert_ne!(first.lease_token, second.lease_token);
+    let mut conn = db.acquire().await.unwrap();
+    assert_eq!(outbox::fail(&mut conn, &first, "stale", true).await.unwrap(), None);
+    assert!(!outbox::defer(&mut conn, &first, 30, "stale").await.unwrap());
+    outbox::mark_delivered(&mut conn, &first).await.unwrap();
+    let owner: Uuid = sqlx::query_scalar("select lease_token from outbox where id = $1 and state = 'pending'")
+        .bind(second.id)
+        .fetch_one(db)
+        .await
+        .unwrap();
+    assert_eq!(owner, second.lease_token);
+    outbox::mark_delivered(&mut conn, &second).await.unwrap();
+    drop(conn);
+    sqlx::query(
+        "insert into outbox (id, topic, idempotency_key, payload)
+                 select gen_random_uuid(), 'test', 'budget:' || i, '{}' from generate_series(1, 33) i",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(worker::drain_outbox(&h.hub).await.unwrap(), 32);
+    assert_eq!(worker::drain_outbox(&h.hub).await.unwrap(), 1);
+    h.server.abort();
+}
+
+#[tokio::test]
 async fn a_look_pass_uploads_its_source_before_the_procedure_runs() {
     let Some(h) = harness().await else { return };
     let persona = h.persona().await.id;
@@ -1375,6 +1439,16 @@ async fn postiz_sync_filters_links_and_avoids_collisions() {
     let response = reqwest::Client::new().post(&sync_url).bearer_auth("op").send().await.unwrap();
     let synced: PostizSyncOut = response.error_for_status().unwrap().json().await.unwrap();
     assert_eq!((synced.integrations_synced, synced.posts_synced), (2, 4));
+    let audit_count =
+        || domain::sqlx::query_scalar::<_, i64>("select count(*) from audit_log where action='postiz.synced'").fetch_one(&h.hub.db);
+    assert_eq!(audit_count().await.unwrap(), 1);
+    let refreshed = domain::postiz::sync_if_configured(&h.hub).await.unwrap().unwrap();
+    assert!(refreshed.synced_at > synced.synced_at);
+    assert_eq!(audit_count().await.unwrap(), 1, "unchanged periodic sync is not audited");
+    let posts = h.op.postiz_posts(&PostizPostsQuery::default()).await.unwrap();
+    assert!(posts.iter().all(|p| p.synced_at > synced.synced_at));
+    reqwest::Client::new().post(&sync_url).bearer_auth("op").send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(audit_count().await.unwrap(), 2, "unchanged manual sync stays audited");
     let slot = h.op.postiz_find_slot(account).await.unwrap();
     assert_eq!(slot.postiz_suggested_at, at);
     assert_eq!(slot.suggested_at, at + Duration::minutes(100));
@@ -1427,7 +1501,7 @@ async fn postiz_sync_filters_links_and_avoids_collisions() {
     assert!(integrations.is_empty(), "refresh removes stale channels");
     let audits: i64 =
         domain::sqlx::query_scalar("select count(*) from audit_log where action = 'postiz.synced'").fetch_one(&h.hub.db).await.unwrap();
-    assert_eq!(audits, 3);
+    assert_eq!(audits, 4);
 
     let long = PostizSyncIn { start_date: Some(at), end_date: Some(at + Duration::days(181)) };
     let backwards = PostizPostsQuery { start_date: Some(at), end_date: Some(at - Duration::seconds(1)), integration_id: None };
@@ -1568,6 +1642,52 @@ async fn postiz_worker_reconciles_real_adapter_receipts_without_another_submit()
 }
 
 #[tokio::test]
+async fn live_postiz_sync_runs_without_a_live_publisher() {
+    let Some(db) = fresh_db().await else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let routes = axum::Router::new()
+        .route(
+            "/integrations",
+            axum::routing::get(|| async { axum::Json(json!([{"id":"live-account","name":"Live account","identifier":"mastodon"}])) }),
+        )
+        .route("/posts", axum::routing::get(|| async { axum::Json(json!([])) }));
+    let postiz = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let assets = std::env::temp_dir().join(format!("ihub-postiz-{}", Uuid::new_v4()));
+    tokio::fs::create_dir(&assets).await.unwrap();
+    let token_file = assets.join("token");
+    tokio::fs::write(&token_file, "stub-token").await.unwrap();
+    let h = start_with(&db, &assets, |s| {
+        s.publisher = AdapterMode::Disabled;
+        s.postiz_url = Some(url);
+        s.postiz_token_file = Some(token_file);
+    })
+    .await;
+    assert!(!h.hub.channels.contains_key("postiz"));
+    let hub = h.hub.clone();
+    let worker = tokio::spawn(async move { worker::run(hub, Duration::from_secs(5)).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count: i64 = domain::sqlx::query_scalar("select count(*) from postiz_integrations where id = 'live-account'")
+                .fetch_one(&h.hub.db)
+                .await
+                .unwrap();
+            if count == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("periodic sync populates live data without publishing");
+    assert_eq!(h.op.postiz_integrations().await.unwrap()[0].id, "live-account");
+    worker.abort();
+    postiz.abort();
+    h.server.abort();
+    tokio::fs::remove_dir_all(assets).await.unwrap();
+}
+
+#[tokio::test]
 async fn postiz_disabled_mode_has_no_source_or_periodic_sync() {
     let Some(db) = fresh_db().await else { return };
     let assets = std::env::temp_dir().join(format!("ihub-test-{}", Uuid::new_v4()));
@@ -1592,6 +1712,65 @@ async fn lost_generation_receipt_is_reconciled_by_known_prompt_id() {
     let g = h.produce(item.id, 2).await;
     assert_eq!(g.state, GenerationState::Succeeded, "{g:?}");
     assert_eq!(h.op.content_detail(item.id).await.unwrap().assets.len(), 2);
+}
+
+#[tokio::test]
+async fn slow_comfy_output_stays_downloadable_after_an_overlapping_import_fails() {
+    let Some(mut h) = harness().await else { return };
+    use axum::{Json, Router, extract::Path, http::StatusCode, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let first_fetch = Arc::new(tokio::sync::Notify::new());
+    let fail_first = Arc::new(tokio::sync::Notify::new());
+    let routes = Router::new()
+        .route(
+            "/history/{id}",
+            get(|Path(id): Path<String>| async move {
+                Json(json!({ id: { "status": { "status_str": "success" },
+                               "outputs": { "1": { "images": [{ "filename": "slow.png" }] } } } }))
+            }),
+        )
+        .route(
+            "/view",
+            get({
+                let first_fetch = first_fetch.clone();
+                let fail_first = fail_first.clone();
+                let calls = Arc::new(AtomicUsize::new(0));
+                move || async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        first_fetch.notify_one();
+                        fail_first.notified().await;
+                        (StatusCode::NOT_FOUND, "output temporarily unavailable")
+                    } else {
+                        // This exceeds the status budget, but not the import budget.
+                        tokio::time::sleep(Duration::from_millis(10_250)).await;
+                        (StatusCode::OK, "slow output")
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    h.hub.comfy = Arc::new(integrations::live::ComfyClient::new(reqwest::Client::new()));
+    domain::production::register_engine(&h.hub, "comfy-atlas", &url, json!({})).await.unwrap();
+    let item = h.brief(None).await;
+    let workflow = h.workflow("poster-txt2img").await;
+    let generation =
+        h.op.generate(item.id, &GenerateIn { workflow_id: workflow.id, inputs: json!({"prompt":"slow"}), variants: 1 }).await.unwrap();
+    let first = tokio::spawn({
+        let hub = h.hub.clone();
+        async move { worker::reconcile(&hub).await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(5), first_fetch.notified()).await.expect("first import reached ComfyUI");
+    tokio::time::timeout(Duration::from_secs(20), worker::reconcile(&h.hub)).await.unwrap().unwrap();
+    assert_eq!(h.generation(item.id, generation.id).await.state, GenerationState::Succeeded);
+    fail_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), first).await.unwrap().unwrap();
+    let asset = h.op.content_detail(item.id).await.unwrap().assets.remove(0);
+    let (mime, bytes) = h.procedure.get_bytes(&format!("/assets/{}/content", asset.id)).await.unwrap();
+    assert_eq!(mime, "image/png");
+    assert_eq!(bytes, b"slow output");
+    server.abort();
 }
 
 #[tokio::test]
@@ -1714,14 +1893,271 @@ async fn chat_suggestions_are_proposals_not_canon() {
 
 #[test]
 fn openapi_lists_every_route() {
+    use std::collections::BTreeSet;
+
+    const METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options", "trace", "connect"];
     let doc: serde_json::Value = serde_json::from_str(fleetix_hubd::OPENAPI).unwrap();
-    let src = include_str!("../src/lib.rs");
-    for line in src.lines().filter(|l| l.trim_start().starts_with(".route(\"")) {
-        let path = line.split('"').nth(1).unwrap();
-        let full =
-            if path.starts_with("/openapi") || matches!(path, "/healthz" | "/readyz") { path.to_string() } else { format!("/v1{path}") };
-        assert!(doc["paths"].get(&full).is_some(), "openapi.json misses {full}");
+    let mut registered = BTreeSet::new();
+    let root = include_str!("../src/lib.rs").split("#[cfg(test)]").next().unwrap();
+    let (versioned, unversioned) = root.split_once(".nest(\"/v1\", v1)").expect("update the route scanner when the core mount changes");
+    let (versioned, packs) =
+        versioned.split_once("for (id, routes) in pack_routes").expect("update the route scanner when the pack mount changes");
+    assert_eq!(packs.matches(".nest(").count(), 1, "review any new router mounts");
+    assert!(packs.contains(".nest(&format!(\"/p/{id}\"), routes)"), "review changes to the pack mount");
+    assert!(!packs.contains(".route("), "scan routes added in the pack registration block");
+    let modules = [
+        ("providers::routes()", include_str!("../src/providers.rs")),
+        ("mail_calendar::routes()", include_str!("../src/mail_calendar.rs")),
+        ("postiz::routes()", include_str!("../src/postiz.rs")),
+    ];
+    let mounts: Vec<_> = root
+        .split(".merge")
+        .skip(1)
+        .filter_map(|tail| tail.trim_start().strip_prefix('('))
+        .map(|tail| tail.split_once("()").expect("scan this merged router").0.trim())
+        .collect();
+    assert_eq!(
+        mounts,
+        modules.map(|(mount, _)| mount.strip_suffix("()").unwrap()),
+        "update the scanned router modules to match all core merges"
+    );
+    assert_eq!(versioned.matches(".merge(").count(), modules.len(), "merged routers must be under /v1");
+    for (prefix, source) in [("", unversioned), ("/v1", versioned)].into_iter().chain(modules.map(|(_, source)| ("/v1", source))) {
+        assert!(!source.contains(".nest("), "scan any additional nested core routers");
+        let production = source.split("#[cfg(test)]").next().unwrap();
+        for tail in production.split(".route").skip(1) {
+            let Some(tail) = tail.trim_start().strip_prefix('(') else { continue };
+            let (path, router) = tail.trim_start().strip_prefix('"').expect("route path must be a string literal").split_once('"').unwrap();
+            let router = router.trim_start().strip_prefix(',').unwrap().trim_start();
+            let path = format!("{prefix}{path}");
+            let router = if let Some(tail) = router.strip_prefix("intel::signals()") {
+                assert!(tail.trim_start().starts_with([')', ',']), "parse the complete method chain for {path}");
+                include_str!("../src/intel.rs")
+                    .split_once("fn signals()")
+                    .unwrap()
+                    .1
+                    .split_once('{')
+                    .unwrap()
+                    .1
+                    .split_once('}')
+                    .unwrap()
+                    .0
+                    .trim()
+            } else {
+                router
+            };
+            // Only top-level calls build the MethodRouter. Ignore calls
+            // inside a handler or layer, and tolerate multiline formatting.
+            let mut depth = 0;
+            let mut start = 0;
+            let mut count = 0;
+            for (i, ch) in router.char_indices() {
+                match ch {
+                    '(' => {
+                        if depth == 0 {
+                            let name = router[start..i].trim().trim_start_matches('.').trim().rsplit("::").next().unwrap();
+                            if METHODS.contains(&name) {
+                                assert!(registered.insert((path.clone(), name.to_string())), "duplicate {name} {path}");
+                                count += 1;
+                            } else {
+                                assert!(
+                                    matches!(name, "layer" | "route_layer" | "with_state"),
+                                    "unrecognized route method {name} on {path}"
+                                );
+                            }
+                        }
+                        depth += 1;
+                    }
+                    ')' if depth == 0 => break,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            start = i + 1;
+                        }
+                    }
+                    ',' if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            assert_ne!(count, 0, "no registered HTTP methods found for {path}");
+        }
     }
+
+    let documented: BTreeSet<_> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, entry)| {
+            entry
+                .as_object()
+                .unwrap()
+                .keys()
+                .filter(|method| METHODS.contains(&method.as_str()))
+                .map(|method| (path.clone(), method.clone()))
+        })
+        .collect();
+    let missing: Vec<_> = registered.difference(&documented).collect();
+    let stale: Vec<_> = documented.difference(&registered).collect();
+    assert!(missing.is_empty() && stale.is_empty(), "missing OpenAPI operations: {missing:?}; unregistered OpenAPI operations: {stale:?}");
+}
+
+#[tokio::test]
+async fn content_keyset_preserves_timestamp_ties_and_the_legacy_bound() {
+    let Some(h) = harness().await else { return };
+    let persona = h.op.personas().await.unwrap()[0].id;
+    let ids: Vec<_> = (1..=205).map(Uuid::from_u128).collect();
+    domain::sqlx::query(
+        "insert into content_items (id, persona_id, title, brief, state, updated_at)
+         select id, $2, 'Paged brief', $3, 'brief',
+                case when n = 1 then '2026-01-02'::timestamptz else '2026-01-01'::timestamptz end
+         from unnest($1::uuid[]) with ordinality as i(id, n)",
+    )
+    .bind(&ids)
+    .bind(persona)
+    .bind(serde_json::to_value(Brief::default()).unwrap())
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+
+    let expected: Vec<_> = std::iter::once(ids[0]).chain(ids[1..].iter().rev().copied()).collect();
+    let legacy = h.op.content().await.unwrap();
+    assert_eq!(legacy.iter().map(|item| item.id).collect::<Vec<_>>(), expected[..200]);
+    let first = h.op.content_page(&ListPageQuery { limit: Some(999), cursor: None }).await.unwrap();
+    assert_eq!(first.items, legacy);
+    let second = h.op.content_page(&ListPageQuery { limit: Some(5), cursor: first.next_cursor }).await.unwrap();
+    assert_eq!(second.items.iter().map(|item| item.id).collect::<Vec<_>>(), expected[200..]);
+    assert!(second.next_cursor.is_none(), "exact final page must not advertise a continuation");
+
+    let single = h.op.content_page(&ListPageQuery { limit: Some(0), cursor: None }).await.unwrap();
+    assert_eq!(single.items.iter().map(|item| item.id).collect::<Vec<_>>(), [ids[0]]);
+    let crossed = h.op.relationships_page(&ListPageQuery { limit: None, cursor: single.next_cursor }).await.unwrap_err();
+    assert_eq!(code(crossed), "invalid_cursor");
+    assert_mcp_pages(&h, "hub_content", serde_json::to_value(&legacy).unwrap()).await;
+}
+
+#[tokio::test]
+async fn relationships_keyset_preserves_ties_and_crosses_into_the_null_tail() {
+    let Some(h) = harness().await else { return };
+    let ids: Vec<_> = (1..=7).map(Uuid::from_u128).collect();
+    domain::sqlx::query(
+        "insert into relationships (id, account_id, external_thread_id, counterpart, owner, last_inbound_at)
+         select id, 'fixture-mastodon', id::text, 'Contact', 'agent',
+                case when n in (5, 6) then '2026-01-02'::timestamptz when n = 7 then '2026-01-01'::timestamptz end
+         from unnest($1::uuid[]) with ordinality as i(id, n)",
+    )
+    .bind(&ids)
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+
+    for (limit, expected_pages) in [(1, vec![1; 7]), (2, vec![2, 2, 2, 1])] {
+        let mut query = ListPageQuery { limit: Some(limit), cursor: None };
+        let mut seen = Vec::new();
+        for (index, size) in expected_pages.iter().enumerate() {
+            let page = h.op.relationships_page(&query).await.unwrap();
+            assert_eq!(page.items.len(), *size);
+            assert_eq!(page.next_cursor.is_some(), index + 1 < expected_pages.len());
+            seen.extend(page.items.into_iter().map(|item| (item.id, item.last_inbound_at.is_none())));
+            query.cursor = page.next_cursor;
+        }
+        assert_eq!(
+            seen,
+            [(ids[5], false), (ids[4], false), (ids[6], false), (ids[3], true), (ids[2], true), (ids[1], true), (ids[0], true)]
+        );
+        assert_eq!(
+            h.op.relationships().await.unwrap().into_iter().map(|r| r.id).collect::<Vec<_>>(),
+            seen.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+        );
+    }
+    assert_mcp_pages(&h, "hub_relationships", serde_json::to_value(h.op.relationships().await.unwrap()).unwrap()).await;
+}
+
+async fn assert_mcp_pages(h: &H, tool: &'static str, legacy: serde_json::Value) {
+    let read = |result: serde_json::Value| {
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str::<serde_json::Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(read(call_mcp(h, "op", tool, json!({})).await.unwrap()), legacy);
+    let first = read(call_mcp(h, "op", tool, json!({"limit":1})).await.unwrap());
+    assert_eq!(first["items"], json!([legacy[0]]));
+    let cursor = first["next_cursor"].as_str().expect("next page cursor");
+    let second = read(call_mcp(h, "op", tool, json!({"limit":1,"cursor":cursor})).await.unwrap());
+    assert_eq!(second["items"], json!([legacy[1]]));
+}
+
+#[tokio::test]
+async fn mcp_provider_operation_uses_http_authorization_and_response() {
+    let Some(h) = harness().await else { return };
+    let op_id = Uuid::new_v4();
+    domain::sqlx::query(
+        "insert into model_operations (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, status, receipt)
+         values ($1, 'fixture-provider', 'operator', 'mcp-lookup', 'fixture', 'probe.run_canary', $2, 'succeeded', '{\"ok\":true}')",
+    )
+    .bind(op_id)
+    .bind(json!({"facet": "probe", "payload": {"op": "run_canary", "model_id": "test"}}))
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+    let expected = serde_json::to_value(h.op.provider_operation(op_id).await.unwrap()).unwrap();
+
+    let call = |token, id| call_mcp(&h, token, "hub_provider_operation", json!({"op_id":id}));
+    let ok = call("op", op_id.to_string()).await.unwrap();
+    assert_ne!(ok["isError"], true);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(ok["content"][0]["text"].as_str().unwrap()).unwrap(), expected);
+    for (token, id, status) in [("ag", op_id, "(403)"), ("op", Uuid::new_v4(), "(404)")] {
+        let error = call(token, id.to_string()).await.unwrap();
+        assert_eq!(error["isError"], true);
+        assert!(error["content"][0]["text"].as_str().unwrap().contains(status), "{error}");
+    }
+    let invalid = call("op", "../status".into()).await.unwrap();
+    assert_eq!(invalid["isError"], true);
+    assert_eq!(invalid["content"][0]["text"], "op_id must be a UUID");
+}
+
+fn call_mcp(h: &H, token: &'static str, tool: &'static str, arguments: serde_json::Value) -> tokio::task::JoinHandle<serde_json::Value> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let url = h.url.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fleetix-hub-mcp"))
+            .env("HUB_URL", url)
+            .env("HUB_TOKEN", token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut receive = || {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+        };
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"journey","version":"1"}
+            }})
+        )
+        .unwrap();
+        assert_eq!(receive()["id"], 1);
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","method":"notifications/initialized"})).unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                "name":tool,"arguments":arguments
+            }})
+        )
+        .unwrap();
+        let response = receive();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(response["id"], 2);
+        response["result"].clone()
+    })
 }
 
 #[tokio::test]
@@ -1753,7 +2189,10 @@ async fn health_and_readiness_check_database_worker_and_sync_failures() {
     assert_eq!(response.status(), 503);
     assert!(response.text().await.unwrap().contains("worker stalled"));
     assert_eq!(ready().await.unwrap().status(), 503);
-    h.hub.record_worker_tick();
+    h.hub.record_sync_ok("postiz");
+    h.hub.record_worker_tick(&Err(domain::DomainError::Internal("reconcile failed".into())));
+    assert_eq!(health().await.unwrap().status(), 503, "failed ticks and successful Postiz sync do not recover worker health");
+    h.tick().await;
     assert_eq!(ready().await.unwrap().status(), 200);
 
     // Break the producers without breaking the database health query or the status API.
@@ -1849,6 +2288,31 @@ async fn gpu_admission_treats_unknown_jobs_and_loaded_llm_as_busy() {
     let item = h.brief(None).await;
     let wf = h.workflow("poster-txt2img").await;
     let g = h.op.generate(item.id, &GenerateIn { workflow_id: wf.id, inputs: json!({ "prompt": "z" }), variants: 1 }).await.unwrap();
+    // The live ID belongs to an earlier attempt on another engine, not to
+    // this engine. A global check would mistakenly let the new job through.
+    domain::production::register_engine(&h.hub, "other", "fixture://other", json!({})).await.unwrap();
+    domain::sqlx::query(
+        "insert into execution_attempts (id, generation_request_id, kind, external_id, engine_instance_id, state)
+         values ($1, $2, 'comfy_prompt', 'someone-elses-job', 'other', 'succeeded')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(g.id)
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+    let prompts = domain::production::open_prompt_ids(&h.hub, "comfy-atlas").await.unwrap();
+    assert_eq!(prompts.len(), 1);
+    let prompt = domain::production::open_prompt(&h.hub, prompts.first().unwrap()).await.unwrap().unwrap();
+    assert_eq!(prompt.generation_id, g.id);
+    assert!(domain::production::open_prompt_ids(&h.hub, "other").await.unwrap().is_empty());
+    assert!(domain::production::open_prompt(&h.hub, "someone-elses-job").await.unwrap().is_none());
+    worker::drain_outbox(&h.hub).await.unwrap();
+    assert_eq!(comfy.queued(), vec!["someone-elses-job".to_string()], "another engine's receipt does not admit a live job");
+    // Drop the synthetic historical receipt before reconciling this generation.
+    domain::sqlx::query("delete from execution_attempts where kind = 'comfy_prompt' and external_id = 'someone-elses-job'")
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
     h.tick().await;
     assert_eq!(comfy.queued(), vec!["someone-elses-job".to_string()], "not submitted while unknown work is queued");
     assert_eq!(h.generation(item.id, g.id).await.state, GenerationState::Requested);
@@ -1881,6 +2345,100 @@ async fn gpu_admission_treats_unknown_jobs_and_loaded_llm_as_busy() {
         .await
         .unwrap();
     assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
+async fn gpu_admission_reserves_capacity_before_windmill_returns_a_handle() {
+    let Some(h) = harness().await else { return };
+    use domain::{
+        outbox,
+        production::{self, WindmillDispatch},
+    };
+    production::register_engine(&h.hub, "comfy-atlas", "fixture://comfyui", json!({"admission":{"max_in_flight":1}})).await.unwrap();
+    let persona = h.persona().await.id;
+    for _ in 0..2 {
+        h.op.request_look_pass(persona, &look_input(None, 1)).await.unwrap();
+    }
+    let first = outbox::claim_due(&h.hub.db).await.unwrap().unwrap();
+    let second = outbox::claim_due(&h.hub.db).await.unwrap().unwrap();
+    let id = |row: &outbox::OutboxRow| Uuid::parse_str(row.payload["generation_request_id"].as_str().unwrap()).unwrap();
+    let (a, b) = tokio::join!(
+        production::begin_windmill_dispatch(&h.hub, id(&first), &first),
+        production::begin_windmill_dispatch(&h.hub, id(&second), &second),
+    );
+    let (reserved, deferred) = match (a.unwrap(), b.unwrap()) {
+        (WindmillDispatch::Started, WindmillDispatch::Deferred) => (&first, &second),
+        (WindmillDispatch::Deferred, WindmillDispatch::Started) => (&second, &first),
+        _ => panic!("exactly one worker may reserve the engine before either records a handle"),
+    };
+    production::clear_windmill_dispatch(&h.hub, id(reserved), reserved).await.unwrap();
+    assert!(matches!(production::begin_windmill_dispatch(&h.hub, id(deferred), deferred).await.unwrap(), WindmillDispatch::Started));
+}
+
+#[tokio::test]
+async fn rate_limited_windmill_dispatch_retries_and_its_known_root_is_stopped_durably() {
+    let Some(mut h) = harness().await else { return };
+    use axum::{Router, http::StatusCode, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let starts = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new()
+        .route(
+            "/api/w/test/jobs/run/{mode}/{*path}",
+            post({
+                let starts = starts.clone();
+                move || async move {
+                    if starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (StatusCode::TOO_MANY_REQUESTS, "try later")
+                    } else {
+                        (StatusCode::OK, "rate-limited-root")
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/w/test/jobs_u/queue/cancel/rate-limited-root",
+            post({
+                let stops = stops.clone();
+                move || async move {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    h.hub.windmill = Arc::new(integrations::live::WindmillClient::new(
+        reqwest::Client::new(),
+        integrations::live::WindmillConfig::new(url, "test", "token"),
+    ));
+    let persona = h.persona().await.id;
+    let generation = h.op.request_look_pass(persona, &look_input(None, 1)).await.unwrap().generation;
+    let key = format!("generation:{}", generation.id);
+    worker::drain_outbox(&h.hub).await.unwrap();
+    let (state, backed_off): (String, bool) =
+        domain::sqlx::query_as("select state, next_attempt_at > now() and last_error like '%429%' from outbox where idempotency_key = $1")
+            .bind(&key)
+            .fetch_one(&h.hub.db)
+            .await
+            .unwrap();
+    assert_eq!((state.as_str(), backed_off), ("pending", true));
+    domain::sqlx::query("update outbox set next_attempt_at = now() where idempotency_key = $1")
+        .bind(&key)
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
+    worker::drain_outbox(&h.hub).await.unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    let actor = actor(Role::Operator, "operator");
+    domain::production::cancel(&h.hub, &actor, generation.id).await.unwrap();
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+    worker::drain_outbox(&h.hub).await.unwrap();
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+    let generation = domain::production::get_generation(&h.hub, generation.id).await.unwrap();
+    assert!(generation.attempts.iter().any(|a| a.kind == AttemptKind::WindmillRoot && a.state == AttemptState::Cancelled));
+    server.abort();
 }
 
 #[tokio::test]
@@ -2927,6 +3485,12 @@ async fn an_uppercase_manifest_digest_is_normalized_and_the_upload_links() {
     assert_eq!(resp.status(), reqwest::StatusCode::OK, "{}", resp.text().await.unwrap_or_default());
     assert_eq!(h.unlinked(g.id).await, 0, "the upload links to its manifest row");
     assert_eq!(h.generation(item.id, g.id).await.state, GenerationState::Succeeded);
+    let resp = h.upload(g.id, "render", "text/plain", &lower, bytes).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK, "{}", resp.text().await.unwrap_or_default());
+    let asset = h.op.content_detail(item.id).await.unwrap().assets.remove(0);
+    let (mime, downloaded) = h.procedure.get_bytes(&format!("/assets/{}/content", asset.id)).await.unwrap();
+    assert_eq!(mime, "image/svg+xml");
+    assert_eq!(downloaded, bytes);
     h.server.abort();
 }
 
@@ -3121,6 +3685,10 @@ async fn a_procedure_may_download_asset_bytes_and_nothing_else() {
     let (mime, bytes) = h.procedure.get_bytes(&format!("/assets/{}/content", asset.id)).await.unwrap();
     assert_eq!(mime, asset.mime);
     assert_eq!(domain::hash::sha256_hex(&bytes), asset.sha256, "the worker can verify what it downloaded");
+    tokio::fs::write(h.assets.join(format!("sha256/{}/{}", &asset.sha256[..2], asset.sha256)), b"corrupt").await.unwrap();
+    let response = reqwest::Client::new().get(format!("{}/v1/assets/{}/content", h.url, asset.id)).bearer_auth("pr").send().await.unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.json::<ApiError>().await.unwrap().code, "internal");
 
     let denied = h.procedure.get::<Vec<ContentItem>>("/content").await.unwrap_err();
     assert!(matches!(denied, ClientError::Api { status: 403, .. }), "a procedure still cannot read content: {denied}");
@@ -5395,10 +5963,9 @@ async fn fleet_create_skips_recovered_episode_and_worker_reports_progress() {
 
     *h.hub.worker_last_tick.write().unwrap() = None;
     assert_eq!(worker::drain_outbox(&h.hub).await.unwrap(), 1);
-    assert!(h.hub.worker_last_tick.read().unwrap().is_some());
+    assert!(h.hub.worker_last_tick.read().unwrap().is_none(), "drain alone is not a completed tick");
     assert!(board.issue_requests().is_empty(), "a stale create must not wake an agent");
-    *h.hub.worker_last_tick.write().unwrap() = None;
-    worker::reconcile(&h.hub).await.unwrap();
+    h.tick().await;
     assert!(h.hub.worker_last_tick.read().unwrap().is_some());
 }
 

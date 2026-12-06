@@ -136,10 +136,18 @@ async fn intel_http() {
     }
     assert!(detail.links.iter().any(|link| link.relation == LinkRelation::About));
     assert!(detail.links.iter().any(|link| link.relation == LinkRelation::DerivedFrom));
-    assert!(!op.intel_sources().await.unwrap()[0].stale);
+    assert!(op.intel_sources().await.unwrap()[0].stale);
     let public_status = writer.get::<Vec<Value>>("/intel/sources").await.unwrap().remove(0);
     assert_eq!(public_status["last_error_code"], "upstream");
     assert!(public_status.get("last_error_detail").is_none() && public_status.get("watermark").is_none());
+    let ok_run: SignalBatchIn = serde_json::from_value(json!({
+        "source": "acme.feed",
+        "run": { "run_id": "run-ok", "status": "ok", "finished_at": chrono::Utc::now() },
+        "signals": []
+    }))
+    .unwrap();
+    writer.intel_ingest(&ok_run, None).await.unwrap();
+    assert!(!op.intel_sources().await.unwrap()[0].stale);
     api_error(reader.intel_signal(id).await, 404, "not_found");
     let review = signal.review.unwrap();
     let clearance = SignalClearanceIn {

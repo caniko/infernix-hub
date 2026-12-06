@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::ports::{
-    CancelOutcome, GenerationJob, JobStatus, OutputFile, PipelineRequest, PipelineRun, PipelineStatus, PortError, PortResult,
-    ProgressEvent, PromptOutcome,
+    self, AssetReader, CancelOutcome, GenerationJob, JobStatus, OutputFile, PipelineRequest, PipelineRun, PipelineStatus, PortError,
+    PortResult, ProgressEvent, PromptOutcome,
 };
 use crate::{Actor, DResult, DomainError, Hub, OPERATOR_OR_AGENT, audit, conflict, decode, decode_one, hash, invalid, outbox};
 
@@ -446,7 +446,11 @@ pub(crate) const GEN_SELECT: &str = "select to_jsonb(t) from (
     from generation_requests g";
 
 pub async fn get_generation(hub: &Hub, id: Uuid) -> DResult<GenerationRequest> {
-    let row: Option<Value> = sqlx::query_scalar(&format!("{GEN_SELECT} where g.id = $1) t")).bind(id).fetch_optional(&hub.db).await?;
+    get_generation_on(&hub.db, id).await
+}
+
+async fn get_generation_on(executor: impl sqlx::PgExecutor<'_>, id: Uuid) -> DResult<GenerationRequest> {
+    let row: Option<Value> = sqlx::query_scalar(&format!("{GEN_SELECT} where g.id = $1) t")).bind(id).fetch_optional(executor).await?;
     decode_one(row.ok_or(DomainError::NotFound("generation request"))?)
 }
 
@@ -831,7 +835,7 @@ pub async fn upload_artifact(
     source: &str,
     mime: &str,
     sha256: &str,
-    bytes: &[u8],
+    body: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
 ) -> DResult<GenerationRequest> {
     actor.require(&[Role::Procedure])?;
     let source = source.trim();
@@ -841,12 +845,13 @@ pub async fn upload_artifact(
     let Some(claimed) = normalize_sha256(sha256) else {
         return Err(invalid("invalid_artifact", "x-sha256 must be 64 hex characters"));
     };
-    let actual = hash::sha256_hex(bytes);
-    if actual != claimed {
-        // The caller's own claim about the bytes is wrong: a bad request, not
-        // a state conflict.
-        return Err(invalid("artifact_hash_mismatch", format!("uploaded bytes hash to {actual}, not the advertised {sha256}")));
-    }
+    let staged = hub.assets.stage_reader(&claimed, body, 256 * 1024 * 1024).await.map_err(|e| match e.kind() {
+        std::io::ErrorKind::FileTooLarge => invalid("artifact_too_large", "artifact exceeds 256 MiB"),
+        std::io::ErrorKind::InvalidData => invalid("artifact_hash_mismatch", e.to_string()),
+        std::io::ErrorKind::InvalidInput => invalid("invalid_artifact", e.to_string()),
+        _ => DomainError::Internal(format!("asset store: {e}")),
+    })?;
+    let actual = claimed;
     let mut tx = hub.db.begin().await?;
     let row: Option<(Uuid, Option<String>, String)> = sqlx::query_as(
         "select g.id, w.pipeline_id, g.state from generation_requests g join workflows w on w.id = g.workflow_id
@@ -876,7 +881,13 @@ pub async fn upload_artifact(
     {
         return Err(conflict("artifact_hash_mismatch", format!("{source} is recorded with sha256 {expected}, not {actual}")));
     }
-    let key = hub.assets.put(&actual, bytes).await.map_err(|e| DomainError::Internal(format!("asset store: {e}")))?;
+    if matches!(
+        current,
+        GenerationState::Cancelling | GenerationState::Cancelled | GenerationState::Failed | GenerationState::OutcomeUnknown
+    ) {
+        return Err(conflict("generation_closed", format!("generation is {generation_state}; artifacts are no longer accepted")));
+    }
+    let (key, bytes) = staged.publish().await.map_err(|e| DomainError::Internal(format!("asset store: {e}")))?;
     let source_key = format!("pipeline:{generation_id}:{source}");
     let provenance = json!({
         "pipeline_id": pipeline_id, "generation_request_id": generation_id, "source": source, "storage_key": key,
@@ -885,14 +896,14 @@ pub async fn upload_artifact(
         "insert into assets (id, content_item_id, persona_id, generation_request_id, sha256, storage_key, mime, bytes, state, provenance, source_key)
          select $1, g.content_item_id, g.persona_id, g.id, $2, $3, $4, $5, 'ready', $6, $7 from generation_requests g where g.id = $8
          on conflict (source_key) do update
-           set sha256 = excluded.sha256, storage_key = excluded.storage_key, mime = excluded.mime, bytes = excluded.bytes, state = 'ready'
+           set sha256 = excluded.sha256, storage_key = excluded.storage_key, bytes = excluded.bytes, state = 'ready'
          returning id",
     )
     .bind(Uuid::new_v4())
     .bind(&actual)
     .bind(&key)
     .bind(mime)
-    .bind(bytes.len() as i64)
+    .bind(bytes as i64)
     .bind(&provenance)
     .bind(&source_key)
     .bind(generation_id)
@@ -909,7 +920,7 @@ pub async fn upload_artifact(
     .bind(source)
     .bind(&actual)
     .bind(mime)
-    .bind(bytes.len() as i64)
+    .bind(bytes as i64)
     .bind(asset_id)
     .execute(&mut *tx)
     .await?
@@ -947,6 +958,10 @@ pub async fn record_dispatched(hub: &Hub, generation_id: Uuid, windmill_job_id: 
     // Generation first, like every other attempt writer, so a concurrent
     // receipt cannot hold the root key while waiting for this row.
     lock_generation(&mut tx, generation_id).await?;
+    let cancel_requested: bool = sqlx::query_scalar("select windmill_cancel_requested from generation_requests where id = $1")
+        .bind(generation_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let root_id: Uuid = sqlx::query_scalar(
         "insert into execution_attempts (id, generation_request_id, kind, external_id, state) values ($1, $2, 'windmill_root', $3, 'submitted')
          on conflict (kind, external_id) do update set external_id = excluded.external_id returning id",
@@ -970,10 +985,35 @@ pub async fn record_dispatched(hub: &Hub, generation_id: Uuid, windmill_job_id: 
         .bind(generation_id)
         .execute(&mut *tx)
         .await?;
+    if cancel_requested {
+        // The cancel could not see this handle. Persist the stop with the
+        // receipt so it survives a worker crash or a failed Windmill call.
+        enqueue_windmill_stop(&mut tx, &Actor::system(), root_id, windmill_job_id).await?;
+    }
     audit(&mut tx, &Actor::system(), "generation.dispatched", "generation", generation_id, json!({ "windmill_job_id": windmill_job_id }))
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+async fn enqueue_windmill_stop(tx: &mut sqlx::PgConnection, actor: &Actor, attempt_id: Uuid, job_id: &str) -> DResult<()> {
+    let key = format!("cancel-windmill:{job_id}");
+    outbox::enqueue(tx, actor, outbox::WINDMILL_CANCEL_JOB, &key, json!({ "attempt_id": attempt_id, "job_id": job_id })).await?;
+    // An explicit re-cancel after a dead-lettered stop must retry instead of silently staying dead.
+    sqlx::query(
+        "update outbox set state = 'pending', attempts = 0, next_attempt_at = now(), last_error = null,
+                lease_token = null, leased_until = null
+         where topic = $1 and idempotency_key = $2 and state = 'dead'",
+    )
+    .bind(outbox::WINDMILL_CANCEL_JOB)
+    .bind(&key)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn record_windmill_cancelled(hub: &Hub, attempt_id: Uuid) -> DResult<()> {
+    set_attempt(hub, attempt_id, AttemptState::Cancelled, json!({})).await
 }
 
 /// Record the pipeline run handle the backend returned for a submitted attempt.
@@ -1089,6 +1129,9 @@ pub async fn deliver_pipeline(hub: &Hub, job: &PipelineJob) -> DResult<PipelineD
     }
     if generation_state != GenerationState::Requested.as_str() || attempt_state != AttemptState::Submitted.as_str() {
         return Ok(PipelineDelivery::Done);
+    }
+    if engine_capacity_blocker(&mut tx, generation_id).await?.is_some() {
+        return Ok(PipelineDelivery::Defer(std::time::Duration::from_secs(5)));
     }
     // Durable claim, in its own transaction before the external call.
     let claimed = sqlx::query(
@@ -1337,26 +1380,23 @@ pub async fn reconcile_pipeline_runs(hub: &Hub) -> DResult<()> {
     ))
     .fetch_all(&hub.db)
     .await?;
-    for (attempt_id, generation_id, pipeline_id, raw) in open {
-        let Some(pipeline) = hub.pipelines.get(&pipeline_id) else { continue };
-        let Some(run) = raw.get("run").and_then(|v| serde_json::from_value::<PipelineRun>(v.clone()).ok()) else { continue };
+    ports::for_each_status(open.into_iter(), |(attempt_id, generation_id, pipeline_id, raw)| async move {
+        let Some(pipeline) = hub.pipelines.get(&pipeline_id) else { return Ok(()) };
+        let Some(run) = raw.get("run").and_then(|v| serde_json::from_value::<PipelineRun>(v.clone()).ok()) else { return Ok(()) };
         let status = match tokio::time::timeout(STATUS_READ_TIMEOUT, pipeline.status(&run)).await {
             Ok(Ok(status)) => status,
             Ok(Err(e)) => {
                 tracing::debug!(%pipeline_id, error = %e, "pipeline status read failed");
-                continue;
+                return Ok(());
             }
             Err(_) => {
                 tracing::warn!(%pipeline_id, run = %run.external_id, "pipeline status read timed out");
-                continue;
+                return Ok(());
             }
         };
-        if let Err(e) = apply_pipeline_status(hub, generation_id, attempt_id, &run, status).await {
-            // One run's rejected status must not stop the other runs.
-            tracing::warn!(pipeline_id = %pipeline_id, run = %run.external_id, error = %e, "pipeline status apply failed");
-        }
-    }
-    Ok(())
+        apply_pipeline_status(hub, generation_id, attempt_id, &run, status).await
+    })
+    .await
 }
 
 /// A dead pipeline submission is never delivered again: end its attempt in the
@@ -1399,12 +1439,54 @@ async fn manifest_complete_in(tx: &mut sqlx::PgConnection, generation_id: Uuid) 
     Ok(manifest && missing == 0)
 }
 
-/// Why a queued generation command must not start a procedure: it already
-/// started (a replay after a crash) or the request was cancelled while queued.
-/// `Some(true)` = already done, `Some(false)` = drop it, `None` = send.
+pub enum WindmillDispatch {
+    Started,
+    Changed,
+    Deferred,
+}
+
+/// Claim submission before sending the non-idempotent Windmill POST. Cancellation
+/// takes the same locks in the same order: outbox, then generation.
+pub async fn begin_windmill_dispatch(hub: &Hub, generation_id: Uuid, row: &outbox::OutboxRow) -> DResult<WindmillDispatch> {
+    let mut tx = hub.db.begin().await?;
+    if !outbox::lock_claim(&mut tx, row).await? {
+        return Ok(WindmillDispatch::Changed);
+    }
+    if engine_capacity_blocker(&mut tx, generation_id).await?.is_some() {
+        return Ok(WindmillDispatch::Deferred);
+    }
+    let claimed = sqlx::query(
+        "update generation_requests g set windmill_dispatch_started_at = now()
+         where g.id = $1 and g.state = 'requested' and not g.windmill_cancel_requested
+           and g.windmill_dispatch_started_at is null
+           and not exists (select 1 from execution_attempts a where a.generation_request_id = g.id and a.kind = 'windmill_root')",
+    )
+    .bind(generation_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        != 0;
+    tx.commit().await?;
+    Ok(if claimed { WindmillDispatch::Started } else { WindmillDispatch::Changed })
+}
+
+/// Only the still-current lease can reopen a definitely refused submission.
+pub async fn clear_windmill_dispatch(hub: &Hub, generation_id: Uuid, row: &outbox::OutboxRow) -> DResult<()> {
+    let mut tx = hub.db.begin().await?;
+    if outbox::lock_claim(&mut tx, row).await? {
+        sqlx::query("update generation_requests set windmill_dispatch_started_at = null where id = $1")
+            .bind(generation_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(tx.commit().await?)
+}
+
+/// A durable marker without a receipt means the POST may have reached Windmill.
 pub async fn dispatch_blocker(hub: &Hub, generation_id: Uuid) -> DResult<Option<(bool, String)>> {
-    let (state, started): (String, bool) = sqlx::query_as(
-        "select g.state, exists(select 1 from execution_attempts a where a.generation_request_id = g.id and a.kind = 'windmill_root')
+    let (state, claimed, started): (String, bool, bool) = sqlx::query_as(
+        "select g.state, g.windmill_dispatch_started_at is not null,
+            exists(select 1 from execution_attempts a where a.generation_request_id = g.id and a.kind = 'windmill_root')
          from generation_requests g where g.id = $1",
     )
     .bind(generation_id)
@@ -1412,6 +1494,8 @@ pub async fn dispatch_blocker(hub: &Hub, generation_id: Uuid) -> DResult<Option<
     .await?;
     Ok(if started {
         Some((true, "procedure already started".into()))
+    } else if claimed {
+        Some((false, "procedure dispatch already started; reconcile before retrying".into()))
     } else if state != GenerationState::Requested.as_str() {
         Some((false, format!("generation is {state}; not submitted")))
     } else {
@@ -1449,7 +1533,7 @@ pub async fn record_progress(hub: &Hub, ev: &ProgressEvent) -> DResult<Option<St
     Ok((n > 0 && !running).then(|| pid.clone()))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct OpenPrompt {
     pub attempt_id: Uuid,
     pub generation_id: Uuid,
@@ -1462,34 +1546,37 @@ pub struct OpenPrompt {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// ComfyUI prompts still open on their engine. Pipeline runs never appear
-/// here: they are followed by [`reconcile_pipelines`] through `Pipeline`, not
-/// by engine history.
+const OPEN_PROMPTS: &str = "select a.id as attempt_id, g.id as generation_id, g.content_item_id as content_id, g.persona_id,
+         a.external_id as prompt_id, e.base_url, e.id as engine_id,
+         jsonb_build_object('name', w.name, 'version', w.version, 'graph_sha256', w.graph_sha256) as workflow, a.created_at
+     from execution_attempts a join generation_requests g on g.id = a.generation_request_id
+     join workflows w on w.id = g.workflow_id join engine_instances e on e.id = coalesce(a.engine_instance_id, w.engine_instance_id)
+     where a.kind = 'comfy_prompt' and a.state in ('submitted', 'queued', 'running')";
+
+/// Rotate open ComfyUI prompts even when a read times out.
 pub async fn open_prompts(hub: &Hub) -> DResult<Vec<OpenPrompt>> {
-    type Row = (Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, String, String, Value, chrono::DateTime<chrono::Utc>);
-    let rows: Vec<Row> = sqlx::query_as(
-        "select a.id, g.id, g.content_item_id, g.persona_id, a.external_id, e.base_url, e.id,
-           jsonb_build_object('name', w.name, 'version', w.version, 'graph_sha256', w.graph_sha256), a.created_at
-         from execution_attempts a join generation_requests g on g.id = a.generation_request_id
-         join workflows w on w.id = g.workflow_id left join engine_instances e on e.id = w.engine_instance_id
-         where a.kind = 'comfy_prompt' and a.state in ('submitted', 'queued', 'running') and e.id is not null",
+    let picked = poll_batch("kind = 'comfy_prompt' and state in ('submitted', 'queued', 'running')");
+    Ok(sqlx::query_as(&format!("with picked as ({picked}) {OPEN_PROMPTS} and a.id in (select id from picked)")).fetch_all(&hub.db).await?)
+}
+
+pub async fn open_prompt(hub: &Hub, prompt_id: &str) -> DResult<Option<OpenPrompt>> {
+    Ok(sqlx::query_as(&format!("{OPEN_PROMPTS} and a.external_id = $1")).bind(prompt_id).fetch_optional(&hub.db).await?)
+}
+
+pub async fn open_prompt_ids(hub: &Hub, engine_id: &str) -> DResult<std::collections::BTreeSet<String>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "select a.external_id from execution_attempts a left join generation_requests g on a.engine_instance_id is null and g.id = a.generation_request_id
+         left join workflows w on w.id = g.workflow_id where a.kind = 'comfy_prompt' and a.state in ('submitted', 'queued', 'running')
+           and (a.engine_instance_id = $1 or (a.engine_instance_id is null and w.engine_instance_id = $1))",
     )
+    .bind(engine_id)
     .fetch_all(&hub.db)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(attempt_id, generation_id, content_id, persona_id, prompt_id, base_url, engine_id, workflow, created_at)| OpenPrompt {
-            attempt_id,
-            generation_id,
-            content_id,
-            persona_id,
-            prompt_id,
-            base_url,
-            engine_id,
-            workflow,
-            created_at,
-        })
-        .collect())
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn has_open_prompts(hub: &Hub, engine_id: &str) -> DResult<bool> {
+    Ok(sqlx::query_scalar(&format!("select exists ({OPEN_PROMPTS} and e.id = $1)")).bind(engine_id).fetch_one(&hub.db).await?)
 }
 
 /// Never move an attempt out of a terminal state; late receipts only add data.
@@ -1509,10 +1596,14 @@ async fn set_attempt_in(tx: &mut sqlx::PgConnection, attempt: Uuid, state: Attem
 /// How long a prompt may be unknown to the engine before we stop waiting for
 /// the procedure to submit it.
 const SUBMIT_GRACE_SECS: i64 = 120;
+const PROMPT_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PROMPT_IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Reconcile one prompt against the engine's authoritative history.
 pub async fn reconcile_prompt(hub: &Hub, p: &OpenPrompt) -> DResult<()> {
-    let outcome = match hub.comfy.outcome(&p.base_url, &p.prompt_id).await {
+    let outcome = match tokio::time::timeout(PROMPT_POLL_TIMEOUT, hub.comfy.outcome(&p.base_url, &p.prompt_id)).await.map_err(|_| {
+        DomainError::Unavailable { code: "prompt_poll_timeout", message: format!("prompt {} status read timed out", p.prompt_id) }
+    })? {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!(prompt_id = %p.prompt_id, error = %e, "comfy reconcile read failed");
@@ -1525,9 +1616,17 @@ pub async fn reconcile_prompt(hub: &Hub, p: &OpenPrompt) -> DResult<()> {
             set_attempt(hub, p.attempt_id, state, json!({ "queue_position": queue_position })).await?;
         }
         PromptOutcome::Succeeded { outputs } => {
-            for out in &outputs {
-                import_output(hub, p, out).await?;
-            }
+            tokio::time::timeout(PROMPT_IMPORT_TIMEOUT, async {
+                for out in &outputs {
+                    import_output(hub, p, out).await?;
+                }
+                Ok::<_, DomainError>(())
+            })
+            .await
+            .map_err(|_| DomainError::Unavailable {
+                code: "prompt_import_timeout",
+                message: format!("prompt {} output import timed out", p.prompt_id),
+            })??;
             set_attempt(hub, p.attempt_id, AttemptState::Succeeded, json!({ "outputs": outputs.len() })).await?;
         }
         PromptOutcome::Failed { message } => set_attempt(hub, p.attempt_id, AttemptState::Failed, json!({ "error": message })).await?,
@@ -1549,7 +1648,10 @@ pub async fn reconcile_prompt(hub: &Hub, p: &OpenPrompt) -> DResult<()> {
                 .fetch_optional(&hub.db)
                 .await?;
                 let root_status = match root {
-                    Some(r) => hub.windmill.job(&r).await.ok().map(|j| j.status),
+                    Some(r) => match tokio::time::timeout(STATUS_READ_TIMEOUT, hub.windmill.job(&r)).await {
+                        Ok(read) => read.ok().map(|j| j.status),
+                        Err(_) => return Ok(()),
+                    },
                     None => None,
                 };
                 match root_status {
@@ -1601,7 +1703,7 @@ fn poll_batch(filter: &str) -> String {
     format!(
         "update execution_attempts set raw = raw || jsonb_build_object('polled_at', now())
           where id in (select id from execution_attempts where {filter}
-                        order by (raw->>'polled_at')::timestamptz nulls first limit {POLL_BATCH}
+                        order by (raw->>'polled_at')::timestamptz nulls first, id limit {POLL_BATCH}
                         for update skip locked)
           returning id, generation_request_id, external_id, raw"
     )
@@ -1616,12 +1718,12 @@ pub async fn reconcile_procedures(hub: &Hub) -> DResult<()> {
     ))
     .fetch_all(&hub.db)
     .await?;
-    for (id, job) in open {
+    ports::for_each_status(open.into_iter(), |(id, job)| async move {
         let read = match tokio::time::timeout(STATUS_READ_TIMEOUT, hub.windmill.job(&job)).await {
             Ok(read) => read,
             Err(_) => {
                 tracing::warn!(%job, "procedure status read timed out");
-                continue;
+                return Ok(());
             }
         };
         let state = match read {
@@ -1634,12 +1736,12 @@ pub async fn reconcile_procedures(hub: &Hub) -> DResult<()> {
             },
             Err(e) => {
                 tracing::debug!(%job, error = %e, "procedure status read failed");
-                continue;
+                return Ok(());
             }
         };
-        set_attempt(hub, id, state, json!({})).await?;
-    }
-    Ok(())
+        set_attempt(hub, id, state, json!({})).await
+    })
+    .await
 }
 
 /// Copy one engine output into durable storage. Idempotent per output.
@@ -1673,7 +1775,7 @@ async fn import_output(hub: &Hub, p: &OpenPrompt, out: &OutputFile) -> DResult<(
     let bytes = match hub.comfy.fetch(&p.base_url, out).await {
         Ok(b) => b,
         Err(e) => {
-            sqlx::query("update assets set state = 'failed', provenance = provenance || $2 where id = $1")
+            sqlx::query("update assets set state = 'failed', provenance = provenance || $2 where id = $1 and state <> 'ready'")
                 .bind(asset_id)
                 .bind(json!({ "import_error": e.to_string() }))
                 .execute(&hub.db)
@@ -1837,34 +1939,48 @@ pub fn derive_generation_state(current: GenerationState, attempts: &[AttemptStat
 /// through its own `Pipeline`.
 pub async fn cancel(hub: &Hub, actor: &Actor, generation_id: Uuid) -> DResult<CancelOut> {
     actor.require(OPERATOR_OR_AGENT)?;
-    // Drop the command if it is still queued. This waits for the worker's row
-    // lock, so a delivery in progress finishes (and records its Windmill job)
-    // before the attempts are read below.
-    sqlx::query("update outbox set state = 'dead', last_error = 'generation cancelled' where idempotency_key = $1 and state = 'pending'")
-        .bind(format!("generation:{generation_id}"))
-        .execute(&hub.db)
-        .await?;
-    let generation = get_generation(hub, generation_id).await?;
+    let mut tx = hub.db.begin().await?;
+    // A worker that already committed its submission claim may still be
+    // awaiting the remote ID. Recording that ID checks this cancellation.
+    sqlx::query(
+        "update outbox set state = 'dead', last_error = 'generation cancelled', lease_token = null, leased_until = null
+         where idempotency_key = $1 and state = 'pending'",
+    )
+    .bind(format!("generation:{generation_id}"))
+    .execute(&mut *tx)
+    .await?;
     let (pipeline, engine_url): (Option<String>, Option<String>) = sqlx::query_as(
         "select w.pipeline_id, e.base_url from generation_requests g join workflows w on w.id = g.workflow_id
          left join engine_instances e on e.id = w.engine_instance_id where g.id = $1",
     )
     .bind(generation_id)
-    .fetch_one(&hub.db)
-    .await?;
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DomainError::NotFound("generation request"))?;
     if let Some(pipeline_id) = pipeline {
+        tx.commit().await?;
+        let generation = get_generation(hub, generation_id).await?;
         return cancel_pipeline(hub, actor, generation, &pipeline_id).await;
     }
     let engine_url = engine_url.ok_or_else(|| invalid("workflow_without_engine", "this ComfyUI workflow has no engine registered"))?;
-    sqlx::query("update generation_requests set state = 'cancelling', updated_at = now() where id = $1 and state in ('requested', 'dispatched', 'running')")
-        .bind(generation_id)
-        .execute(&hub.db)
-        .await?;
+    sqlx::query(
+        "update generation_requests set windmill_cancel_requested = true,
+           state = case when state in ('requested', 'dispatched', 'running') then 'cancelling' else state end, updated_at = now()
+         where id = $1",
+    )
+    .bind(generation_id)
+    .execute(&mut *tx)
+    .await?;
+    let generation = get_generation_on(&mut *tx, generation_id).await?;
     let mut actions = vec![];
-    // Stop the procedure first so it cannot submit more prompts, then the prompts.
-    let mut attempts = generation.attempts.clone();
-    attempts.sort_by_key(|a| a.kind == AttemptKind::ComfyPrompt);
-    for a in &attempts {
+    for a in &generation.attempts {
+        if a.kind == AttemptKind::WindmillRoot && !terminal(a.state) {
+            enqueue_windmill_stop(&mut tx, actor, a.id, &a.external_id).await?;
+            actions.push(format!("windmill {}: cancellation queued", a.external_id));
+        }
+    }
+    tx.commit().await?;
+    for a in &generation.attempts {
         if terminal(a.state) {
             continue;
         }
@@ -1885,14 +2001,14 @@ pub async fn cancel(hub: &Hub, actor: &Actor, generation_id: Uuid) -> DResult<Ca
                 }
                 Err(e) => actions.push(format!("{}: cancel failed ({e})", a.external_id)),
             },
-            AttemptKind::WindmillRoot | AttemptKind::WindmillChild => match hub.windmill.cancel_job(&a.external_id).await {
+            AttemptKind::WindmillChild => match hub.windmill.cancel_job(&a.external_id).await {
                 Ok(()) => {
                     set_attempt(hub, a.id, AttemptState::Cancelled, json!({})).await?;
                     actions.push(format!("windmill {}: cancelled", a.external_id));
                 }
                 Err(e) => actions.push(format!("windmill {}: {e}", a.external_id)),
             },
-            AttemptKind::PipelineRun => {}
+            AttemptKind::WindmillRoot | AttemptKind::PipelineRun => {}
         }
     }
     refresh_generation_state(hub, generation_id).await?;
@@ -2051,16 +2167,8 @@ pub async fn admission(hub: &Hub, generation_id: Uuid) -> DResult<Admission> {
     let Some(policy) = caps.get("admission") else { return Ok(Admission::Admit) };
     let policy: AdmissionPolicy = serde_json::from_value(policy.clone()).map_err(|e| invalid("invalid_admission", e.to_string()))?;
 
-    let ours_in_flight: i64 = sqlx::query_scalar(
-        "select count(*) from generation_requests g join workflows w on w.id = g.workflow_id
-         where w.engine_instance_id = $1 and g.id <> $2 and g.state in ('dispatched', 'running', 'cancelling')",
-    )
-    .bind(&engine_id)
-    .bind(generation_id)
-    .fetch_one(&hub.db)
-    .await?;
-    if ours_in_flight >= policy.max_in_flight {
-        return Ok(Admission::Defer(format!("{engine_id}: {ours_in_flight} hub generation(s) in flight (limit {})", policy.max_in_flight)));
+    if let Some(reason) = capacity_blocker(&hub.db, &engine_id, generation_id, policy.max_in_flight).await? {
+        return Ok(Admission::Defer(reason));
     }
     // A pipeline target's base URL is not a ComfyUI queue; only the hub's own
     // ComfyUI generations are checked for foreign work.
@@ -2071,11 +2179,23 @@ pub async fn admission(hub: &Hub, generation_id: Uuid) -> DResult<Admission> {
             Ok(l) => l,
             Err(e) => return Ok(Admission::Defer(format!("{engine_id}: cannot read engine queue ({e})"))),
         };
-        let ours: Vec<String> =
-            sqlx::query_scalar("select external_id from execution_attempts where kind = 'comfy_prompt'").fetch_all(&hub.db).await?;
-        let unknown = load.running.iter().chain(&load.pending).filter(|p| !ours.contains(p)).count();
-        if unknown > 0 {
-            return Ok(Admission::Defer(format!("{engine_id}: {unknown} job(s) the hub did not submit are queued or running")));
+        let live: Vec<&str> = load.running.iter().chain(&load.pending).map(String::as_str).collect();
+        if !live.is_empty() {
+            let ours: Vec<String> = sqlx::query_scalar(
+                "select a.external_id from execution_attempts a
+                 left join generation_requests g on a.engine_instance_id is null and g.id = a.generation_request_id
+                 left join workflows w on w.id = g.workflow_id where a.kind = 'comfy_prompt' and a.external_id = any($1)
+                   and coalesce(a.engine_instance_id, w.engine_instance_id) = $2",
+            )
+            .bind(&live)
+            .bind(&engine_id)
+            .fetch_all(&hub.db)
+            .await?;
+            let ours: std::collections::HashSet<_> = ours.iter().map(String::as_str).collect();
+            let unknown = live.iter().filter(|id| !ours.contains(*id)).count();
+            if unknown > 0 {
+                return Ok(Admission::Defer(format!("{engine_id}: {unknown} job(s) the hub did not submit are queued or running")));
+            }
         }
     }
     if policy.defer_while_llm_loaded
@@ -2088,6 +2208,46 @@ pub async fn admission(hub: &Hub, generation_id: Uuid) -> DResult<Admission> {
         }
     }
     Ok(Admission::Admit)
+}
+
+/// Serialize only the local capacity check and durable dispatch claim, never a remote call.
+async fn engine_capacity_blocker(tx: &mut sqlx::PgConnection, generation_id: Uuid) -> DResult<Option<String>> {
+    let target: Option<(String, Value)> = sqlx::query_as(
+        "select e.id, e.capabilities->'admission' from generation_requests g join workflows w on w.id = g.workflow_id
+         join engine_instances e on e.id = w.engine_instance_id where g.id = $1 and e.capabilities ? 'admission'",
+    )
+    .bind(generation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((engine_id, policy)) = target else { return Ok(None) };
+    let policy: AdmissionPolicy = serde_json::from_value(policy).map_err(|e| invalid("invalid_admission", e.to_string()))?;
+    sqlx::query("select pg_advisory_xact_lock(hashtext('hub.engine.admission:' || $1))").bind(&engine_id).execute(&mut *tx).await?;
+    capacity_blocker(tx, &engine_id, generation_id, policy.max_in_flight).await
+}
+
+async fn capacity_blocker<'e>(db: impl sqlx::PgExecutor<'e>, engine_id: &str, generation_id: Uuid, limit: i64) -> DResult<Option<String>> {
+    // The pre-POST claims reserve the slot before a receipt changes the generation's state.
+    let in_flight: i64 = sqlx::query_scalar(
+        "select count(*) from generation_requests g join workflows w on w.id = g.workflow_id
+         where w.engine_instance_id = $1 and g.id <> $2 and (
+             g.state in ('dispatched', 'running', 'cancelling')
+             or (g.windmill_cancel_requested and exists (
+                 select 1 from execution_attempts a where a.generation_request_id = g.id
+                     and a.kind = 'windmill_root' and a.state not in ('succeeded', 'failed', 'cancelled')
+             ))
+             or (g.state = 'requested' and (
+                 g.windmill_dispatch_started_at is not null or exists (
+                     select 1 from execution_attempts a where a.generation_request_id = g.id
+                         and a.kind = 'pipeline_run' and a.raw ? 'submit_started_at'
+                 )
+             ))
+         )",
+    )
+    .bind(engine_id)
+    .bind(generation_id)
+    .fetch_one(db)
+    .await?;
+    Ok((in_flight >= limit).then(|| format!("{engine_id}: {in_flight} hub generation(s) in flight (limit {limit})")))
 }
 
 // ── Assets ──────────────────────────────────────────────────────────────────
@@ -2193,7 +2353,7 @@ pub async fn select_asset(hub: &Hub, actor: &Actor, asset_id: Uuid, input: Selec
 /// widens (listings, content, releases stay reader-only).
 const ASSET_CONTENT_READERS: &[Role] = &[Role::Operator, Role::Agent, Role::Procedure];
 
-pub async fn asset_content(hub: &Hub, actor: &Actor, asset_id: Uuid) -> DResult<(String, Vec<u8>)> {
+pub async fn asset_content(hub: &Hub, actor: &Actor, asset_id: Uuid) -> DResult<(String, AssetReader)> {
     actor.require(ASSET_CONTENT_READERS)?;
     let row: Option<(String, String, String)> =
         sqlx::query_as("select storage_key, mime, sha256 from assets where id = $1 and state = 'ready'")
@@ -2201,11 +2361,8 @@ pub async fn asset_content(hub: &Hub, actor: &Actor, asset_id: Uuid) -> DResult<
             .fetch_optional(&hub.db)
             .await?;
     let (key, mime, sha) = row.ok_or(DomainError::NotFound("ready asset"))?;
-    let bytes = hub.assets.get(&key).await.map_err(|e| DomainError::Internal(format!("asset store: {e}")))?;
-    if hash::sha256_hex(&bytes) != sha {
-        return Err(DomainError::Internal("asset checksum mismatch".into()));
-    }
-    Ok((mime, bytes))
+    let reader = hub.assets.open_verified(&key, &sha).await.map_err(|e| DomainError::Internal(format!("asset store: {e}")))?;
+    Ok((mime, reader))
 }
 
 #[cfg(test)]

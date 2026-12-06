@@ -20,7 +20,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, Utc};
 use domain::ports::{
-    LookupRequest, MediaBlob, PortError, PortResult, PostizDataSource, ProviderPost, ProviderState, PublishRequest, Publisher,
+    LookupRead, LookupRequest, MediaBlob, PortError, PortResult, PostizDataSource, ProviderPost, ProviderState, PublishRequest, Publisher,
     RemotePostizIntegration, RemotePostizPost, ReplyRequest,
 };
 use serde_json::{Value, json};
@@ -388,31 +388,36 @@ impl Publisher for PostizClient {
             .transpose()
     }
 
-    async fn lookup_posts(&self, reqs: &[LookupRequest]) -> Vec<PortResult<Option<ProviderPost>>> {
-        let mut out: Vec<PortResult<Option<ProviderPost>>> = reqs.iter().map(|_| Err(lookup_requires_post_id())).collect();
-        for (start, end, indices) in batch_lookup_windows(reqs, Utc::now()) {
-            match self.list_posts(start, end).await {
-                Ok(posts) => {
-                    let mut by_id = HashMap::<&str, &RemotePostizPost>::new();
-                    for post in &posts {
-                        let best = by_id.entry(&post.post_id).or_insert(post);
-                        if post_priority(post) >= post_priority(best) {
-                            *best = post;
+    fn lookup_reads<'a>(&'a self, requests: &'a [LookupRequest]) -> Vec<LookupRead<'a>> {
+        let windows = batch_lookup_windows(requests, Utc::now());
+        let mut reads = Vec::with_capacity(windows.len() + 1);
+        for (start, end, indices) in windows {
+            let ids: Vec<_> = indices.iter().map(|&i| requests[i].provider_post_id.as_deref().expect("window contains post IDs")).collect();
+            reads.push(LookupRead {
+                indices,
+                fetch: Box::pin(async move {
+                    match self.list_posts(start, end).await {
+                        Ok(posts) => {
+                            let mut by_id = HashMap::<&str, &RemotePostizPost>::new();
+                            for post in &posts {
+                                let best = by_id.entry(&post.post_id).or_insert(post);
+                                if post_priority(post) >= post_priority(best) {
+                                    *best = post;
+                                }
+                            }
+                            ids.into_iter().map(|id| by_id.get(id).map(|p| reconciled_post(p)).transpose()).collect()
                         }
+                        Err(error) => vec![Err(error); ids.len()],
                     }
-                    for idx in indices {
-                        let id = reqs[idx].provider_post_id.as_deref().expect("filtered to recorded post IDs");
-                        out[idx] = by_id.get(id).map(|p| reconciled_post(p)).transpose();
-                    }
-                }
-                Err(error) => {
-                    for idx in indices {
-                        out[idx] = Err(error.clone());
-                    }
-                }
-            }
+                }),
+            });
         }
-        out
+        let no_id: Vec<_> = requests.iter().enumerate().filter_map(|(i, r)| r.provider_post_id.is_none().then_some(i)).collect();
+        if !no_id.is_empty() {
+            let count = no_id.len();
+            reads.push(LookupRead { indices: no_id, fetch: Box::pin(async move { vec![Err(lookup_requires_post_id()); count] }) });
+        }
+        reads
     }
 
     async fn reply(&self, _req: &ReplyRequest) -> PortResult<ProviderPost> {
@@ -643,9 +648,16 @@ mod tests {
             submitted_at,
         };
         let without_id = request(None, None);
-        assert!(matches!(client.lookup_posts(std::slice::from_ref(&without_id)).await.as_slice(), [Err(PortError::Unsupported(_))]));
+        let LookupRead { fetch, .. } = client.lookup_reads(std::slice::from_ref(&without_id)).remove(0);
+        assert!(matches!(fetch.await.as_slice(), [Err(PortError::Unsupported(_))]));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        let batch = client.lookup_posts(&[request(Some("p"), Some(now)), without_id, request(Some("q"), Some(earliest))]).await;
+        let requests = [request(Some("p"), Some(now)), without_id, request(Some("q"), Some(earliest))];
+        let mut outcomes = Vec::new();
+        for read in client.lookup_reads(&requests) {
+            outcomes.extend(read.indices.into_iter().zip(read.fetch.await));
+        }
+        outcomes.sort_by_key(|(index, _)| *index);
+        let batch: Vec<_> = outcomes.into_iter().map(|(_, outcome)| outcome).collect();
         assert!(matches!(batch.as_slice(), [
             Ok(Some(p)), Err(PortError::Unsupported(_)), Ok(Some(q))
         ] if p.state == ProviderState::Published && p.url.as_deref() == Some("https://post.test/p") && q.state == ProviderState::OutcomeUnknown));

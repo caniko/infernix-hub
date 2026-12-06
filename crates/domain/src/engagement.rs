@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use contracts::{
     Direction, DraftDecisionIn, DraftReplyIn, DraftState, FollowUpIn, HandoffOut, HumanizeInput, IngestReceipt, Interaction, InteractionIn,
     Owner, Relationship, RelationshipDetail, ReplyDraft, RetrieveSoulContextIn, Role, VoiceMode,
@@ -93,14 +94,25 @@ pub async fn ingest(hub: &Hub, actor: &Actor, ev: InteractionIn) -> DResult<Inge
     Ok(IngestReceipt { id: rel_id, created: inserted.is_some(), revision: 1 })
 }
 
-pub async fn list(hub: &Hub, actor: &Actor) -> DResult<Vec<Relationship>> {
+pub async fn list(hub: &Hub, actor: &Actor, query: contracts::ListPageQuery) -> DResult<contracts::ListPage<Relationship>> {
     actor.require(crate::ANY_READER)?;
+    let cursor = crate::ListCursor::parse(query.cursor.as_deref(), "relationships", true)?;
+    let limit = crate::list_limit(&query);
+    // A non-null cursor can advance into the null tail. Once there, only IDs
+    // order the remaining rows; a row comparison with NULL cannot do that.
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "select to_jsonb(t) from (select {REL_COLS} from relationships order by last_inbound_at desc nulls last limit 200) t"
+        "select to_jsonb(t) from (select {REL_COLS} from relationships) t
+         where $2::uuid is null
+            or ($1::timestamptz is not null and ((last_inbound_at, id) < ($1, $2) or last_inbound_at is null))
+            or ($1 is null and last_inbound_at is null and id < $2)
+         order by last_inbound_at desc nulls last, id desc limit $3"
     ))
+    .bind(cursor.as_ref().and_then(|c| c.at))
+    .bind(cursor.map(|c| c.id))
+    .bind((limit + 1) as i64)
     .fetch_all(&hub.db)
     .await?;
-    decode(rows)
+    Ok(crate::ListCursor::page(decode(rows)?, limit, "relationships", |item: &Relationship| (item.last_inbound_at, item.id)))
 }
 
 async fn get_rel(conn: &mut sqlx::PgConnection, id: Uuid, lock: bool) -> DResult<Relationship> {
@@ -617,58 +629,57 @@ pub async fn deliver_reply(hub: &Hub, draft_id: Uuid) -> DResult<ReplyDelivery> 
 pub async fn reconcile_replies(hub: &Hub) -> DResult<()> {
     // Read back through the channel the account's transport names, the same
     // one delivery uses.
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "select d.id, r.account_id, a.transport from reply_drafts d
-         join relationships r on r.id = d.relationship_id
-         join accounts a on a.id = r.account_id
-         where d.state = 'outcome_unknown' or (d.state = 'sending' and d.updated_at < now() - interval '2 minutes')",
+    let rows: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "with picked as (
+           select d.id, r.account_id, a.transport from reply_drafts d
+           join relationships r on r.id = d.relationship_id
+           join accounts a on a.id = r.account_id
+           where (d.state = 'outcome_unknown' or (d.state = 'sending' and d.updated_at < now() - interval '2 minutes'))
+             and (d.reconcile_leased_until is null or d.reconcile_leased_until <= now())
+           order by d.last_reconciled_at nulls first, d.id limit 32 for update of d skip locked
+         )
+         update reply_drafts d set last_reconciled_at = now(), reconcile_leased_until = now() + interval '1 minute' from picked p
+         where d.id = p.id returning p.*, d.last_reconciled_at",
     )
     .fetch_all(&hub.db)
     .await?;
-    for (id, account, transport) in rows {
+    crate::ports::for_each_status(rows.into_iter(), |(id, account, transport, polled_at)| async move {
         let publisher = match crate::release::publisher_for(&hub.channels, &hub.publisher, Some(&transport)) {
             Ok(p) => p.clone(),
             Err(e) => {
                 tracing::warn!(%id, %e, "no channel to reconcile a reply through");
-                continue;
+                return Ok(());
             }
         };
-        match publisher.lookup_reply(&account, &format!("ihub-reply-{id}")).await {
-            // The provider recorded a definite failure: not sent.
-            Ok(Some(post)) if post.state == ProviderState::Failed => {
-                sqlx::query("update reply_drafts set state = 'rejected', updated_at = now() where id = $1")
-                    .bind(id)
-                    .execute(&hub.db)
-                    .await?;
-            }
-            // A record without a provider id confirms nothing; keep it for the operator.
-            Ok(Some(post)) if post.provider_id.is_empty() => {
-                sqlx::query("update reply_drafts set state = 'outcome_unknown', updated_at = now() where id = $1 and state = 'sending'")
-                    .bind(id)
-                    .execute(&hub.db)
-                    .await?;
-            }
-            Ok(Some(post)) => {
-                sqlx::query("update reply_drafts set state = 'sent', provider_reply_id = $2, updated_at = now() where id = $1")
-                    .bind(id)
-                    .bind(&post.provider_id)
-                    .execute(&hub.db)
-                    .await?;
-            }
-            // Confirmed absent: safe to surface as not sent (operator may redraft).
-            Ok(None) => {
-                sqlx::query("update reply_drafts set state = 'rejected', updated_at = now() where id = $1")
-                    .bind(id)
-                    .execute(&hub.db)
-                    .await?;
+        let key = format!("ihub-reply-{id}");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), publisher.lookup_reply(&account, &key)).await;
+        let (state, provider_id) = match result {
+            Ok(Ok(Some(post))) if post.state == ProviderState::Failed => ("rejected", None),
+            Ok(Ok(Some(post))) if !post.provider_id.is_empty() => ("sent", Some(post.provider_id)),
+            Ok(Ok(None)) => ("rejected", None),
+            Ok(Ok(Some(_))) => ("outcome_unknown", None),
+            Ok(Err(e)) => {
+                tracing::warn!(%id, %e, "reply status read failed");
+                ("outcome_unknown", None)
             }
             Err(_) => {
-                sqlx::query("update reply_drafts set state = 'outcome_unknown', updated_at = now() where id = $1 and state = 'sending'")
-                    .bind(id)
-                    .execute(&hub.db)
-                    .await?;
+                tracing::warn!(%id, "reply status read timed out");
+                ("outcome_unknown", None)
             }
-        }
-    }
-    Ok(())
+        };
+        sqlx::query(
+            "update reply_drafts set reconcile_leased_until = null, state = $2, provider_reply_id = coalesce($3, provider_reply_id),
+                 updated_at = case when state <> $2 then now() else updated_at end
+             where id = $1 and last_reconciled_at = $4 and reconcile_leased_until > now()
+               and state in ('sending', 'outcome_unknown')",
+        )
+        .bind(id)
+        .bind(state)
+        .bind(provider_id)
+        .bind(polled_at)
+        .execute(&hub.db)
+        .await?;
+        Ok(())
+    })
+    .await
 }

@@ -51,6 +51,8 @@ unused_port!(Publisher {
 unused_port!(AssetStore {
     put(_sha: &str, _bytes: &[u8]) -> std::io::Result<String>;
     get(_key: &str) -> std::io::Result<Vec<u8>>;
+    stage_reader(_sha: &str, _body: &mut (dyn tokio::io::AsyncRead + Unpin + Send), _limit: u64) -> std::io::Result<Box<dyn crate::ports::StagedAsset>>;
+    open_verified(_key: &str, _sha: &str) -> std::io::Result<AssetReader>;
 });
 unused_port!(Assistant {
     reply(_context: &Value, _turns: &[AssistantTurn]) -> PortResult<AssistantReply>;
@@ -178,8 +180,34 @@ async fn mail_calendar_postgres() {
     assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, true).await.unwrap().len(), 1);
     assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 2);
     let analysis = hub.get_mail_message(&alice, id).await.unwrap().analysis;
+    for (attempts, delay) in [(1, 5), (2, 15), (3, 60), (4, 360), (5, 1440), (6, 1440)] {
+        hub.record_mail_enrichment_failure(&system, "alice", id, "malformed output").await.unwrap();
+        let retry: (i32, i32) = sqlx::query_as(
+            "select enrichment_attempts,ceil(extract(epoch from enrichment_next_retry_at-now()) / 60)::int
+             from mail_messages where id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(retry, (attempts, delay));
+        assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 1);
+        if attempts < 6 {
+            sqlx::query("update mail_messages set enrichment_next_retry_at=now() where id=$1").bind(id).execute(&db).await.unwrap();
+            assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 2);
+        }
+    }
+    assert_eq!(hub.get_mail_message(&alice, id).await.unwrap().analysis, analysis);
     assert!(matches!(hub.save_llm_analysis(&system, "bob", id, "local-test", &analysis).await, Err(DomainError::NotFound(_))));
     hub.save_llm_analysis(&system, "alice", id, "local-test", &analysis).await.unwrap();
+    let reset: (i32, bool, bool) = sqlx::query_as(
+        "select enrichment_attempts,enrichment_next_retry_at is null,enrichment_last_error is null from mail_messages where id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(reset, (0, true, true));
     assert_eq!(hub.get_mail_message(&alice, id).await.unwrap().analysis.user_override_junk, Some(true));
     hub.override_mail_triage(&alice, id, &MailTriageOverride { classification: None, is_junk: Some(None) }).await.unwrap();
     assert_eq!(hub.list_mail_messages(&alice, &search).await.unwrap().len(), 1);
@@ -189,6 +217,7 @@ async fn mail_calendar_postgres() {
     assert!(hub.list_mail_bi_digests(&bob).await.unwrap().is_empty());
 
     let mut source: CalendarSourceUpsert = serde_json::from_str(r#"{"label":"test","provider":"google_ics"}"#).unwrap();
+    source.config_feed_digest = Some(crate::calendar::calendar_feed_digest(&["google_ics", "https://calendar.example/test.ics"]));
     let calendar = hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
     assert!(matches!(hub.acquire_calendar_sync_lease(&system, "bob", calendar.id, 60).await, Err(DomainError::NotFound(_))));
     let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
@@ -201,8 +230,14 @@ async fn mail_calendar_postgres() {
     assert!(hub.list_calendar_sources(&bob).await.unwrap().is_empty());
     assert!(hub.list_calendar_events(&bob, now, to).await.unwrap().is_empty());
     source.visibility = "shared".into();
-    hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
-    assert_eq!(hub.list_calendar_events(&bob, now, to).await.unwrap().len(), 2);
+    let shared = hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
+    assert!(shared.sync_etag.is_none());
+    assert!(hub.list_calendar_events(&bob, now, to).await.unwrap().is_empty());
+    let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, Some("etag"), std::slice::from_ref(&event)).await.unwrap();
+    let visible = hub.list_calendar_events(&bob, now, to).await.unwrap();
+    assert_eq!(visible.len(), 2);
+    assert!(visible.iter().all(|row| row.visibility == "shared"));
     let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
     hub.record_calendar_sync_error(&system, "alice", calendar.id, lease, "fetch incomplete").await.unwrap();
     let sources = hub.list_calendar_sources(&alice).await.unwrap();
@@ -222,12 +257,260 @@ async fn mail_calendar_postgres() {
         hub.replace_calendar_source_events(&system, "bob", calendar.id, lease, None, &[]).await,
         Err(DomainError::NotFound(_))
     ));
-    hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, None, &[event, cancellation]).await.unwrap();
+    hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, None, &[event.clone(), cancellation]).await.unwrap();
+    let stored: String = sqlx::query_scalar("select visibility from calendar_events where source_id=$1 and recurrence_id=''")
+        .bind(calendar.id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(stored, "shared");
+    let shared_lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    source.visibility = "private".into();
+    hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
+    assert!(hub.list_calendar_events(&bob, now, to).await.unwrap().is_empty());
     assert_eq!(hub.calendar_agenda(&alice, now, to).await.unwrap().events.len(), 1);
+    assert!(matches!(
+        hub.finish_calendar_sync(&system, "alice", calendar.id, shared_lease, true, None).await,
+        Err(DomainError::Conflict { code: "calendar_sync_lease", .. }),
+    ));
     let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
     hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, None, &[]).await.unwrap();
     assert!(hub.calendar_agenda(&alice, now, to).await.unwrap().events.is_empty());
 
+    // A legacy private snapshot has no verifiable feed identity to share.
+    source.config_feed_digest = None;
+    hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
+    let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, Some("legacy"), &[event]).await.unwrap();
+    assert_eq!(hub.list_calendar_events(&alice, now, to).await.unwrap().len(), 2);
+    source.visibility = "shared".into();
+    let shared = hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
+    assert!(shared.sync_etag.is_none());
+    assert!(hub.list_calendar_events(&bob, now, to).await.unwrap().is_empty());
+
+    drop(hub);
     db.close().await;
-    sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
+}
+
+#[tokio::test]
+async fn calendar_reconciliation_revokes_lease_and_owner_and_shared_visibility() {
+    let Some((db, admin, database)) = test_database().await else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+        return;
+    };
+    let hub = test_hub(db.clone(), HubConfig::default());
+    let system = Actor::system();
+    let (alice, bob) = (user("alice"), user("bob"));
+    let mut source: CalendarSourceUpsert =
+        serde_json::from_str(r#"{"label":"shared-feed","provider":"ics_url","visibility":"shared"}"#).unwrap();
+    let other = CalendarSourceUpsert { label: "retained-feed".into(), ..source.clone() };
+    hub.reconcile_calendar_sources(&system, [("alice", source.clone()), ("bob", other.clone())], true).await.unwrap();
+    let calendar = hub.calendar_source_system(&system, "alice", &source.label).await.unwrap();
+    let from = "2026-04-02T00:00:00Z".parse::<chrono::DateTime<Utc>>().unwrap();
+    let to = from + TimeDelta::days(4);
+    let rdate_only: CalendarEventIn = serde_json::from_value(serde_json::json!({
+        "uid":"rdate", "starts_at":"2026-04-20T09:00:00Z", "ends_at":"2026-04-20T10:00:00Z",
+        "rdates":["2026-04-03T09:00:00Z","2026-04-04T09:00:00Z","2026-04-04T09:00:00Z/2026-04-04T12:00:00Z"],
+        "exdates":["2026-04-03T09:00:00Z"]
+    }))
+    .unwrap();
+    let all_day: CalendarEventIn = serde_json::from_value(serde_json::json!({
+        "uid":"all-day", "starts_at":"2026-04-01T00:00:00Z", "ends_at":"2026-04-02T00:00:00Z",
+        "all_day":true,"dtstart_tz":"America/Los_Angeles", "rrule":"FREQ=DAILY;COUNT=4"
+    }))
+    .unwrap();
+    let cancellation = CalendarEventIn {
+        recurrence_id: "2026-04-02".into(),
+        starts_at: from,
+        ends_at: from,
+        status: "cancelled".into(),
+        rrule: None,
+        ..all_day.clone()
+    };
+    let moved = CalendarEventIn {
+        recurrence_id: "2026-04-03".into(),
+        starts_at: to + TimeDelta::days(1),
+        ends_at: to + TimeDelta::days(2),
+        rrule: None,
+        ..all_day.clone()
+    };
+    let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    let snapshot = [rdate_only, all_day, cancellation, moved];
+    hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, Some("tag"), &snapshot).await.unwrap();
+    let expected = [("all-day", "2026-04-04"), ("rdate", "2026-04-04T09:00:00+00:00")];
+    for reader in [&alice, &bob] {
+        let visible = hub.list_calendar_events(reader, from, to).await.unwrap();
+        assert_eq!(visible.iter().map(|row| (row.event.uid.as_str(), row.event.recurrence_id.as_str())).collect::<Vec<_>>(), expected);
+        assert_eq!(visible[1].event.ends_at - visible[1].event.starts_at, TimeDelta::hours(3));
+    }
+
+    hub.reconcile_calendar_sources(&system, [], false).await.unwrap();
+    assert!(hub.calendar_source_system(&system, "alice", &source.label).await.unwrap().enabled);
+    let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    hub.reconcile_calendar_sources(&system, [("bob", other.clone())], true).await.unwrap();
+    assert!(hub.calendar_source_system(&system, "bob", &other.label).await.unwrap().enabled);
+    assert!(hub.list_calendar_sources(&alice).await.unwrap().iter().any(|source| source.id == calendar.id && !source.enabled));
+    assert!(hub.list_calendar_sources(&bob).await.unwrap().iter().all(|source| source.id != calendar.id));
+    for reader in [&alice, &bob] {
+        assert!(hub.list_calendar_events(reader, from, to).await.unwrap().is_empty());
+    }
+    assert!(matches!(
+        hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, None, &[]).await,
+        Err(DomainError::Conflict { code: "calendar_sync_lease", .. }),
+    ));
+    hub.reconcile_calendar_sources(&system, [("alice", source.clone())], false).await.unwrap();
+    let fresh_lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    assert!(matches!(
+        hub.finish_calendar_sync(&system, "alice", calendar.id, lease, true, None).await,
+        Err(DomainError::Conflict { code: "calendar_sync_lease", .. }),
+    ));
+    let reenabled = hub.calendar_source_system(&system, "alice", &source.label).await.unwrap();
+    assert!(reenabled.last_sync_at.is_none());
+    assert_eq!(reenabled.event_count, 0);
+    assert!(hub.list_calendar_events(&bob, from, to).await.unwrap().is_empty());
+    hub.replace_calendar_source_events(&system, "alice", calendar.id, fresh_lease, Some("tag"), &snapshot).await.unwrap();
+    assert_eq!(hub.list_calendar_events(&bob, from, to).await.unwrap().len(), 2);
+    source.enabled = false;
+    hub.reconcile_calendar_sources(&system, [("alice", source.clone())], true).await.unwrap();
+    assert!(hub.list_calendar_events(&alice, from, to).await.unwrap().is_empty());
+    source.enabled = true;
+    hub.reconcile_calendar_sources(&system, [("alice", source.clone())], true).await.unwrap();
+    assert!(hub.list_calendar_events(&bob, from, to).await.unwrap().is_empty());
+    hub.reconcile_calendar_sources(&system, [], true).await.unwrap();
+    assert!(hub.list_calendar_events(&bob, from, to).await.unwrap().is_empty());
+    assert!(!hub.calendar_source_system(&system, "alice", &source.label).await.unwrap().enabled);
+    drop(hub);
+    db.close().await;
+    sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_series_do_not_fill_the_agenda_but_moved_and_overlapping_occurrences_survive() {
+    let Some((db, admin, database)) = test_database().await else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+        return;
+    };
+    let hub = test_hub(db.clone(), HubConfig::default());
+    let (system, alice) = (Actor::system(), user("alice"));
+    let source = serde_json::from_str(r#"{"label":"finite","provider":"ics_url"}"#).unwrap();
+    let calendar = hub.upsert_calendar_source_system(&system, "alice", &source).await.unwrap();
+    let lease = hub.acquire_calendar_sync_lease(&system, "alice", calendar.id, 60).await.unwrap().unwrap();
+    let from = "2026-04-02T00:00:00Z".parse::<chrono::DateTime<Utc>>().unwrap();
+    let historical = from - TimeDelta::days(30);
+    let base: CalendarEventIn = serde_json::from_value(serde_json::json!({
+        "uid":"expired-0", "starts_at":historical, "ends_at":historical+TimeDelta::hours(1),
+        "rrule":"FREQ=DAILY;UNTIL=20260304T000000Z",
+    }))
+    .unwrap();
+    let mut events: Vec<_> = (0..5001)
+        .map(|i| CalendarEventIn {
+            uid: format!("expired-{i}"),
+            rrule: if i % 2 == 0 { base.rrule.clone() } else { None },
+            rdates: vec![historical.to_rfc3339()],
+            ..base.clone()
+        })
+        .collect();
+    events.push(CalendarEventIn {
+        recurrence_id: historical.to_rfc3339(),
+        starts_at: from + TimeDelta::hours(3),
+        ends_at: from + TimeDelta::hours(4),
+        rrule: None,
+        ..base.clone()
+    });
+    events.push(CalendarEventIn {
+        uid: "overlap".into(),
+        ends_at: historical + TimeDelta::days(2),
+        rrule: Some("FREQ=DAILY;UNTIL=20260401T000000Z".into()),
+        ..base.clone()
+    });
+    for (uid, rrule, end_hour) in [("period", None, 1), ("rule-and-period", base.rrule.clone(), 2)] {
+        events.push(CalendarEventIn {
+            uid: uid.into(),
+            rrule,
+            rdates: vec![format!("{}/{}", (from - TimeDelta::hours(3)).to_rfc3339(), (from + TimeDelta::hours(end_hour)).to_rfc3339())],
+            ..base.clone()
+        });
+    }
+    hub.replace_calendar_source_events(&system, "alice", calendar.id, lease, None, &events).await.unwrap();
+    let agenda = hub.list_calendar_events(&alice, from, from + TimeDelta::days(1)).await.unwrap();
+    assert_eq!(
+        agenda.iter().map(|row| row.event.uid.as_str()).collect::<std::collections::BTreeSet<_>>(),
+        ["overlap", "expired-0", "period", "rule-and-period"].into_iter().collect()
+    );
+    for (uid, end) in
+        [("overlap", from + TimeDelta::days(1)), ("period", from + TimeDelta::hours(1)), ("rule-and-period", from + TimeDelta::hours(2))]
+    {
+        assert_eq!(agenda.iter().find(|row| row.event.uid == uid).unwrap().event.ends_at, end);
+    }
+    drop(hub);
+    db.close().await;
+    sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
+}
+
+#[tokio::test]
+async fn mail_search_matches_websearch_and_literal_substrings_with_filters() {
+    let Some((db, admin, database)) = test_database().await else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+        return;
+    };
+    let hub = test_hub(db.clone(), HubConfig::default());
+    let (system, alice) = (Actor::system(), user("alice"));
+    let mut input: MailAccountUpsert = serde_json::from_str(r#"{"label":"main","provider":"imap","transport":"imap"}"#).unwrap();
+    let main = hub.upsert_mail_account_system(&system, "alice", &input).await.unwrap();
+    input.label = "other".into();
+    input.provider = "gmail".into();
+    let other = hub.upsert_mail_account_system(&system, "alice", &input).await.unwrap();
+    let now = Utc::now();
+    let message = |subject: &str, body: &str, days| MailMessageIn {
+        subject: subject.into(),
+        body_text: body.into(),
+        received_at: Some(now - TimeDelta::days(days)),
+        ..Default::default()
+    };
+    for (account_id, messages) in [
+        (
+            main.id,
+            vec![
+                message("first", "alpha literal%_!tail omega", 0),
+                message("second", "alpha literalXYZtail omega blocked", 1),
+                message("third", "alpha literal%_!tail omega blocked", 2),
+            ],
+        ),
+        (other.id, vec![message("other provider", "alpha literal%_!tail omega", 3)]),
+    ] {
+        assert_eq!(
+            hub.ingest_mail_messages(&alice, &MailIngestRequest { account_id, messages }).await.unwrap().inserted,
+            if account_id == main.id { 3 } else { 1 }
+        );
+    }
+    let mut query = MailSearchQuery { account_id: Some(main.id), provider: Some("imap".into()), ..Default::default() };
+    let list = hub.list_mail_messages(&alice, &query).await.unwrap();
+    assert_eq!(list.iter().map(|message| message.subject.as_str()).collect::<Vec<_>>(), ["first", "second", "third"]);
+    query.q = Some("  ".into());
+    assert_eq!(hub.list_mail_messages(&alice, &query).await.unwrap(), list);
+    query.q = Some("alpha omega -blocked".into());
+    assert_eq!(hub.list_mail_messages(&alice, &query).await.unwrap()[0].id, list[0].id);
+    assert_eq!(hub.list_mail_messages(&alice, &query).await.unwrap().len(), 1);
+    for needle in ["ral%_!ta", "%", "_", "!"] {
+        query.q = Some(needle.into());
+        let found = hub.list_mail_messages(&alice, &query).await.unwrap();
+        assert_eq!(found.iter().map(|message| message.id).collect::<Vec<_>>(), [list[0].id, list[2].id]);
+    }
+    hub.override_mail_triage(
+        &alice,
+        list[2].id,
+        &MailTriageOverride { classification: Some(Some("invoice".into())), is_junk: Some(Some(true)) },
+    )
+    .await
+    .unwrap();
+    query.classification = Some("invoice".into());
+    assert!(hub.list_mail_messages(&alice, &query).await.unwrap().is_empty());
+    query.include_junk = true;
+    assert_eq!(hub.list_mail_messages(&alice, &query).await.unwrap()[0].id, list[2].id);
+    query.provider = Some("gmail".into());
+    assert!(hub.list_mail_messages(&alice, &query).await.unwrap().is_empty());
+    drop(hub);
+    db.close().await;
+    sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
 }

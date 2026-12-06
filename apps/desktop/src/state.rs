@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use contracts::{
-    Account, Asset, CanonRevision, ChatMessage, ContentDetail, ContentItem, NewsItem, Notification, NotificationPage, Persona, Project,
-    PublicationIntent, Relationship, RelationshipDetail, ReleaseState, Renewal, SystemStatus, Today, Workflow,
+    Account, Asset, CanonRevision, ChatMessage, ContentDetail, ContentItem, ListPage, NewsItem, Notification, NotificationPage, Persona,
+    Project, PublicationIntent, Relationship, RelationshipDetail, ReleaseState, Renewal, SystemStatus, Today, Workflow,
 };
 use dioxus::prelude::*;
 use uuid::Uuid;
@@ -313,9 +313,9 @@ pub struct Store {
     pub projects: Signal<Loaded<Vec<Project>>>,
     pub workflows: Signal<Loaded<Vec<Workflow>>>,
     pub accounts: Signal<Loaded<Vec<Account>>>,
-    pub content: Signal<Loaded<Vec<ContentItem>>>,
+    pub content: Signal<Loaded<ListPage<ContentItem>>>,
     pub intents: Signal<Loaded<Vec<PublicationIntent>>>,
-    pub relationships: Signal<Loaded<Vec<Relationship>>>,
+    pub relationships: Signal<Loaded<ListPage<Relationship>>>,
     pub assets: Signal<Loaded<Vec<Asset>>>,
     pub content_detail: Signal<Loaded<ContentDetail>>,
     pub relationship_detail: Signal<Loaded<RelationshipDetail>>,

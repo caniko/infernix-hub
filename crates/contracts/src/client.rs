@@ -75,6 +75,14 @@ impl HubClient {
     }
 
     async fn send<T: DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T, ClientError> {
+        self.send_with(req, |_| ()).await.map(|(body, ())| body)
+    }
+
+    async fn send_with<T: DeserializeOwned, H>(
+        &self,
+        req: reqwest::RequestBuilder,
+        headers: impl FnOnce(&reqwest::header::HeaderMap) -> H,
+    ) -> Result<(T, H), ClientError> {
         let resp = req
             .bearer_auth(&self.token)
             .header(CORRELATION_HEADER, uuid::Uuid::new_v4().to_string())
@@ -82,6 +90,7 @@ impl HubClient {
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = resp.status();
+        let headers = headers(resp.headers());
         let body = resp.bytes().await.map_err(|e| ClientError::Transport(e.to_string()))?;
         if !status.is_success() {
             let error = serde_json::from_slice(&body).unwrap_or_else(|_| ApiError {
@@ -92,7 +101,16 @@ impl HubClient {
             return Err(ClientError::Api { status: status.as_u16(), error });
         }
         let body: &[u8] = if body.is_empty() { b"null" } else { &body };
-        serde_json::from_slice(body).map_err(|e| ClientError::Transport(format!("decode: {e}")))
+        serde_json::from_slice(body).map(|body| (body, headers)).map_err(|e| ClientError::Transport(format!("decode: {e}")))
+    }
+
+    async fn list_page<T: DeserializeOwned>(&self, path: &str, query: &ListPageQuery) -> Result<ListPage<T>, ClientError> {
+        let (items, next_cursor) = self
+            .send_with(self.http.get(self.url(path)).query(query), |headers| {
+                headers.get(NEXT_CURSOR_HEADER).and_then(|cursor| cursor.to_str().ok()).map(str::to_owned)
+            })
+            .await?;
+        Ok(ListPage { items, next_cursor })
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
@@ -233,6 +251,9 @@ impl HubClient {
     pub async fn content(&self) -> Result<Vec<ContentItem>, ClientError> {
         self.get("/content").await
     }
+    pub async fn content_page(&self, query: &ListPageQuery) -> Result<ListPage<ContentItem>, ClientError> {
+        self.list_page("/content", query).await
+    }
     pub async fn content_detail(&self, id: Uuid) -> Result<ContentDetail, ClientError> {
         self.get(&format!("/content/{id}")).await
     }
@@ -269,6 +290,9 @@ impl HubClient {
     }
     pub async fn relationships(&self) -> Result<Vec<Relationship>, ClientError> {
         self.get("/relationships").await
+    }
+    pub async fn relationships_page(&self, query: &ListPageQuery) -> Result<ListPage<Relationship>, ClientError> {
+        self.list_page("/relationships", query).await
     }
     pub async fn relationship(&self, id: Uuid) -> Result<RelationshipDetail, ClientError> {
         self.get(&format!("/relationships/{id}")).await

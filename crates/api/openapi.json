@@ -1,6 +1,1659 @@
 {
   "components": {
     "schemas": {
+      "AccountError": {
+        "type": "object",
+        "required": ["kind", "source", "message", "occurred_at"],
+        "properties": {
+          "kind": {"$ref": "#/components/schemas/AccountErrorKind"},
+          "source": {"$ref": "#/components/schemas/AccountErrorSource"},
+          "http_status": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "provider_code": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "message": {"type": "string"},
+          "action_hint": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "action_url": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "occurred_at": {"type": "string", "format": "date-time"},
+          "consecutive_count": {"type": "integer", "minimum": 0},
+          "backoff_until": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "AccountErrorKind": {"type": "string", "enum": ["verification_required", "account_suspended", "auth_expired", "billing_required", "permission_denied", "quota_exhausted", "upstream_unavailable", "probe_failed", "quota_probe_unsupported", "other"]},
+      "AccountErrorSource": {"type": "string", "enum": ["inference", "stream", "o_auth_refresh", "quota_probe", "collector"]},
+      "AccountSortOrder": {"type": "string", "enum": ["soonest_reset", "most_left", "name"]},
+      "AccountStatus": {"type": "string", "enum": ["disabled", "limited", "next_pick", "error", "ready"]},
+      "ActivityAttemptIn": {
+        "type": "object",
+        "required": ["source_attempt_id", "attempt_index", "provider_id", "requested_model", "effective_model", "outcome", "started_at"],
+        "properties": {
+          "source_attempt_id": {"type": "string"},
+          "attempt_index": {"type": "integer"},
+          "provider_id": {"type": "string"},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "moved_from_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_model": {"type": "string"},
+          "effective_model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "status_code": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "outcome": {"type": "string"},
+          "error_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "latency_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "ttft_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "input_tokens": {"type": "integer"},
+          "output_tokens": {"type": "integer"},
+          "cache_read_tokens": {"type": "integer"},
+          "cache_write_tokens": {"type": "integer"},
+          "thinking_tokens": {"type": "integer"},
+          "fast_mode": {"type": "boolean"},
+          "capture_state": {"$ref": "#/components/schemas/CaptureState"},
+          "captured_body": {"anyOf": [{},{"type": "null"}]},
+          "started_at": {"type": "string", "format": "date-time"},
+          "finished_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "ActivityExchangeIn": {
+        "type": "object",
+        "required": ["source_exchange_id", "source", "client", "provider_id", "requested_model", "effective_model", "outcome", "occurred_at"],
+        "properties": {
+          "source_exchange_id": {"type": "string"},
+          "source": {"$ref": "#/components/schemas/ActivitySource"},
+          "purpose": {"$ref": "#/components/schemas/ActivityPurpose"},
+          "client": {"type": "string"},
+          "client_version": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "transport": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "session_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "parent_session_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "parent_edge_kind": {"anyOf": [{"$ref": "#/components/schemas/TraceEdgeKind"},{"type": "null"}]},
+          "provider_id": {"type": "string"},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_model": {"type": "string"},
+          "effective_model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "outcome": {"type": "string"},
+          "status_code": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "error_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "latency_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "ttft_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "input_tokens": {"type": "integer"},
+          "output_tokens": {"type": "integer"},
+          "cache_read_tokens": {"type": "integer"},
+          "cache_write_tokens": {"type": "integer"},
+          "thinking_tokens": {"type": "integer"},
+          "fast_mode": {"type": "boolean"},
+          "capture_state": {"$ref": "#/components/schemas/CaptureState"},
+          "searchable_text": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "occurred_at": {"type": "string", "format": "date-time"},
+          "attempts": {"type": "array", "items": {"$ref": "#/components/schemas/ActivityAttemptIn"}}
+        }
+      },
+      "ActivityIngestAck": {
+        "type": "object",
+        "required": ["accepted", "deduplicated", "recorded_at"],
+        "properties": {
+          "accepted": {"type": "integer", "minimum": 0},
+          "deduplicated": {"type": "integer", "minimum": 0},
+          "recorded_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ActivityIngestBatch": {
+        "type": "object",
+        "required": ["source_host", "source_user", "exchanges"],
+        "properties": {
+          "source_host": {"type": "string"},
+          "source_user": {"type": "string"},
+          "exchanges": {"type": "array", "items": {"$ref": "#/components/schemas/ActivityExchangeIn"}}
+        }
+      },
+      "ActivityOverview": {
+        "type": "object",
+        "required": ["api_equivalent_cost_usd", "unpriced_requests", "unpriced_models", "price_as_of", "cache_write_assumption", "total_tokens", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "thinking_tokens", "requests", "failures", "cache_hit_rate", "cache_savings_usd", "matched_proxy_requests", "bypassed_local_requests", "trend", "heatmap", "rhythm", "by_model", "by_account", "by_client", "by_model_effort", "board_tiles", "detail_retention_days"],
+        "properties": {
+          "api_equivalent_cost_usd": {"type": "number"},
+          "unpriced_requests": {"type": "integer", "minimum": 0},
+          "unpriced_models": {"type": "array", "items": {"type": "string"}},
+          "price_as_of": {"type": "string"},
+          "cache_write_assumption": {"type": "string"},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "input_tokens": {"type": "integer", "minimum": 0},
+          "output_tokens": {"type": "integer", "minimum": 0},
+          "cache_read_tokens": {"type": "integer", "minimum": 0},
+          "cache_write_tokens": {"type": "integer", "minimum": 0},
+          "thinking_tokens": {"type": "integer", "minimum": 0},
+          "requests": {"type": "integer", "minimum": 0},
+          "failures": {"type": "integer", "minimum": 0},
+          "cache_hit_rate": {"type": "number"},
+          "cache_savings_usd": {"type": "number"},
+          "matched_proxy_requests": {"type": "integer", "minimum": 0},
+          "bypassed_local_requests": {"type": "integer", "minimum": 0},
+          "trend": {"type": "array", "items": {"$ref": "#/components/schemas/ActivityTrendPoint"}},
+          "bucket_seconds": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "heatmap": {"type": "array", "items": {"$ref": "#/components/schemas/HeatmapCell"}},
+          "covered_weekdays": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+          "rhythm": {"type": "array", "items": {"$ref": "#/components/schemas/RhythmBucket"}},
+          "by_model": {"type": "array", "items": {"$ref": "#/components/schemas/BreakdownRow"}},
+          "by_account": {"type": "array", "items": {"$ref": "#/components/schemas/BreakdownRow"}},
+          "by_client": {"type": "array", "items": {"$ref": "#/components/schemas/BreakdownRow"}},
+          "by_model_effort": {"type": "array", "items": {"$ref": "#/components/schemas/BreakdownRow"}},
+          "board_tiles": {"type": "array", "items": {"$ref": "#/components/schemas/BoardTile"}},
+          "detail_retention_days": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ActivityPurpose": {"type": "string", "enum": ["ordinary", "window_starter", "canary", "thinking_test", "eval_replay"]},
+      "ActivitySource": {"type": "string", "enum": ["proxy", "local_import", "all"]},
+      "ActivityTrendPoint": {
+        "type": "object",
+        "required": ["bucket_start", "label", "requests", "failures", "input_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens", "api_equivalent_cost_usd"],
+        "properties": {
+          "bucket_start": {"type": "string", "format": "date-time"},
+          "label": {"type": "string"},
+          "requests": {"type": "integer", "minimum": 0},
+          "failures": {"type": "integer", "minimum": 0},
+          "input_tokens": {"type": "integer", "minimum": 0},
+          "output_tokens": {"type": "integer", "minimum": 0},
+          "cache_read_tokens": {"type": "integer", "minimum": 0},
+          "cache_write_tokens": {"type": "integer", "minimum": 0},
+          "cache_hit_rate": {"type": "number"},
+          "cache_hit_rate_observed": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "thinking_tokens": {"type": "integer", "minimum": 0},
+          "api_equivalent_cost_usd": {"type": "number"}
+        }
+      },
+      "ApiKeyOrder": {"type": "string", "enum": ["keys_last", "keys_first", "subscriptions_only"]},
+      "AttemptDetail": {
+        "type": "object",
+        "required": ["id", "attempt_index", "provider_id", "requested_model", "effective_model", "outcome", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "thinking_tokens", "capture_state", "started_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "attempt_index": {"type": "integer"},
+          "provider_id": {"type": "string"},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "moved_from_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_model": {"type": "string"},
+          "effective_model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "status_code": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "outcome": {"type": "string"},
+          "error_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "latency_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "ttft_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "input_tokens": {"type": "integer"},
+          "output_tokens": {"type": "integer"},
+          "cache_read_tokens": {"type": "integer"},
+          "cache_write_tokens": {"type": "integer"},
+          "thinking_tokens": {"type": "integer"},
+          "api_equivalent_cost_usd": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "capture_state": {"$ref": "#/components/schemas/CaptureState"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "finished_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "BoardTile": {
+        "type": "object",
+        "required": ["id", "kind", "metric", "span", "visible"],
+        "properties": {
+          "id": {"type": "string"},
+          "kind": {"type": "string"},
+          "metric": {"type": "string"},
+          "span": {"type": "integer", "minimum": 0},
+          "visible": {"type": "boolean"}
+        }
+      },
+      "BreakdownRow": {
+        "type": "object",
+        "required": ["key", "label", "requests", "failures", "total_tokens", "output_tokens", "cache_read_tokens", "thinking_tokens", "api_equivalent_cost_usd", "unpriced_requests"],
+        "properties": {
+          "key": {"type": "string"},
+          "label": {"type": "string"},
+          "requests": {"type": "integer", "minimum": 0},
+          "failures": {"type": "integer", "minimum": 0},
+          "total_tokens": {"type": "integer", "minimum": 0},
+          "input_tokens": {"type": "integer", "minimum": 0},
+          "output_tokens": {"type": "integer", "minimum": 0},
+          "cache_read_tokens": {"type": "integer", "minimum": 0},
+          "cache_write_tokens": {"type": "integer", "minimum": 0},
+          "cache_hit_rate": {"type": "number"},
+          "thinking_tokens": {"type": "integer", "minimum": 0},
+          "api_equivalent_cost_usd": {"type": "number"},
+          "unpriced_requests": {"type": "integer", "minimum": 0}
+        }
+      },
+      "CalendarAgendaResponse": {
+        "type": "object",
+        "required": ["from", "to", "events"],
+        "properties": {
+          "from": {"type": "string", "format": "date-time"},
+          "to": {"type": "string", "format": "date-time"},
+          "events": {"type": "array", "items": {"$ref": "#/components/schemas/CalendarEvent"}}
+        }
+      },
+      "CalendarEvent": {"allOf": [{"$ref": "#/components/schemas/CalendarEventIn"},{"type": "object", "required": ["id", "source_id", "owner", "visibility", "updated_at"], "properties": {"id": {"type": "string", "format": "uuid"}, "source_id": {"type": "string", "format": "uuid"}, "owner": {"type": "string"}, "visibility": {"type": "string"}, "updated_at": {"type": "string", "format": "date-time"}}}]},
+      "CalendarEventIn": {
+        "type": "object",
+        "required": ["uid", "starts_at", "ends_at"],
+        "properties": {
+          "uid": {"type": "string"},
+          "recurrence_id": {"type": "string"},
+          "title": {"type": "string"},
+          "description": {"type": "string"},
+          "location": {"type": "string"},
+          "organizer": {"type": "string"},
+          "attendees": {"type": "array", "items": {"type": "string"}},
+          "starts_at": {"type": "string", "format": "date-time"},
+          "ends_at": {"type": "string", "format": "date-time"},
+          "timezone": {"type": "string"},
+          "dtstart_tz": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "dtstart_local": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "all_day": {"type": "boolean"},
+          "status": {"type": "string"},
+          "rrule": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "exdates": {"type": "array", "items": {"type": "string"}},
+          "rdates": {"type": "array", "items": {"type": "string"}},
+          "etag": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "CalendarSource": {
+        "type": "object",
+        "required": ["id", "owner", "label", "provider", "visibility", "color", "enabled", "status", "event_count", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "owner": {"type": "string"},
+          "label": {"type": "string"},
+          "provider": {"type": "string"},
+          "visibility": {"type": "string"},
+          "color": {"type": "string"},
+          "enabled": {"type": "boolean"},
+          "status": {"type": "string"},
+          "sync_etag": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "sync_schema_version": {"type": "integer"},
+          "last_sync_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_error": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "event_count": {"type": "integer"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "CanaryRun": {
+        "type": "object",
+        "required": ["id", "provider_id", "model_id", "prompts_run", "prompts_passed", "mean_thinking_tokens", "ran_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "provider_id": {"type": "string"},
+          "model_id": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "prompts_run": {"type": "integer", "minimum": 0},
+          "prompts_passed": {"type": "integer", "minimum": 0},
+          "mean_thinking_tokens": {"type": "number"},
+          "mean_ttft_ms": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "ran_at": {"type": "string", "format": "date-time"},
+          "error": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "CanarySchedule": {
+        "type": "object",
+        "required": ["enabled", "interval_hours", "targets"],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "interval_hours": {"type": "integer", "minimum": 0},
+          "targets": {"type": "array", "items": {"$ref": "#/components/schemas/CanaryTarget"}}
+        }
+      },
+      "CanaryTarget": {
+        "type": "object",
+        "required": ["provider_id", "model_id"],
+        "properties": {
+          "provider_id": {"type": "string"},
+          "model_id": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "CapturedBodyView": {
+        "type": "object",
+        "required": ["exchange_id", "representation", "redacted", "size_bytes", "payload"],
+        "properties": {
+          "exchange_id": {"type": "string", "format": "uuid"},
+          "attempt_id": {"anyOf": [{"type": "string", "format": "uuid"},{"type": "null"}]},
+          "representation": {"$ref": "#/components/schemas/CaptureState"},
+          "redacted": {"type": "boolean"},
+          "size_bytes": {"type": "integer", "minimum": 0},
+          "payload": {}
+        }
+      },
+      "CaptureHealth": {
+        "type": "object",
+        "required": ["stored_bodies", "stored_bytes", "gaps", "dropped", "rejected", "over_budget_evictions"],
+        "properties": {
+          "stored_bodies": {"type": "integer", "minimum": 0},
+          "stored_bytes": {"type": "integer", "minimum": 0},
+          "gaps": {"type": "integer", "minimum": 0},
+          "dropped": {"type": "integer", "minimum": 0},
+          "rejected": {"type": "integer", "minimum": 0},
+          "over_budget_evictions": {"type": "integer", "minimum": 0}
+        }
+      },
+      "CapturePolicy": {
+        "type": "object",
+        "required": ["capture_bodies_enabled", "detail_retention_days", "body_retention_days", "body_budget_mib", "health"],
+        "properties": {
+          "capture_bodies_enabled": {"type": "boolean"},
+          "detail_retention_days": {"type": "integer", "minimum": 0},
+          "body_retention_days": {"type": "integer", "minimum": 0},
+          "body_budget_mib": {"type": "integer", "minimum": 0},
+          "health": {"$ref": "#/components/schemas/CaptureHealth"}
+        }
+      },
+      "CaptureState": {"type": "string", "enum": ["none", "metadata_only", "transformed", "raw_wire", "truncated", "evicted", "dropped", "rejected"]},
+      "ClaimOperationsIn": {
+        "type": "object",
+        "required": ["host", "unix_user"],
+        "properties": {
+          "host": {"type": "string"},
+          "unix_user": {"type": "string"},
+          "provider_ids": {"type": "array", "items": {"type": "string"}},
+          "router_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "limit": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ClearDataIn": {"type": "object", "required": ["target"], "properties": {"target": {"$ref": "#/components/schemas/ClearTarget"}}},
+      "ClearDataOut": {"type": "object", "required": ["target", "rows_deleted"], "properties": {"target": {"$ref": "#/components/schemas/ClearTarget"}, "rows_deleted": {"type": "integer", "minimum": 0}}},
+      "ClearTarget": {"type": "string", "enum": ["quota_history", "activity_details", "activity_all", "captured_bodies"]},
+      "ClickHouseConfig": {
+        "type": "object",
+        "required": ["enabled"],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "endpoint": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "database": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "source_label": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "export_content": {"type": "boolean"},
+          "export_raw_wire": {"type": "boolean"},
+          "read_through_enabled": {"type": "boolean"}
+        }
+      },
+      "ClickHouseStatus": {
+        "type": "object",
+        "required": ["config", "connected", "queued_outbox_rows"],
+        "properties": {
+          "config": {"$ref": "#/components/schemas/ClickHouseConfig"},
+          "connected": {"type": "boolean"},
+          "schema_version": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "queued_outbox_rows": {"type": "integer", "minimum": 0},
+          "last_delivery_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_error": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "ClientWiringState": {"type": "string", "enum": ["applied", "outdated", "not_applied", "externally_managed", "error"]},
+      "ClientWiringStatus": {
+        "type": "object",
+        "required": ["client_id", "display_name", "state", "backup_available"],
+        "properties": {
+          "client_id": {"type": "string"},
+          "display_name": {"type": "string"},
+          "state": {"$ref": "#/components/schemas/ClientWiringState"},
+          "backup_available": {"type": "boolean"},
+          "managed_by": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "detail": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "instructions": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "CompareReport": {
+        "type": "object",
+        "required": ["price_as_of", "rows", "price_catalog"],
+        "properties": {
+          "baseline_key": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "price_as_of": {"type": "string"},
+          "rows": {"type": "array", "items": {"$ref": "#/components/schemas/CompareRow"}},
+          "price_catalog": {"type": "array", "items": {"$ref": "#/components/schemas/ModelPriceEntry"}}
+        }
+      },
+      "CompareRow": {
+        "type": "object",
+        "required": ["key", "model", "api_equivalent_cost_usd", "requests", "failures", "cache_hit_pct", "failed_cost_share_pct", "thinking_output_share_pct", "fast_flex_share_pct", "root_tasks", "mixed_task_share_pct", "other_model_share_pct", "subagent_cost_usd", "detail_coverage_pct"],
+        "properties": {
+          "key": {"type": "string"},
+          "model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "price": {"anyOf": [{"$ref": "#/components/schemas/ModelPriceEntry"},{"type": "null"}]},
+          "api_equivalent_cost_usd": {"type": "number"},
+          "requests": {"type": "integer", "minimum": 0},
+          "failures": {"type": "integer", "minimum": 0},
+          "mean_cost_per_request": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "cost_per_m_tokens": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "cache_hit_pct": {"type": "number"},
+          "failed_cost_share_pct": {"type": "number"},
+          "thinking_output_share_pct": {"type": "number"},
+          "fast_flex_share_pct": {"type": "number"},
+          "root_tasks": {"type": "integer", "minimum": 0},
+          "median_task_cost": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "mean_task_cost": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "p90_task_cost": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "median_tokens_per_task": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "median_requests_per_task": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "mixed_task_share_pct": {"type": "number"},
+          "other_model_share_pct": {"type": "number"},
+          "subagent_cost_usd": {"type": "number"},
+          "baseline_cost_multiple": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "baseline_req_cost_multiple": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "baseline_cache_pp_delta": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "detail_coverage_pct": {"type": "number"}
+        }
+      },
+      "DiagnosticBundlePreview": {
+        "type": "object",
+        "required": ["preview_id", "created_at", "exchange_count", "redaction_warnings", "estimated_bytes", "snapshot"],
+        "properties": {
+          "preview_id": {"type": "string", "format": "uuid"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "exchange_count": {"type": "integer", "minimum": 0},
+          "redaction_warnings": {"type": "array", "items": {"type": "string"}},
+          "estimated_bytes": {"type": "integer", "minimum": 0},
+          "snapshot": {}
+        }
+      },
+      "DiagnosticBundlePreviewIn": {
+        "type": "object",
+        "required": ["exchange_ids"],
+        "properties": {
+          "exchange_ids": {"type": "array", "items": {"type": "string", "format": "uuid"}},
+          "include_error_messages": {"type": "boolean"},
+          "include_transformed_bodies": {"type": "boolean"},
+          "include_proxy_logs": {"type": "boolean"}
+        }
+      },
+      "DigestRequest": {
+        "type": "object",
+        "properties": {
+          "period_kind": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "period_start": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "period_end": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "DiscoveredModel": {
+        "type": "object",
+        "required": ["id", "provider_id"],
+        "properties": {
+          "id": {"type": "string"},
+          "display_name": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "family": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "provider_id": {"type": "string"},
+          "group_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "context_window": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "supports_thinking": {"anyOf": [{"type": "boolean"},{"type": "null"}]},
+          "discovered_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "DriftDayPoint": {
+        "type": "object",
+        "required": ["date", "replies", "thinking_per_reply", "output_per_reply", "no_thinking_share", "failure_rate", "judgeable", "outlier"],
+        "properties": {
+          "date": {"type": "string"},
+          "replies": {"type": "integer", "minimum": 0},
+          "thinking_per_reply": {"type": "number"},
+          "output_per_reply": {"type": "number"},
+          "no_thinking_share": {"type": "number"},
+          "median_ttft_ms": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "failure_rate": {"type": "number"},
+          "baseline_median_thinking": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "baseline_low": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "baseline_high": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "judgeable": {"type": "boolean"},
+          "outlier": {"type": "boolean"}
+        }
+      },
+      "DriftMarker": {
+        "type": "object",
+        "required": ["date", "kind", "label"],
+        "properties": {
+          "date": {"type": "string"},
+          "kind": {"type": "string"},
+          "label": {"type": "string"}
+        }
+      },
+      "DriftModelSeries": {
+        "type": "object",
+        "required": ["model", "days", "outlier_days", "summary"],
+        "properties": {
+          "model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "days": {"type": "array", "items": {"$ref": "#/components/schemas/DriftDayPoint"}},
+          "outlier_days": {"type": "integer", "minimum": 0},
+          "summary": {"type": "string"}
+        }
+      },
+      "DriftReport": {
+        "type": "object",
+        "required": ["series", "markers", "schedule", "recent_canaries"],
+        "properties": {
+          "series": {"type": "array", "items": {"$ref": "#/components/schemas/DriftModelSeries"}},
+          "markers": {"type": "array", "items": {"$ref": "#/components/schemas/DriftMarker"}},
+          "schedule": {"$ref": "#/components/schemas/CanarySchedule"},
+          "recent_canaries": {"type": "array", "items": {"$ref": "#/components/schemas/CanaryRun"}}
+        }
+      },
+      "EnrollmentState": {"type": "string", "enum": ["catalogued", "deployed", "selected", "verified", "unobserved", "error"]},
+      "EvalCase": {
+        "type": "object",
+        "required": ["id", "name", "provider_id", "model_id", "prompt_text", "expected_outcome", "predicates", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "source_exchange_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "provider_id": {"type": "string"},
+          "model_id": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "prompt_text": {"type": "string"},
+          "expected_outcome": {"type": "string"},
+          "predicates": {"type": "array", "items": {"$ref": "#/components/schemas/EvalPredicate"}},
+          "last_replay": {"anyOf": [{"$ref": "#/components/schemas/EvalReplayResult"},{"type": "null"}]},
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "EvalCaseIn": {
+        "type": "object",
+        "required": ["name", "provider_id", "model_id", "prompt_text"],
+        "properties": {
+          "name": {"type": "string"},
+          "source_exchange_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "provider_id": {"type": "string"},
+          "model_id": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "prompt_text": {"type": "string"},
+          "expected_outcome": {"type": "string"},
+          "predicates": {"type": "array", "items": {"$ref": "#/components/schemas/EvalPredicate"}}
+        }
+      },
+      "EvalExportBundle": {
+        "type": "object",
+        "required": ["schema_version", "exported_at", "include_bodies", "cases"],
+        "properties": {
+          "schema_version": {"type": "integer", "minimum": 0},
+          "exported_at": {"type": "string", "format": "date-time"},
+          "include_bodies": {"type": "boolean"},
+          "cases": {"type": "array", "items": {"$ref": "#/components/schemas/EvalCase"}}
+        }
+      },
+      "EvalPredicate": {
+        "type": "object",
+        "required": ["kind", "value"],
+        "properties": {
+          "kind": {"$ref": "#/components/schemas/EvalPredicateKind"},
+          "value": {"type": "string"},
+          "case_sensitive": {"type": "boolean"}
+        }
+      },
+      "EvalPredicateKind": {"type": "string", "enum": ["contains", "not_contains", "equals"]},
+      "EvalPredicateResult": {"type": "object", "required": ["predicate", "passed"], "properties": {"predicate": {"$ref": "#/components/schemas/EvalPredicate"}, "passed": {"type": "boolean"}}},
+      "EvalReplayResult": {
+        "type": "object",
+        "required": ["id", "case_id", "model_id", "actual_outcome", "response_preview", "passed", "predicate_results", "replayed_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "case_id": {"type": "string", "format": "uuid"},
+          "model_id": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "actual_outcome": {"type": "string"},
+          "response_preview": {"type": "string"},
+          "passed": {"type": "boolean"},
+          "predicate_results": {"type": "array", "items": {"$ref": "#/components/schemas/EvalPredicateResult"}},
+          "latency_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "replayed_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "EvidenceKind": {"type": "string", "enum": ["account_inventory", "quota_windows", "reset_grants", "request_metadata", "trace_edges", "transformed_bodies", "raw_wire"]},
+      "ForecastPoint": {
+        "type": "object",
+        "required": ["at", "used_percent", "remaining_percent"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "used_percent": {"type": "number"},
+          "remaining_percent": {"type": "number"}
+        }
+      },
+      "HeatmapCell": {
+        "type": "object",
+        "required": ["day_of_week", "hour", "requests", "tokens", "api_equivalent_cost_usd"],
+        "properties": {
+          "day_of_week": {"type": "integer", "minimum": 0},
+          "hour": {"type": "integer", "minimum": 0},
+          "requests": {"type": "integer", "minimum": 0},
+          "tokens": {"type": "integer", "minimum": 0},
+          "input_tokens": {"type": "integer", "minimum": 0},
+          "cache_read_tokens": {"type": "integer", "minimum": 0},
+          "cache_hit_rate": {"type": "number"},
+          "api_equivalent_cost_usd": {"type": "number"}
+        }
+      },
+      "KeyGroup": {
+        "type": "object",
+        "required": ["id", "provider_id", "family", "name", "updated_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "provider_id": {"type": "string"},
+          "family": {"type": "string"},
+          "name": {"type": "string"},
+          "base_url": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "enabled": {"type": "boolean"},
+          "request_identity": {"$ref": "#/components/schemas/RequestIdentityMode"},
+          "keys": {"type": "array", "items": {"$ref": "#/components/schemas/MaskedApiKey"}},
+          "configured_models": {"type": "array", "items": {"type": "string"}},
+          "discovered_models": {"type": "array", "items": {"$ref": "#/components/schemas/DiscoveredModel"}},
+          "aliases": {"type": "array", "items": {"$ref": "#/components/schemas/ModelAlias"}},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "MailAccount": {
+        "type": "object",
+        "required": ["id", "owner", "label", "provider", "transport", "address", "config_json", "enabled", "status", "sync_cursor_json", "message_count", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "owner": {"type": "string"},
+          "visibility": {"$ref": "#/components/schemas/MailVisibility"},
+          "label": {"type": "string"},
+          "provider": {"type": "string"},
+          "transport": {"type": "string"},
+          "address": {"type": "string"},
+          "config_json": {"$ref": "#/components/schemas/MailTransportConfig"},
+          "enabled": {"type": "boolean"},
+          "status": {"type": "string"},
+          "sync_cursor_json": {},
+          "last_sync_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_error": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "message_count": {"type": "integer"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "MailAnalysisView": {
+        "type": "object",
+        "required": ["classification", "is_junk", "junk_score", "priority", "summary", "entities", "action_items", "topics", "analyzer_kind", "analyzed_at"],
+        "properties": {
+          "classification": {"type": "string"},
+          "is_junk": {"type": "boolean"},
+          "junk_score": {"type": "number"},
+          "priority": {"type": "string"},
+          "summary": {"type": "string"},
+          "entities": {"$ref": "#/components/schemas/MailEntities"},
+          "action_items": {"type": "array", "items": {"type": "string"}},
+          "topics": {"type": "array", "items": {"type": "string"}},
+          "user_override_classification": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "user_override_junk": {"anyOf": [{"type": "boolean"},{"type": "null"}]},
+          "analyzer_kind": {"type": "string"},
+          "analyzer_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "analyzed_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "MailBiActionItem": {
+        "type": "object",
+        "required": ["message_id", "subject", "action"],
+        "properties": {
+          "message_id": {"type": "string", "format": "uuid"},
+          "subject": {"type": "string"},
+          "action": {"type": "string"}
+        }
+      },
+      "MailBiDigest": {
+        "type": "object",
+        "required": ["id", "owner", "period_kind", "period_start", "period_end", "summary_markdown", "metrics_json", "highlights_json", "generated_by", "created_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "owner": {"type": "string"},
+          "period_kind": {"type": "string"},
+          "period_start": {"type": "string", "format": "date-time"},
+          "period_end": {"type": "string", "format": "date-time"},
+          "summary_markdown": {"type": "string"},
+          "metrics_json": {},
+          "highlights_json": {},
+          "generated_by": {"type": "string"},
+          "created_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "MailBiDomainStat": {"type": "object", "required": ["key", "message_count"], "properties": {"key": {"type": "string"}, "message_count": {"type": "integer"}}},
+      "MailBiOverview": {
+        "type": "object",
+        "required": ["total_count", "signal_count", "junk_count", "unread_count", "by_provider", "by_classification", "business_domains", "business_senders", "recurring_vendors", "recent_amounts", "open_action_items", "unsubscribe_candidates"],
+        "properties": {
+          "total_count": {"type": "integer"},
+          "signal_count": {"type": "integer"},
+          "junk_count": {"type": "integer"},
+          "unread_count": {"type": "integer"},
+          "unread_signal_count": {"type": "integer"},
+          "recurring_vendor_count": {"type": "integer"},
+          "open_action_item_count": {"type": "integer"},
+          "by_provider": {"type": "object", "additionalProperties": {"type": "integer"}},
+          "by_classification": {"type": "object", "additionalProperties": {"type": "integer"}},
+          "business_domains": {"type": "array", "items": {"$ref": "#/components/schemas/MailBiDomainStat"}},
+          "business_senders": {"type": "array", "items": {"$ref": "#/components/schemas/MailBiDomainStat"}},
+          "recurring_vendors": {"type": "array", "items": {"$ref": "#/components/schemas/MailBiVendorSummary"}},
+          "recent_amounts": {"type": "array", "items": {"$ref": "#/components/schemas/MonetaryAmount"}},
+          "open_action_items": {"type": "array", "items": {"$ref": "#/components/schemas/MailBiActionItem"}},
+          "unsubscribe_candidates": {"type": "array", "items": {"$ref": "#/components/schemas/MailBiDomainStat"}}
+        }
+      },
+      "MailBiVendorSummary": {"type": "object", "required": ["vendor", "message_count"], "properties": {"vendor": {"type": "string"}, "message_count": {"type": "integer"}}},
+      "MailEntities": {
+        "type": "object",
+        "properties": {
+          "vendor": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "amounts": {"type": "array", "items": {"$ref": "#/components/schemas/MonetaryAmount"}},
+          "invoice_ids": {"type": "array", "items": {"type": "string"}},
+          "deadlines": {"type": "array", "items": {"type": "string"}},
+          "people": {"type": "array", "items": {"type": "string"}},
+          "orgs": {"type": "array", "items": {"type": "string"}}
+        }
+      },
+      "MailImapLocationIn": {
+        "type": "object",
+        "required": ["folder", "uidvalidity", "uid"],
+        "properties": {
+          "folder": {"type": "string"},
+          "uidvalidity": {"type": "integer"},
+          "uid": {"type": "integer"}
+        }
+      },
+      "MailIngestRequest": {"type": "object", "required": ["account_id", "messages"], "properties": {"account_id": {"type": "string", "format": "uuid"}, "messages": {"type": "array", "items": {"$ref": "#/components/schemas/MailMessageIn"}}}},
+      "MailIngestResult": {
+        "type": "object",
+        "required": ["inserted", "duplicates"],
+        "properties": {
+          "inserted": {"type": "integer", "minimum": 0},
+          "duplicates": {"type": "integer", "minimum": 0},
+          "junk": {"type": "integer", "minimum": 0}
+        }
+      },
+      "MailMessageDetail": {"allOf": [{"$ref": "#/components/schemas/MailMessageSummary"},{"type": "object", "required": ["content_sha256", "to_addrs", "cc_addrs", "body_text", "attachment_names", "raw_headers", "size_bytes", "ingested_at", "analysis"], "properties": {"message_id_header": {"anyOf": [{"type": "string"},{"type": "null"}]}, "content_sha256": {"type": "string"}, "to_addrs": {"type": "array", "items": {"type": "string"}}, "cc_addrs": {"type": "array", "items": {"type": "string"}}, "body_text": {"type": "string"}, "attachment_names": {"type": "array", "items": {"type": "string"}}, "raw_headers": {"type": "object", "additionalProperties": {"type": "string"}}, "size_bytes": {"type": "integer"}, "ingested_at": {"type": "string", "format": "date-time"}, "analysis": {"$ref": "#/components/schemas/MailAnalysisView"}}}]},
+      "MailMessageIn": {
+        "type": "object",
+        "properties": {
+          "message_id_header": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "content_sha256": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "thread_key": {"type": "string"},
+          "folder": {"type": "string"},
+          "from_addr": {"type": "string"},
+          "from_name": {"type": "string"},
+          "from_domain": {"type": "string"},
+          "to_addrs": {"type": "array", "items": {"type": "string"}},
+          "cc_addrs": {"type": "array", "items": {"type": "string"}},
+          "subject": {"type": "string"},
+          "sent_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "received_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "snippet": {"type": "string"},
+          "body_text": {"type": "string"},
+          "has_attachments": {"type": "boolean"},
+          "attachment_names": {"type": "array", "items": {"type": "string"}},
+          "raw_headers": {"type": "object", "additionalProperties": {"type": "string"}},
+          "size_bytes": {"type": "integer"},
+          "is_read": {"type": "boolean"},
+          "raw_path": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "imap_location": {"anyOf": [{"$ref": "#/components/schemas/MailImapLocationIn"},{"type": "null"}]}
+        }
+      },
+      "MailMessageSummary": {
+        "type": "object",
+        "required": ["id", "account_id", "provider", "thread_key", "folder", "from_addr", "from_name", "from_domain", "subject", "received_at", "snippet", "has_attachments", "is_read", "classification", "is_junk", "priority"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "account_id": {"type": "string", "format": "uuid"},
+          "provider": {"type": "string"},
+          "thread_key": {"type": "string"},
+          "folder": {"type": "string"},
+          "from_addr": {"type": "string"},
+          "from_name": {"type": "string"},
+          "from_domain": {"type": "string"},
+          "subject": {"type": "string"},
+          "sent_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "received_at": {"type": "string", "format": "date-time"},
+          "snippet": {"type": "string"},
+          "has_attachments": {"type": "boolean"},
+          "is_read": {"type": "boolean"},
+          "classification": {"type": "string"},
+          "is_junk": {"type": "boolean"},
+          "priority": {"type": "string"}
+        }
+      },
+      "MailNamedIngestRequest": {
+        "type": "object",
+        "required": ["account", "messages"],
+        "properties": {
+          "account": {"type": "string"},
+          "provider": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "address": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "messages": {"type": "array", "items": {"$ref": "#/components/schemas/MailMessageIn"}}
+        }
+      },
+      "MailTransportConfig": {
+        "type": "object",
+        "properties": {
+          "host": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "port": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "tls_mode": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "folders": {"type": "array", "items": {"type": "string"}},
+          "export_dir": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "MailTriageOverride": {"type": "object", "properties": {"classification": {"anyOf": [{"anyOf": [{"type": "string"},{"type": "null"}]},{"type": "null"}]}, "is_junk": {"anyOf": [{"anyOf": [{"type": "boolean"},{"type": "null"}]},{"type": "null"}]}}},
+      "MailVisibility": {"type": "string", "enum": ["private", "shared"]},
+      "MaskedApiKey": {
+        "type": "object",
+        "required": ["id", "label", "key_hint", "enabled", "created_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "label": {"type": "string"},
+          "key_hint": {"type": "string"},
+          "enabled": {"type": "boolean"},
+          "created_at": {"type": "string", "format": "date-time"},
+          "last_used_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "success_count": {"type": "integer", "minimum": 0},
+          "failure_count": {"type": "integer", "minimum": 0}
+        }
+      },
+      "ModelAccount": {
+        "type": "object",
+        "required": ["id", "provider_id", "source_account_id", "display_name"],
+        "properties": {
+          "id": {"type": "string"},
+          "provider_id": {"type": "string"},
+          "source_account_id": {"type": "string"},
+          "lane": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "lane_observed": {"type": "boolean"},
+          "display_name": {"type": "string"},
+          "email": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "masked_email": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "note": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "plan": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "tier_multiplier": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "observed_capacity_ratio": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "status": {"$ref": "#/components/schemas/AccountStatus"},
+          "enabled": {"type": "boolean"},
+          "priority": {"type": "integer"},
+          "weight": {"type": "integer", "minimum": 0},
+          "cooldown_until": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "status_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "last_error": {"anyOf": [{"$ref": "#/components/schemas/AccountError"},{"type": "null"}]},
+          "last_error_observed": {"type": "boolean"},
+          "is_active": {"type": "boolean"},
+          "is_preferred": {"type": "boolean"},
+          "is_preferred_observed": {"type": "boolean"},
+          "is_next_pick": {"type": "boolean"},
+          "enrollment_state": {"$ref": "#/components/schemas/EnrollmentState"},
+          "host": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "unix_user": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "credential_fingerprint": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "last_used_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_observed_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "capabilities": {},
+          "success_count": {"type": "integer", "minimum": 0},
+          "failure_count": {"type": "integer", "minimum": 0},
+          "windows": {"type": "array", "items": {"$ref": "#/components/schemas/QuotaWindow"}},
+          "reset_grant": {"anyOf": [{"$ref": "#/components/schemas/ResetGrant"},{"type": "null"}]},
+          "rolling_starter": {"anyOf": [{"$ref": "#/components/schemas/RollingWindowStatus"},{"type": "null"}]}
+        }
+      },
+      "ModelAlias": {"type": "object", "required": ["alias", "target_model_id"], "properties": {"alias": {"type": "string"}, "target_model_id": {"type": "string"}}},
+      "ModelPriceEntry": {
+        "type": "object",
+        "required": ["model_pattern", "display_name", "effective_from", "currency", "input_per_m", "output_per_m", "cache_read_per_m", "cache_write_5m_per_m", "source_note"],
+        "properties": {
+          "model_pattern": {"type": "string"},
+          "display_name": {"type": "string"},
+          "effective_from": {"type": "string"},
+          "currency": {"type": "string"},
+          "input_per_m": {"type": "number"},
+          "output_per_m": {"type": "number"},
+          "cache_read_per_m": {"type": "number"},
+          "cache_write_5m_per_m": {"type": "number"},
+          "source_note": {"type": "string"}
+        }
+      },
+      "MonetaryAmount": {
+        "type": "object",
+        "required": ["amount", "currency", "raw"],
+        "properties": {
+          "amount": {"type": "string"},
+          "currency": {"type": "string"},
+          "raw": {"type": "string"}
+        }
+      },
+      "ObservationAck": {
+        "type": "object",
+        "required": ["provider_id", "accounts_upserted", "samples_inserted", "grants_upserted", "recorded_at"],
+        "properties": {
+          "provider_id": {"type": "string"},
+          "accounts_upserted": {"type": "integer", "minimum": 0},
+          "samples_inserted": {"type": "integer", "minimum": 0},
+          "grants_upserted": {"type": "integer", "minimum": 0},
+          "recorded_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ObservationBatch": {
+        "type": "object",
+        "required": ["provider_id", "provider_label", "provider_family", "source_host", "source_user", "collected_at"],
+        "properties": {
+          "provider_id": {"type": "string"},
+          "provider_label": {"type": "string"},
+          "provider_family": {"type": "string"},
+          "source_host": {"type": "string"},
+          "source_user": {"type": "string"},
+          "source_publisher": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "collected_at": {"type": "string", "format": "date-time"},
+          "account_inventory_complete": {"type": "boolean"},
+          "health": {"$ref": "#/components/schemas/ProviderHealth"},
+          "status_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "router_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "replace_router_owner": {"type": "boolean"},
+          "capabilities": {},
+          "evidence_kinds": {"type": "array", "items": {"$ref": "#/components/schemas/EvidenceKind"}, "uniqueItems": true},
+          "accounts": {"type": "array", "items": {"$ref": "#/components/schemas/ModelAccount"}},
+          "quota_samples": {"type": "array", "items": {"$ref": "#/components/schemas/QuotaSampleIn"}},
+          "reset_grants": {"type": "array", "items": {"type": "array", "prefixItems": [{"type": "string"},{"$ref": "#/components/schemas/ResetGrant"}], "items": false, "minItems": 2, "maxItems": 2}},
+          "key_groups": {"type": "array", "items": {"$ref": "#/components/schemas/KeyGroup"}},
+          "models": {"type": "array", "items": {"$ref": "#/components/schemas/DiscoveredModel"}},
+          "routing_status": {"anyOf": [{"$ref": "#/components/schemas/RoutingView"},{"type": "null"}]},
+          "proxy_logs": {"type": "array", "items": {"$ref": "#/components/schemas/ProxyLogEntry"}}
+        }
+      },
+      "ObservedPolicyField": {"type": "string", "enum": ["strategy", "session_affinity_secs", "api_key_order", "preferred_account_id", "failover_cooldown_secs", "switch_on_server_error", "near_reset_wait_secs", "first_byte_timeout_secs"]},
+      "OperationReceiptIn": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {"$ref": "#/components/schemas/OperationStatus"},
+          "receipt": {"anyOf": [{},{"type": "null"}]},
+          "error": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "OperationStatus": {"type": "string", "enum": ["pending", "dispatched", "awaiting_operator", "succeeded", "failed", "ambiguous", "cancelled"]},
+      "PastWindowSummary": {
+        "type": "object",
+        "required": ["account_id", "window_key", "label", "started_at", "ended_at", "early_replaced", "first_observed_at", "last_observed_at", "sample_count"],
+        "properties": {
+          "account_id": {"type": "string"},
+          "window_key": {"type": "string"},
+          "scope_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "label": {"type": "string"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "ended_at": {"type": "string", "format": "date-time"},
+          "peak_used_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "min_remaining_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "exhausted_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "early_replaced": {"type": "boolean"},
+          "first_observed_at": {"type": "string", "format": "date-time"},
+          "last_observed_at": {"type": "string", "format": "date-time"},
+          "sample_count": {"type": "integer", "minimum": 0}
+        }
+      },
+      "PoolWindowSummary": {
+        "type": "object",
+        "required": ["provider_id", "window_key", "label", "kind", "eligible_accounts", "included_accounts", "capacity_basis", "is_estimate"],
+        "properties": {
+          "provider_id": {"type": "string"},
+          "window_key": {"type": "string"},
+          "scope_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "label": {"type": "string"},
+          "kind": {"$ref": "#/components/schemas/QuotaWindowKind"},
+          "eligible_accounts": {"type": "integer", "minimum": 0},
+          "included_accounts": {"type": "integer", "minimum": 0},
+          "weighted_used_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "weighted_remaining_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "remaining_capacity_units": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "total_capacity_units": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "capacity_basis": {"type": "string"},
+          "next_reset_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "window_seconds": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "forecast": {"anyOf": [{"$ref": "#/components/schemas/QuotaForecast"},{"type": "null"}]},
+          "is_estimate": {"type": "boolean"}
+        }
+      },
+      "PortableArchiveExport": {
+        "type": "object",
+        "required": ["manifest", "warnings", "jsonl"],
+        "properties": {
+          "manifest": {},
+          "warnings": {"type": "array", "items": {"type": "string"}},
+          "jsonl": {"type": "string"}
+        }
+      },
+      "PortableArchiveRequest": {"type": "object", "required": ["session_id"], "properties": {"session_id": {"type": "string"}, "include_raw_wire": {"type": "boolean"}}},
+      "PostizIntegration": {
+        "type": "object",
+        "required": ["id", "name", "identifier", "disabled", "synced_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "identifier": {"type": "string"},
+          "profile": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "disabled": {"type": "boolean"},
+          "picture": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "synced_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "PostizPost": {
+        "type": "object",
+        "required": ["post_id", "integration_id", "state", "publish_date", "content_preview", "synced_at"],
+        "properties": {
+          "post_id": {"type": "string"},
+          "integration_id": {"type": "string"},
+          "state": {"type": "string"},
+          "publish_date": {"type": "string", "format": "date-time"},
+          "release_url": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "content_preview": {"type": "string"},
+          "intent_id": {"anyOf": [{"type": "string", "format": "uuid"},{"type": "null"}]},
+          "synced_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "PostizSlotCollision": {
+        "type": "object",
+        "required": ["source", "id", "scheduled_at", "state"],
+        "properties": {
+          "source": {"type": "string"},
+          "id": {"type": "string"},
+          "scheduled_at": {"type": "string", "format": "date-time"},
+          "state": {"type": "string"}
+        }
+      },
+      "PostizSlotOut": {
+        "type": "object",
+        "required": ["integration_id", "postiz_suggested_at", "suggested_at", "adjusted_for_collision"],
+        "properties": {
+          "integration_id": {"type": "string"},
+          "postiz_suggested_at": {"type": "string", "format": "date-time"},
+          "suggested_at": {"type": "string", "format": "date-time"},
+          "adjusted_for_collision": {"type": "boolean"},
+          "collisions": {"type": "array", "items": {"$ref": "#/components/schemas/PostizSlotCollision"}}
+        }
+      },
+      "PostizSyncOut": {
+        "type": "object",
+        "required": ["integrations_synced", "posts_synced", "start_date", "end_date", "synced_at"],
+        "properties": {
+          "integrations_synced": {"type": "integer", "minimum": 0},
+          "posts_synced": {"type": "integer", "minimum": 0},
+          "start_date": {"type": "string", "format": "date-time"},
+          "end_date": {"type": "string", "format": "date-time"},
+          "synced_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ProviderCapability": {"type": "string", "enum": ["refresh_quota", "refresh_grants", "claim_reset_grant", "start_rolling_window", "configure_rolling_starter", "trigger_rolling_start", "select_local_account", "select_persistent_account", "set_enabled", "set_priority", "set_weight", "set_capacity", "set_note", "begin_o_auth", "renew_login", "remove_login", "import_login", "export_login", "revoke_grant", "manage_key_groups", "manage_keys", "toggle_key", "set_group_enabled", "set_request_identity", "configure_models", "discover_models", "set_model_aliases", "read_proxy_status", "control_proxy", "configure_proxy", "set_route_policy", "set_pool_override", "clear_lane_override", "move_conversation", "read_client_wiring", "apply_client_wiring", "undo_client_wiring", "manage_client_key", "manage_lockouts", "read_proxy_logs", "run_canary", "run_thinking_test", "replay_text_eval"]},
+      "ProviderDescriptor": {
+        "type": "object",
+        "required": ["id", "label", "family", "mode", "verification"],
+        "properties": {
+          "id": {"type": "string"},
+          "label": {"type": "string"},
+          "family": {"type": "string"},
+          "mode": {"type": "string", "enum": ["fixture", "live", "disabled"]},
+          "verification": {"type": "string", "enum": ["built", "fixture_tested", "contract_verified", "live_verified"]},
+          "evidence_kinds": {"type": "array", "items": {"$ref": "#/components/schemas/EvidenceKind"}, "uniqueItems": true},
+          "capabilities": {"type": "array", "items": {"$ref": "#/components/schemas/ProviderCapability"}, "uniqueItems": true},
+          "router_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "health": {"$ref": "#/components/schemas/ProviderHealth"},
+          "status_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "last_observed_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "ProviderHealth": {"type": "string", "enum": ["healthy", "degraded", "offline", "unobserved"]},
+      "ProviderOperation": {
+        "type": "object",
+        "required": ["id", "provider_id", "actor", "idempotency_key", "command_kind", "command", "status", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "provider_id": {"type": "string"},
+          "actor": {"type": "string"},
+          "idempotency_key": {"type": "string"},
+          "command_kind": {"type": "string"},
+          "command": {"type": "object", "required": ["facet", "payload"], "properties": {"facet": {"enum": ["quota", "account", "credential", "key_group", "model", "routing", "probe"]}, "payload": {"type": "object"}}, "description": "The command payload is specific to the selected facet."},
+          "target_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "target_host": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "target_user": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "target_router_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "expected_revision": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "status": {"$ref": "#/components/schemas/OperationStatus"},
+          "receipt": {"anyOf": [{},{"type": "null"}]},
+          "error": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ProviderPanelSettings": {
+        "type": "object",
+        "required": ["refresh_interval_secs", "mask_emails", "forecast_horizon_hours", "drain_lookback_hours", "account_sort", "notify_limit_hit", "notify_limit_reset", "notify_account_switch", "notify_proxy_crash"],
+        "properties": {
+          "refresh_interval_secs": {"type": "integer", "minimum": 0},
+          "mask_emails": {"type": "boolean"},
+          "forecast_horizon_hours": {"type": "integer", "minimum": 0},
+          "drain_lookback_hours": {"type": "integer", "minimum": 0},
+          "account_sort": {"$ref": "#/components/schemas/AccountSortOrder"},
+          "notify_limit_hit": {"type": "boolean"},
+          "notify_limit_reset": {"type": "boolean"},
+          "notify_account_switch": {"type": "boolean"},
+          "notify_proxy_crash": {"type": "boolean"},
+          "solar_zip_or_tz": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "tray_slots": {"type": "array", "items": {"$ref": "#/components/schemas/TrayMetricSlot"}}
+        }
+      },
+      "ProviderQuotaReport": {
+        "type": "object",
+        "required": ["provider", "accounts", "pools", "samples", "past_windows", "forecasts", "as_of"],
+        "properties": {
+          "provider": {"$ref": "#/components/schemas/ProviderDescriptor"},
+          "accounts": {"type": "array", "items": {"$ref": "#/components/schemas/ModelAccount"}},
+          "pools": {"type": "array", "items": {"$ref": "#/components/schemas/PoolWindowSummary"}},
+          "samples": {"type": "array", "items": {"$ref": "#/components/schemas/QuotaSample"}},
+          "history_truncated": {"type": "boolean"},
+          "past_windows": {"type": "array", "items": {"$ref": "#/components/schemas/PastWindowSummary"}},
+          "forecasts": {"type": "array", "items": {"$ref": "#/components/schemas/QuotaForecast"}},
+          "as_of": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ProviderSummary": {
+        "type": "object",
+        "required": ["descriptor", "account_count", "enabled_accounts", "pools", "accounts"],
+        "properties": {
+          "descriptor": {"$ref": "#/components/schemas/ProviderDescriptor"},
+          "account_count": {"type": "integer", "minimum": 0},
+          "enabled_accounts": {"type": "integer", "minimum": 0},
+          "active_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "preferred_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_preferred_by_lane": {"type": "object", "additionalProperties": {"type": "string"}},
+          "applied_preferred_by_lane": {"type": "object", "additionalProperties": {"type": "string"}},
+          "last_used_by_lane": {"type": "object", "additionalProperties": {"type": "string"}},
+          "next_pick_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "pools": {"type": "array", "items": {"$ref": "#/components/schemas/PoolWindowSummary"}},
+          "accounts": {"type": "array", "items": {"$ref": "#/components/schemas/ModelAccount"}},
+          "routed_account_ids": {"anyOf": [{"type": "array", "items": {"type": "string"}, "uniqueItems": true},{"type": "null"}]}
+        }
+      },
+      "ProxyLockout": {
+        "type": "object",
+        "required": ["id", "tool_name", "reason", "locked_at"],
+        "properties": {
+          "id": {"type": "string"},
+          "tool_name": {"type": "string"},
+          "reason": {"type": "string"},
+          "locked_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ProxyLogEntry": {
+        "type": "object",
+        "required": ["at", "stream", "level", "message"],
+        "properties": {
+          "at": {"type": "string", "format": "date-time"},
+          "stream": {"type": "string"},
+          "level": {"type": "string"},
+          "message": {"type": "string"}
+        }
+      },
+      "ProxyRuntimeStatus": {
+        "type": "object",
+        "required": ["router_id", "running", "lan_bind", "auto_start", "debug_logs", "crash_restarts", "updated_at"],
+        "properties": {
+          "router_id": {"type": "string"},
+          "running": {"type": "boolean"},
+          "endpoint": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "port": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "lan_bind": {"type": "boolean"},
+          "auto_start": {"type": "boolean"},
+          "debug_logs": {"type": "boolean"},
+          "build_version": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "client_key_hint": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "shared_profile_owner": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "crash_restarts": {"type": "integer", "minimum": 0},
+          "last_error": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "QuotaForecast": {
+        "type": "object",
+        "required": ["window_key", "drain_pct_per_hour", "resets_before_exhaustion", "lookback_hours", "horizon_hours", "points", "is_estimate"],
+        "properties": {
+          "window_key": {"type": "string"},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "scope_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "scope_key": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "drain_pct_per_hour": {"type": "number"},
+          "projected_exhaustion_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "resets_before_exhaustion": {"type": "boolean"},
+          "projected_reset_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "projected_remaining_at_reset": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "lookback_hours": {"type": "integer", "minimum": 0},
+          "horizon_hours": {"type": "integer", "minimum": 0},
+          "points": {"type": "array", "items": {"$ref": "#/components/schemas/ForecastPoint"}},
+          "is_estimate": {"type": "boolean"}
+        }
+      },
+      "QuotaObservationState": {"type": "string", "enum": ["measured", "stale_last_good", "unavailable", "never_observed", "unsupported", "probe_failed"]},
+      "QuotaSample": {
+        "type": "object",
+        "required": ["id", "provider_id", "account_id", "window_key", "label", "kind", "unit", "cadence", "status", "observation_state", "observed_at", "recorded_at", "stale"],
+        "properties": {
+          "id": {"type": "integer"},
+          "provider_id": {"type": "string"},
+          "account_id": {"type": "string"},
+          "window_key": {"type": "string"},
+          "scope_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "label": {"type": "string"},
+          "kind": {"$ref": "#/components/schemas/QuotaWindowKind"},
+          "unit": {"$ref": "#/components/schemas/QuotaUnit"},
+          "used_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "remaining_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "used_amount": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "limit_amount": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "resets_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "window_duration_mins": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "cadence": {"$ref": "#/components/schemas/ResetCadence"},
+          "status": {"$ref": "#/components/schemas/QuotaStatus"},
+          "observation_state": {"$ref": "#/components/schemas/QuotaObservationState"},
+          "observed_at": {"type": "string", "format": "date-time"},
+          "recorded_at": {"type": "string", "format": "date-time"},
+          "stale": {"type": "boolean"},
+          "error_reason": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "QuotaSampleIn": {
+        "type": "object",
+        "required": ["account_id", "window", "observed_at"],
+        "properties": {
+          "account_id": {"type": "string"},
+          "window": {"$ref": "#/components/schemas/QuotaWindow"},
+          "observed_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "QuotaStatus": {"type": "string", "enum": ["allowed", "warning", "rejected", "unknown"]},
+      "QuotaUnit": {"type": "string", "enum": ["percent", "credits", "currency", "requests", "tokens"]},
+      "QuotaWindow": {
+        "type": "object",
+        "required": ["window_key", "label"],
+        "properties": {
+          "window_key": {"type": "string"},
+          "label": {"type": "string"},
+          "kind": {"$ref": "#/components/schemas/QuotaWindowKind"},
+          "unit": {"$ref": "#/components/schemas/QuotaUnit"},
+          "used_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "remaining_percent": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "used_amount": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "limit_amount": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "currency": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "resets_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "window_duration_mins": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "cadence": {"$ref": "#/components/schemas/ResetCadence"},
+          "scope_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "status": {"$ref": "#/components/schemas/QuotaStatus"},
+          "observation_state": {"$ref": "#/components/schemas/QuotaObservationState"},
+          "observed_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "stale": {"type": "boolean"},
+          "error_reason": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "QuotaWindowKind": {"type": "string", "enum": ["session", "weekly", "monthly", "daily", "model_scoped", "spend", "custom"]},
+      "ReplayIn": {
+        "type": "object",
+        "properties": {
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "model_override": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "effort_override": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "RequestDetail": {
+        "type": "object",
+        "required": ["exchange", "attempts", "capture_available"],
+        "properties": {
+          "exchange": {"$ref": "#/components/schemas/RequestRow"},
+          "attempts": {"type": "array", "items": {"$ref": "#/components/schemas/AttemptDetail"}},
+          "capture_available": {"type": "boolean"},
+          "capture_gap_reason": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "RequestIdentityMode": {"type": "string", "enum": ["api", "auto_client"]},
+      "RequestPage": {
+        "type": "object",
+        "required": ["items", "total_matched"],
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/RequestRow"}},
+          "next_cursor": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "total_matched": {"type": "integer", "minimum": 0}
+        }
+      },
+      "RequestRow": {
+        "type": "object",
+        "required": ["id", "source_exchange_id", "source", "purpose", "provider_id", "client", "requested_model", "effective_model", "outcome", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "thinking_tokens", "attempt_count", "capture_state", "occurred_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "source_exchange_id": {"type": "string"},
+          "source": {"$ref": "#/components/schemas/ActivitySource"},
+          "purpose": {"$ref": "#/components/schemas/ActivityPurpose"},
+          "provider_id": {"type": "string"},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "client": {"type": "string"},
+          "transport": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "session_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_model": {"type": "string"},
+          "effective_model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "outcome": {"type": "string"},
+          "status_code": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "error_message": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "latency_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "ttft_ms": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "input_tokens": {"type": "integer"},
+          "output_tokens": {"type": "integer"},
+          "cache_read_tokens": {"type": "integer"},
+          "cache_write_tokens": {"type": "integer"},
+          "thinking_tokens": {"type": "integer"},
+          "api_equivalent_cost_usd": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "moved_from_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "attempt_count": {"type": "integer", "minimum": 0},
+          "capture_state": {"$ref": "#/components/schemas/CaptureState"},
+          "occurred_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "ResetCadence": {"type": "string", "enum": ["fixed", "rolling_on_use", "unknown"]},
+      "ResetGrant": {
+        "type": "object",
+        "required": ["grant_id", "available_count", "applicable", "checked_at"],
+        "properties": {
+          "grant_id": {"type": "string"},
+          "available_count": {"type": "integer", "minimum": 0},
+          "applicable": {"type": "boolean"},
+          "checked_at": {"type": "string", "format": "date-time"},
+          "expires_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "scope": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "cleared_windows": {"type": "array", "items": {"type": "string"}},
+          "weekly_credit_back": {"type": "boolean"},
+          "unavailable_reason": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "RhythmBucket": {
+        "type": "object",
+        "required": ["hour", "requests", "tokens", "api_equivalent_cost_usd"],
+        "properties": {
+          "hour": {"type": "integer", "minimum": 0},
+          "requests": {"type": "integer", "minimum": 0},
+          "failures": {"type": "integer", "minimum": 0},
+          "tokens": {"type": "integer", "minimum": 0},
+          "input_tokens": {"type": "integer", "minimum": 0},
+          "cache_read_tokens": {"type": "integer", "minimum": 0},
+          "cache_hit_rate": {"type": "number"},
+          "api_equivalent_cost_usd": {"type": "number"}
+        }
+      },
+      "RollingScopeStatus": {
+        "type": "object",
+        "required": ["enabled", "touch_in_flight"],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "resets_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "first_untouched_seen_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "touch_in_flight": {"type": "boolean"},
+          "last_started_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "backoff_until": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]}
+        }
+      },
+      "RollingTouchMode": {"type": "string", "enum": ["opportunistic", "live_only", "synthetic"]},
+      "RollingWindowStarterConfig": {
+        "type": "object",
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "provider_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "model_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "stagger_mins": {"type": "integer", "minimum": 0},
+          "active_hours_start": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "active_hours_end": {"anyOf": [{"type": "integer", "minimum": 0},{"type": "null"}]},
+          "mode": {"$ref": "#/components/schemas/RollingTouchMode"},
+          "lanes": {"type": "array", "items": {"type": "string"}},
+          "scopes": {"type": "array", "items": {"type": "string"}},
+          "scope_models": {"type": "object", "additionalProperties": {"type": "string"}},
+          "opportunistic_grace_mins": {"type": "integer", "minimum": 0},
+          "failure_backoff_mins": {"type": "integer", "minimum": 0},
+          "touch_higher_tiers": {"type": "boolean"},
+          "max_live_touch_body_bytes": {"type": "integer", "minimum": 0}
+        }
+      },
+      "RollingWindowStatus": {
+        "type": "object",
+        "required": ["enabled"],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "active_window_started_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "next_scheduled_start_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_started_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_error": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "scopes": {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/RollingScopeStatus"}}
+        }
+      },
+      "RouteStrategy": {"type": "string", "enum": ["tier_ascending", "capacity_balanced", "soonest_reset", "fill_first", "round_robin", "weighted_round_robin"]},
+      "RoutingPolicy": {
+        "type": "object",
+        "properties": {
+          "strategy": {"$ref": "#/components/schemas/RouteStrategy"},
+          "api_key_order": {"$ref": "#/components/schemas/ApiKeyOrder"},
+          "session_affinity_secs": {"type": "integer", "minimum": 0},
+          "preferred_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_preferred_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "requested_preferred_by_lane": {"type": "object", "additionalProperties": {"type": "string"}},
+          "applied_preferred_by_lane": {"type": "object", "additionalProperties": {"type": "string"}},
+          "last_used_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "last_used_at": {"anyOf": [{"type": "string", "format": "date-time"},{"type": "null"}]},
+          "last_used_by_lane": {"type": "object", "additionalProperties": {"type": "string"}},
+          "last_used_at_by_lane": {"type": "object", "additionalProperties": {"type": "string", "format": "date-time"}},
+          "failover_cooldown_secs": {"type": "integer", "minimum": 0},
+          "switch_on_server_error": {"type": "boolean"},
+          "near_reset_wait_secs": {"type": "integer", "minimum": 0},
+          "first_byte_timeout_secs": {"type": "integer", "minimum": 0}
+        }
+      },
+      "RoutingView": {
+        "type": "object",
+        "required": ["provider_id", "revision", "policy", "clients", "lockouts", "recent_logs", "rolling_starter"],
+        "properties": {
+          "provider_id": {"type": "string"},
+          "router_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "revision": {"type": "integer"},
+          "cas_revision": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "runtime": {"anyOf": [{"$ref": "#/components/schemas/ProxyRuntimeStatus"},{"type": "null"}]},
+          "policy": {"$ref": "#/components/schemas/RoutingPolicy"},
+          "clients": {"type": "array", "items": {"$ref": "#/components/schemas/ClientWiringStatus"}},
+          "lockouts": {"type": "array", "items": {"$ref": "#/components/schemas/ProxyLockout"}},
+          "recent_logs": {"type": "array", "items": {"$ref": "#/components/schemas/ProxyLogEntry"}},
+          "rolling_starter": {"$ref": "#/components/schemas/RollingWindowStarterConfig"},
+          "provenance_version": {"type": "integer", "minimum": 0},
+          "revision_observed": {"type": "boolean"},
+          "policy_revision": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "rolling_starter_revision": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "preferences_revision": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "preferences_observed": {"type": "boolean"},
+          "observed_policy_fields": {"anyOf": [{"type": "array", "items": {"$ref": "#/components/schemas/ObservedPolicyField"}, "uniqueItems": true},{"type": "null"}]},
+          "unresolvable_policy_fields": {"type": "array", "items": {"$ref": "#/components/schemas/ObservedPolicyField"}, "uniqueItems": true},
+          "rolling_starter_observed": {"type": "boolean"}
+        }
+      },
+      "SessionTraceSummary": {
+        "type": "object",
+        "required": ["session_id", "root_session_id", "client", "provider_id", "primary_model", "node_count", "exchange_count", "failure_count", "own_cost_usd", "subtotal_cost_usd", "own_tokens", "subtotal_tokens", "has_unobserved_parent", "has_parent_conflict", "has_cycle", "started_at", "last_activity_at"],
+        "properties": {
+          "session_id": {"type": "string"},
+          "root_session_id": {"type": "string"},
+          "client": {"type": "string"},
+          "provider_id": {"type": "string"},
+          "primary_model": {"type": "string"},
+          "effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "node_count": {"type": "integer", "minimum": 0},
+          "exchange_count": {"type": "integer", "minimum": 0},
+          "failure_count": {"type": "integer", "minimum": 0},
+          "own_cost_usd": {"type": "number"},
+          "subtotal_cost_usd": {"type": "number"},
+          "own_tokens": {"type": "integer", "minimum": 0},
+          "subtotal_tokens": {"type": "integer", "minimum": 0},
+          "has_unobserved_parent": {"type": "boolean"},
+          "has_parent_conflict": {"type": "boolean"},
+          "has_cycle": {"type": "boolean"},
+          "started_at": {"type": "string", "format": "date-time"},
+          "last_activity_at": {"type": "string", "format": "date-time"}
+        }
+      },
+      "SubmitOperationIn": {
+        "type": "object",
+        "required": ["idempotency_key", "command"],
+        "properties": {
+          "idempotency_key": {"type": "string"},
+          "expected_revision": {"anyOf": [{"type": "integer"},{"type": "null"}]},
+          "target_router_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "target_account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "target_host": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "target_user": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "command": {"type": "object", "required": ["facet", "payload"], "properties": {"facet": {"enum": ["quota", "account", "credential", "key_group", "model", "routing", "probe"]}, "payload": {"type": "object"}}, "description": "The command payload is specific to the selected facet."}
+        }
+      },
+      "ThinkingAlternative": {
+        "type": "object",
+        "required": ["label", "target_model", "estimated_cost_usd", "estimated_savings_usd", "estimated_savings_pct", "is_estimate"],
+        "properties": {
+          "label": {"type": "string"},
+          "target_model": {"type": "string"},
+          "target_effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "estimated_cost_usd": {"type": "number"},
+          "estimated_savings_usd": {"type": "number"},
+          "estimated_savings_pct": {"type": "number"},
+          "is_estimate": {"type": "boolean"}
+        }
+      },
+      "ThinkingBucket": {
+        "type": "object",
+        "required": ["label", "turns", "thinking_tokens", "output_tokens", "estimated_thinking_cost_usd"],
+        "properties": {
+          "label": {"type": "string"},
+          "turns": {"type": "integer", "minimum": 0},
+          "thinking_tokens": {"type": "integer", "minimum": 0},
+          "output_tokens": {"type": "integer", "minimum": 0},
+          "estimated_thinking_cost_usd": {"type": "number"}
+        }
+      },
+      "ThinkingReport": {
+        "type": "object",
+        "required": ["verdict", "total_turns", "thinking_tokens", "thinking_cost_usd", "buckets", "kinds", "alternatives", "method_note", "test_runs", "board_tiles"],
+        "properties": {
+          "selected_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "selected_effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "verdict": {"type": "string"},
+          "total_turns": {"type": "integer", "minimum": 0},
+          "thinking_tokens": {"type": "integer", "minimum": 0},
+          "thinking_cost_usd": {"type": "number"},
+          "buckets": {"type": "array", "items": {"$ref": "#/components/schemas/ThinkingBucket"}},
+          "kinds": {"type": "array", "items": {"$ref": "#/components/schemas/ThinkingBucket"}},
+          "alternatives": {"type": "array", "items": {"$ref": "#/components/schemas/ThinkingAlternative"}},
+          "method_note": {"type": "string"},
+          "test_runs": {"type": "array", "items": {"$ref": "#/components/schemas/ThinkingTestRun"}},
+          "board_tiles": {"type": "array", "items": {"$ref": "#/components/schemas/BoardTile"}}
+        }
+      },
+      "ThinkingTestRun": {
+        "type": "object",
+        "required": ["id", "baseline_model", "baseline_effort", "compare_model", "sampled_turns", "ran_at", "status"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "baseline_model": {"type": "string"},
+          "baseline_effort": {"type": "string"},
+          "compare_model": {"type": "string"},
+          "compare_effort": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "sampled_turns": {"type": "integer", "minimum": 0},
+          "judge_model": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "equivalence_rate": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "measured_cost_delta_pct": {"anyOf": [{"type": "number"},{"type": "null"}]},
+          "ran_at": {"type": "string", "format": "date-time"},
+          "status": {"type": "string"}
+        }
+      },
+      "TotalsBucket": {
+        "type": "object",
+        "required": ["period", "requests", "failures", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "thinking_tokens", "api_equivalent_cost_usd", "unpriced_requests", "includes_retained_aggregates"],
+        "properties": {
+          "period": {"type": "string"},
+          "requests": {"type": "integer", "minimum": 0},
+          "failures": {"type": "integer", "minimum": 0},
+          "input_tokens": {"type": "integer", "minimum": 0},
+          "output_tokens": {"type": "integer", "minimum": 0},
+          "cache_read_tokens": {"type": "integer", "minimum": 0},
+          "cache_write_tokens": {"type": "integer", "minimum": 0},
+          "cache_hit_rate": {"type": "number"},
+          "thinking_tokens": {"type": "integer", "minimum": 0},
+          "api_equivalent_cost_usd": {"type": "number"},
+          "unpriced_requests": {"type": "integer", "minimum": 0},
+          "includes_retained_aggregates": {"type": "boolean"}
+        }
+      },
+      "TotalsGranularity": {"type": "string", "enum": ["hour", "day", "week", "month"]},
+      "TotalsReport": {
+        "type": "object",
+        "required": ["granularity", "buckets", "grand_total"],
+        "properties": {
+          "granularity": {"$ref": "#/components/schemas/TotalsGranularity"},
+          "buckets": {"type": "array", "items": {"$ref": "#/components/schemas/TotalsBucket"}},
+          "grand_total": {"$ref": "#/components/schemas/TotalsBucket"}
+        }
+      },
+      "TraceDetail": {
+        "type": "object",
+        "required": ["summary", "nodes", "edges"],
+        "properties": {
+          "summary": {"$ref": "#/components/schemas/SessionTraceSummary"},
+          "nodes": {"type": "array", "items": {"$ref": "#/components/schemas/TraceNode"}},
+          "edges": {"type": "array", "items": {"$ref": "#/components/schemas/TraceEdge"}}
+        }
+      },
+      "TraceEdge": {
+        "type": "object",
+        "required": ["child_session_id", "parent_session_id", "kind", "observed_parent", "conflict", "cycle"],
+        "properties": {
+          "child_session_id": {"type": "string"},
+          "parent_session_id": {"type": "string"},
+          "kind": {"$ref": "#/components/schemas/TraceEdgeKind"},
+          "observed_parent": {"type": "boolean"},
+          "conflict": {"type": "boolean"},
+          "cycle": {"type": "boolean"}
+        }
+      },
+      "TraceEdgeKind": {"type": "string", "enum": ["subagent", "fork", "compaction"]},
+      "TraceNode": {
+        "type": "object",
+        "required": ["session_id", "depth", "own_requests", "own_failures", "own_tokens", "own_cost_usd", "known_subtotal_cost_usd", "unpriced_requests", "accounts_used", "moves", "exchanges"],
+        "properties": {
+          "session_id": {"type": "string"},
+          "parent_session_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "edge_kind": {"anyOf": [{"$ref": "#/components/schemas/TraceEdgeKind"},{"type": "null"}]},
+          "depth": {"type": "integer", "minimum": 0},
+          "own_requests": {"type": "integer", "minimum": 0},
+          "own_failures": {"type": "integer", "minimum": 0},
+          "own_tokens": {"type": "integer", "minimum": 0},
+          "own_cost_usd": {"type": "number"},
+          "known_subtotal_cost_usd": {"type": "number"},
+          "unpriced_requests": {"type": "integer", "minimum": 0},
+          "accounts_used": {"type": "array", "items": {"type": "string"}},
+          "moves": {"type": "array", "items": {"type": "array", "prefixItems": [{"type": "string"},{"type": "string"}], "items": false, "minItems": 2, "maxItems": 2}},
+          "exchanges": {"type": "array", "items": {"$ref": "#/components/schemas/RequestRow"}}
+        }
+      },
+      "TracePage": {
+        "type": "object",
+        "required": ["items", "unassigned_exchanges"],
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/SessionTraceSummary"}},
+          "unassigned_exchanges": {"type": "integer", "minimum": 0},
+          "next_cursor": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
+      "TrayMetricSlot": {
+        "type": "object",
+        "required": ["id", "provider_id", "window_key", "show_remaining", "warn_threshold_pct", "critical_threshold_pct", "shape"],
+        "properties": {
+          "id": {"type": "string"},
+          "provider_id": {"type": "string"},
+          "account_id": {"anyOf": [{"type": "string"},{"type": "null"}]},
+          "window_key": {"type": "string"},
+          "show_remaining": {"type": "boolean"},
+          "warn_threshold_pct": {"type": "number"},
+          "critical_threshold_pct": {"type": "number"},
+          "shape": {"type": "string"},
+          "accent_color": {"anyOf": [{"type": "string"},{"type": "null"}]}
+        }
+      },
       "Account": {
         "description": "See hub_contracts::Account",
         "type": "object"
@@ -80,8 +1733,20 @@
         "type": "object"
       },
       "ContentItem": {
-        "description": "See hub_contracts::ContentItem",
-        "type": "object"
+        "type": "object",
+        "required": ["id", "persona_id", "title", "brief", "state", "created_at", "updated_at"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "persona_id": {"type": "string", "format": "uuid"},
+          "news_item_id": {"type": ["string", "null"], "format": "uuid"},
+          "title": {"type": "string"},
+          "brief": {"$ref": "#/components/schemas/Brief"},
+          "state": {"enum": ["idea", "brief", "producing", "selecting", "review", "approved", "scheduled", "published", "archived"]},
+          "paperclip_issue_id": {"type": ["string", "null"]},
+          "paperclip_issue_url": {"type": ["string", "null"]},
+          "created_at": {"type": "string", "format": "date-time"},
+          "updated_at": {"type": "string", "format": "date-time"}
+        }
       },
       "CreateBriefIn": {
         "description": "See hub_contracts::CreateBriefIn",
@@ -199,8 +1864,21 @@
         "type": "object"
       },
       "Relationship": {
-        "description": "See hub_contracts::Relationship",
-        "type": "object"
+        "type": "object",
+        "required": ["id", "account_id", "external_thread_id", "counterpart", "owner", "owner_epoch"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "account_id": {"type": "string"},
+          "external_thread_id": {"type": "string"},
+          "counterpart": {"type": "string"},
+          "owner": {"enum": ["agent", "human"]},
+          "owner_user": {"type": ["string", "null"]},
+          "owner_epoch": {"type": "integer"},
+          "follow_up_at": {"type": ["string", "null"], "format": "date-time"},
+          "last_inbound_at": {"type": ["string", "null"], "format": "date-time"},
+          "content_item_id": {"type": ["string", "null"], "format": "uuid"},
+          "permalink": {"type": ["string", "null"]}
+        }
       },
       "RelationshipDetail": {
         "description": "See hub_contracts::RelationshipDetail",
@@ -306,7 +1984,854 @@
     "version": "v1"
   },
   "openapi": "3.1.0",
+  "tags": [
+    {"name": "providers"},
+    {"name": "activity"},
+    {"name": "mail"},
+    {"name": "calendar"},
+    {"name": "postiz"}
+  ],
   "paths": {
+    "/v1/providers": {
+      "get": {
+        "operationId": "list_providers",
+        "tags": ["providers"],
+        "summary": "List model providers",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ProviderSummary"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/settings": {
+      "get": {
+        "operationId": "get_settings",
+        "tags": ["providers"],
+        "summary": "Read provider panel settings",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderPanelSettings"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      },
+      "put": {
+        "operationId": "set_settings",
+        "tags": ["providers"],
+        "summary": "Update provider panel settings",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderPanelSettings"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderPanelSettings"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/operations/claim": {
+      "post": {
+        "operationId": "provider_operations_claim",
+        "tags": ["providers"],
+        "summary": "Claim pending provider operations for a collector target",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimOperationsIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ProviderOperation"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/operations/{op_id}": {
+      "get": {
+        "operationId": "provider_operation",
+        "tags": ["providers"],
+        "summary": "Read a provider operation and its receipt",
+        "parameters": [
+          {"name": "op_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderOperation"}}}},
+          "403": {"description": "Requires Operator or Collector privileges", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}},
+          "404": {"description": "Provider operation not found", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/operations/{op_id}/receipt": {
+      "post": {
+        "operationId": "report_operation_receipt",
+        "tags": ["providers"],
+        "summary": "Record a provider operation receipt",
+        "parameters": [
+          {"name": "op_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OperationReceiptIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderOperation"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}": {
+      "get": {
+        "operationId": "get_provider",
+        "tags": ["providers"],
+        "summary": "Read a model provider summary",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderSummary"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/accounts": {
+      "get": {
+        "operationId": "provider_accounts",
+        "tags": ["providers"],
+        "summary": "List accounts for a model provider",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ModelAccount"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/quota": {
+      "get": {
+        "operationId": "quota_report",
+        "tags": ["providers"],
+        "summary": "Read provider quota, pool capacity, and sample history",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "window_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "range_hours", "in": "query", "description": "Historical quota range in hours.", "schema": {"type": "integer", "minimum": 0}},
+          {"name": "lookback_hours", "in": "query", "description": "Drain-rate lookback in hours.", "schema": {"type": "integer", "minimum": 0}},
+          {"name": "horizon_hours", "in": "query", "description": "Forecast horizon in hours.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderQuotaReport"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/models": {
+      "get": {
+        "operationId": "provider_models",
+        "tags": ["providers"],
+        "summary": "List discovered models for a provider",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/DiscoveredModel"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/key-groups": {
+      "get": {
+        "operationId": "provider_key_groups",
+        "tags": ["providers"],
+        "summary": "List credential groups for a provider",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/KeyGroup"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/routing": {
+      "get": {
+        "operationId": "provider_routing",
+        "tags": ["providers"],
+        "summary": "Read provider routing configuration and status",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RoutingView"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/logs": {
+      "get": {
+        "operationId": "provider_logs",
+        "tags": ["providers"],
+        "summary": "List recent provider proxy log entries",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ProxyLogEntry"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/operations": {
+      "post": {
+        "operationId": "submit_operation",
+        "tags": ["providers"],
+        "summary": "Submit an idempotent provider operation",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SubmitOperationIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProviderOperation"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/providers/{id}/observations": {
+      "post": {
+        "operationId": "ingest_observations",
+        "tags": ["providers"],
+        "summary": "Ingest observations for a provider",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ObservationBatch"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ObservationAck"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/ingest": {
+      "post": {
+        "operationId": "ingest_activity",
+        "tags": ["activity"],
+        "summary": "Ingest model activity in a batch",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ActivityIngestBatch"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ActivityIngestAck"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/overview": {
+      "get": {
+        "operationId": "activity_overview",
+        "tags": ["activity"],
+        "summary": "Summarize model activity for a filtered time range",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Opaque continuation from the preceding response.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ActivityOverview"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/compare": {
+      "get": {
+        "operationId": "activity_compare",
+        "tags": ["activity"],
+        "summary": "Compare model activity across breakdowns",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Opaque continuation from the preceding response.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CompareReport"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/requests": {
+      "get": {
+        "operationId": "activity_requests",
+        "tags": ["activity"],
+        "summary": "List model requests with cursor pagination",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Opaque continuation from the preceding response.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RequestPage"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/requests/{id}": {
+      "get": {
+        "operationId": "activity_request_detail",
+        "tags": ["activity"],
+        "summary": "Read a model request and its metadata",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RequestDetail"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/requests/{id}/capture": {
+      "get": {
+        "operationId": "activity_request_capture",
+        "tags": ["activity"],
+        "summary": "Read the captured body for a model request",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CapturedBodyView"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/traces": {
+      "get": {
+        "operationId": "activity_traces",
+        "tags": ["activity"],
+        "summary": "List model session traces",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Optional request cursor to restrict the events used to build traces. Trace results do not return a continuation.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TracePage"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/traces/{session_id}": {
+      "get": {
+        "operationId": "activity_trace_detail",
+        "tags": ["activity"],
+        "summary": "Read a model session trace",
+        "parameters": [
+          {"name": "session_id", "in": "path", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TraceDetail"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/drift": {
+      "get": {
+        "operationId": "activity_drift",
+        "tags": ["activity"],
+        "summary": "Compare activity against a baseline",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Opaque continuation from the preceding response.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DriftReport"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/totals": {
+      "get": {
+        "operationId": "activity_totals",
+        "tags": ["activity"],
+        "summary": "Aggregate model activity into time buckets",
+        "parameters": [
+          {"name": "granularity", "in": "query", "description": "Time bucket size.", "schema": {"$ref": "#/components/schemas/TotalsGranularity"}},
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Opaque continuation from the preceding response.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/TotalsReport"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/thinking": {
+      "get": {
+        "operationId": "activity_thinking",
+        "tags": ["activity"],
+        "summary": "Summarize model reasoning activity",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "tz_offset_mins", "in": "query", "description": "Time-zone offset in minutes.", "schema": {"type": "integer"}},
+          {"name": "source", "in": "query", "schema": {"$ref": "#/components/schemas/ActivitySource"}},
+          {"name": "client", "in": "query", "schema": {"type": "string"}},
+          {"name": "provider_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "account_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "model", "in": "query", "schema": {"type": "string"}},
+          {"name": "effort", "in": "query", "schema": {"type": "string"}},
+          {"name": "outcome", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "baseline_key", "in": "query", "schema": {"type": "string"}},
+          {"name": "cursor", "in": "query", "description": "Opaque continuation from the preceding response.", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "description": "Maximum number of rows to return.", "schema": {"type": "integer", "minimum": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ThinkingReport"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/evals": {
+      "get": {
+        "operationId": "list_evals",
+        "tags": ["activity"],
+        "summary": "List evaluation cases",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/EvalCase"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      },
+      "post": {
+        "operationId": "create_eval",
+        "tags": ["activity"],
+        "summary": "Create an evaluation case",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalCaseIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalCase"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/evals/export": {
+      "get": {
+        "operationId": "export_evals",
+        "tags": ["activity"],
+        "summary": "Export evaluation cases and optionally their captured bodies",
+        "parameters": [
+          {"name": "include_bodies", "in": "query", "description": "Include captured bodies in the export.", "schema": {"type": "boolean"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalExportBundle"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/evals/import": {
+      "post": {
+        "operationId": "import_evals",
+        "tags": ["activity"],
+        "summary": "Import evaluation cases from a bundle",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalExportBundle"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/EvalCase"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/evals/{id}": {
+      "put": {
+        "operationId": "update_eval",
+        "tags": ["activity"],
+        "summary": "Update an evaluation case",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalCaseIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalCase"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      },
+      "delete": {
+        "operationId": "delete_eval",
+        "tags": ["activity"],
+        "summary": "Delete an evaluation case",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "object", "required": ["deleted"], "properties": {"deleted": {"const": true}}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/evals/{id}/replay": {
+      "post": {
+        "operationId": "replay_eval",
+        "tags": ["activity"],
+        "summary": "Replay an evaluation case",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReplayIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/EvalReplayResult"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/capture-policy": {
+      "get": {
+        "operationId": "get_capture_policy",
+        "tags": ["activity"],
+        "summary": "Read activity body capture policy",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CapturePolicy"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      },
+      "put": {
+        "operationId": "set_capture_policy",
+        "tags": ["activity"],
+        "summary": "Update activity body capture policy",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CapturePolicy"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CapturePolicy"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/clear": {
+      "post": {
+        "operationId": "clear_data",
+        "tags": ["activity"],
+        "summary": "Clear the selected provider or activity data",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClearDataIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClearDataOut"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/exports/diagnostic-preview": {
+      "post": {
+        "operationId": "preview_diagnostic_bundle",
+        "tags": ["activity"],
+        "summary": "Preview the contents of an activity diagnostic bundle",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DiagnosticBundlePreviewIn"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DiagnosticBundlePreview"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/exports/portable-archive": {
+      "post": {
+        "operationId": "export_portable_archive",
+        "tags": ["activity"],
+        "summary": "Export a portable activity archive",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PortableArchiveRequest"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PortableArchiveExport"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/activity/sinks/clickhouse": {
+      "get": {
+        "operationId": "get_clickhouse",
+        "tags": ["activity"],
+        "summary": "Read ClickHouse sink status",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClickHouseStatus"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      },
+      "put": {
+        "operationId": "set_clickhouse",
+        "tags": ["activity"],
+        "summary": "Set ClickHouse sink configuration",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClickHouseConfig"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClickHouseStatus"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/accounts": {
+      "get": {
+        "operationId": "mail_accounts",
+        "tags": ["mail"],
+        "summary": "List mail accounts visible to the caller",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/MailAccount"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/ingest": {
+      "post": {
+        "operationId": "mail_ingest",
+        "tags": ["mail"],
+        "summary": "Ingest a batch of mail messages",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"anyOf": [{"$ref": "#/components/schemas/MailIngestRequest"},{"$ref": "#/components/schemas/MailNamedIngestRequest"}]}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailIngestResult"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/sync": {
+      "post": {
+        "operationId": "mail_sync",
+        "tags": ["mail"],
+        "summary": "Sync mail accounts for the caller",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/MailAccount"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/messages": {
+      "get": {
+        "operationId": "mail_messages",
+        "tags": ["mail"],
+        "summary": "List or search mail visible to the caller",
+        "parameters": [
+          {"name": "account_id", "in": "query", "schema": {"type": "string", "format": "uuid"}},
+          {"name": "provider", "in": "query", "schema": {"type": "string"}},
+          {"name": "classification", "in": "query", "schema": {"type": "string"}},
+          {"name": "include_junk", "in": "query", "required": false, "description": "Include messages classified as junk.", "schema": {"type": "boolean", "default": false}},
+          {"name": "q", "in": "query", "description": "Search terms.", "schema": {"type": "string", "maxLength": 1024}},
+          {"name": "limit", "in": "query", "description": "Number of matching rows to return, clamped to 1–100.", "schema": {"type": "integer", "minimum": 0, "default": 50}},
+          {"name": "offset", "in": "query", "description": "Number of matching rows to skip.", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/MailMessageSummary"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/messages/{id}": {
+      "get": {
+        "operationId": "mail_message",
+        "tags": ["mail"],
+        "summary": "Read a visible mail message",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailMessageDetail"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/messages/{id}/triage": {
+      "post": {
+        "operationId": "mail_triage",
+        "tags": ["mail"],
+        "summary": "Set or clear a mail message triage override",
+        "parameters": [
+          {"name": "id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailTriageOverride"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailMessageDetail"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/bi/overview": {
+      "get": {
+        "operationId": "mail_bi_overview",
+        "tags": ["mail"],
+        "summary": "Summarize mail business signals",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailBiOverview"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/mail/bi/digests": {
+      "get": {
+        "operationId": "mail_bi_digests",
+        "tags": ["mail"],
+        "summary": "List saved mail business digests",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/MailBiDigest"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      },
+      "post": {
+        "operationId": "mail_bi_generate_digest",
+        "tags": ["mail"],
+        "summary": "Generate and save a mail business digest",
+        "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DigestRequest"}}}},
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MailBiDigest"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/calendar/sources": {
+      "get": {
+        "operationId": "calendar_sources",
+        "tags": ["calendar"],
+        "summary": "List calendar sources visible to the caller",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/CalendarSource"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/calendar/sync": {
+      "post": {
+        "operationId": "calendar_sync",
+        "tags": ["calendar"],
+        "summary": "Sync the caller’s calendar sources",
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/CalendarSource"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/calendar/events": {
+      "get": {
+        "operationId": "calendar_events",
+        "tags": ["calendar"],
+        "summary": "List calendar events in a required time range",
+        "parameters": [
+          {"name": "from", "in": "query", "required": true, "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "required": true, "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/CalendarEvent"}}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/calendar/agenda": {
+      "get": {
+        "operationId": "calendar_agenda",
+        "tags": ["calendar"],
+        "summary": "Read calendar events and occurrences in an agenda window",
+        "parameters": [
+          {"name": "from", "in": "query", "description": "Start of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "to", "in": "query", "description": "End of the time range.", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "days", "in": "query", "description": "Agenda window in days when to is omitted.", "schema": {"type": "integer", "minimum": 1, "maximum": 366, "default": 14}}
+        ],
+        "responses": {
+          "200": {"description": "Success", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CalendarAgendaResponse"}}}},
+          "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
     "/v1/projects": {
       "get": { "operationId": "projects", "responses": { "200": { "description": "Project list" } }, "security": [{ "bearer": [] }] },
       "post": { "operationId": "create_project", "responses": { "200": { "description": "Project" } }, "security": [{ "bearer": [] }] }
@@ -722,9 +3247,16 @@
     "/v1/content": {
       "get": {
         "operationId": "content_list",
+        "summary": "List content, newest update first",
+        "parameters": [
+          {"name": "limit", "in": "query", "description": "Page size; clamped to 1–200.", "schema": {"type": "integer", "minimum": 0, "default": 200}},
+          {"name": "cursor", "in": "query", "description": "Use this list's x-next-cursor value to continue.", "schema": {"type": "string"}}
+        ],
         "responses": {
           "200": {
-            "description": "see hub_contracts"
+            "headers": {"x-next-cursor": {"description": "Present only when another page exists. Pass it as cursor in the next request.", "schema": {"type": "string"}}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ContentItem"}}}},
+            "description": "Content in descending update time and UUID order"
           },
           "4XX": {
             "content": {
@@ -1513,11 +4045,13 @@
     "/v1/publisher/postiz/integrations": {
       "get": {
         "operationId": "postiz_integrations",
+        "tags": ["postiz"],
+        "summary": "List Postiz publishing channels",
         "parameters": [
           {"name": "refresh", "in": "query", "schema": {"type": "boolean", "default": false}}
         ],
         "responses": {
-          "200": {"description": "Postiz channels (Vec<PostizIntegration>)"},
+          "200": {"description": "Postiz publishing channels", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/PostizIntegration"}}}}},
           "403": {"description": "Requires Operator or Procedure"}
         },
         "security": [{"bearer": []}],
@@ -1527,6 +4061,8 @@
     "/v1/publisher/postiz/sync": {
       "post": {
         "operationId": "postiz_sync",
+        "tags": ["postiz"],
+        "summary": "Sync Postiz publishing channels and posts",
         "requestBody": {
           "required": false,
           "content": {"application/json": {"schema": {"type": "object", "properties": {
@@ -1535,7 +4071,7 @@
           }}}}
         },
         "responses": {
-          "200": {"description": "PostizSyncOut"},
+          "200": {"description": "Counts and date range for the sync", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PostizSyncOut"}}}},
           "422": {"description": "Invalid sync window"},
           "503": {"description": "Postiz is disabled or unavailable"}
         },
@@ -1546,13 +4082,15 @@
     "/v1/publisher/postiz/posts": {
       "get": {
         "operationId": "postiz_posts",
+        "tags": ["postiz"],
+        "summary": "List synced Postiz posts",
         "parameters": [
           {"name": "start_date", "in": "query", "schema": {"type": "string", "format": "date-time"}},
           {"name": "end_date", "in": "query", "schema": {"type": "string", "format": "date-time"}},
           {"name": "integration_id", "in": "query", "schema": {"type": "string"}}
         ],
         "responses": {
-          "200": {"description": "Synced posts (Vec<PostizPost>)"},
+          "200": {"description": "Synced posts", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/PostizPost"}}}}},
           "403": {"description": "Requires Operator or Procedure"}
         },
         "security": [{"bearer": []}],
@@ -1562,11 +4100,13 @@
     "/v1/publisher/postiz/integrations/{integration_id}/find-slot": {
       "get": {
         "operationId": "postiz_find_slot",
+        "tags": ["postiz"],
+        "summary": "Find a collision-checked Postiz publishing time",
         "parameters": [
           {"name": "integration_id", "in": "path", "required": true, "schema": {"type": "string"}}
         ],
         "responses": {
-          "200": {"description": "Collision-checked time (PostizSlotOut), not a reservation"},
+          "200": {"description": "Suggested time; does not reserve a slot", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PostizSlotOut"}}}},
           "403": {"description": "Requires Operator or Procedure"},
           "503": {"description": "Postiz is disabled or unavailable, or no slot could be found"}
         },
@@ -2485,8 +5025,14 @@
     "/v1/relationships": {
       "get": {
         "operationId": "relationships",
+        "summary": "List relationship threads, latest inbound activity first",
+        "parameters": [
+          {"name": "limit", "in": "query", "description": "Page size; clamped to 1–200.", "schema": {"type": "integer", "minimum": 0, "default": 200}},
+          {"name": "cursor", "in": "query", "description": "Use this list's x-next-cursor value to continue.", "schema": {"type": "string"}}
+        ],
         "responses": {
           "200": {
+            "headers": {"x-next-cursor": {"description": "Present only when another page exists. Pass it as cursor in the next request.", "schema": {"type": "string"}}},
             "content": {
               "application/json": {
                 "schema": {
@@ -2497,7 +5043,7 @@
                 }
               }
             },
-            "description": "Relationship[]"
+            "description": "Threads ordered by descending last inbound timestamp (nulls last), then descending UUID"
           },
           "4XX": {
             "content": {

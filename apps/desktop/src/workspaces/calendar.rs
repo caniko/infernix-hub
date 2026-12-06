@@ -160,7 +160,7 @@ fn PublishingSchedule(personal: Signal<bool>, personal_enabled: bool) -> Element
         let Some(content) = (store.content).cloned().data else { return };
         let client = index_client.clone();
         spawn(async move {
-            api::load_release_index(store, client, &content).await;
+            api::load_release_index(store, client, &content.items).await;
         });
     });
 
@@ -200,7 +200,7 @@ fn PublishingSchedule(personal: Signal<bool>, personal_enabled: bool) -> Element
                     schedule.set(Loaded::ready(items));
                     store.clear_release_index();
                     if let Some(content) = (store.content).cloned().data {
-                        api::load_release_index(store, client, &content).await;
+                        api::load_release_index(store, client, &content.items).await;
                     }
                 }
                 Err(error) => schedule.write().failed(error),

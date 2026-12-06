@@ -71,7 +71,12 @@ const ASSISTANT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(19
 pub fn RelationshipsView() -> Element {
     let store = use_context::<Store>();
     let client = use_context::<HubClient>();
-    let relationships = (store.relationships).cloned();
+    let page_client = client.clone();
+    let (page, controls) = super::use_list_paging(store.relationships, move |query| {
+        let client = page_client.clone();
+        async move { api::timed(client.relationships_page(&query)).await }
+    });
+    let relationships = page.cloned();
     let accounts = (store.accounts).cloned();
     let detail_load = (store.relationship_detail).cloned();
     let selected_id = (store.selected_relationship).cloned();
@@ -103,8 +108,8 @@ pub fn RelationshipsView() -> Element {
             .unwrap_or_default()
     });
     let visible = use_memo(move || {
-        let data = store.relationships.read();
-        let items = data.data.as_ref()?;
+        let data = page.read();
+        let items = &data.data.as_ref()?.items;
         let now = Utc::now();
         let preferred = filter().unwrap_or(Filter::NeedsYou);
         let threads = rows(items, preferred, now, &overdue.read());
@@ -339,7 +344,7 @@ pub fn RelationshipsView() -> Element {
     let now = Utc::now();
     let overdue_items = overdue.read();
     let previews = previews.read();
-    let none_at_all = relationships.data.as_ref().is_some_and(Vec::is_empty);
+    let none_at_all = relationships.data.as_ref().is_some_and(|page| page.items.is_empty());
     let channel = |relationship: &Relationship| {
         accounts
             .data
@@ -352,7 +357,7 @@ pub fn RelationshipsView() -> Element {
         aside { class: "context", aria_label: "Relationships",
             div { class: "context-head",
                 h2 { "Threads" }
-                span { class: "label-tech", "{relationships.data.as_ref().map(|v| v.len()).unwrap_or(0)}" }
+                span { class: "label-tech", "{relationships.data.as_ref().map_or(0, |page| page.items.len())}" }
             }
             div { class: "segmented", role: "group", aria_label: "Filter threads", style: "margin-bottom: 8px;",
                 button {
@@ -403,6 +408,7 @@ pub fn RelationshipsView() -> Element {
                     None => rsx! {},
                 }
             }
+            {controls}
         }
         main { class: "work",
             if let Some(error) = relationships.error.clone() {

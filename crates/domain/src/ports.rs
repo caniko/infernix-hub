@@ -402,13 +402,17 @@ pub trait Publisher: Send + Sync {
         self.lookup(&req.account_id, &req.idempotency_key).await
     }
 
-    /// Return one result per request, in input order.
-    async fn lookup_posts(&self, reqs: &[LookupRequest]) -> Vec<PortResult<Option<ProviderPost>>> {
-        let mut out = Vec::with_capacity(reqs.len());
-        for req in reqs {
-            out.push(self.lookup_post(req).await);
-        }
-        out
+    /// Partition lookups into independently deadline-bound remote reads.
+    /// Adapters may combine requests only when one remote read answers all of them.
+    fn lookup_reads<'a>(&'a self, requests: &'a [LookupRequest]) -> Vec<LookupRead<'a>> {
+        requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| LookupRead {
+                indices: vec![index],
+                fetch: Box::pin(async move { vec![self.lookup_post(request).await] }),
+            })
+            .collect()
     }
 
     async fn reply(&self, req: &ReplyRequest) -> PortResult<ProviderPost>;
@@ -421,6 +425,14 @@ pub struct LookupRequest {
     pub idempotency_key: String,
     pub provider_post_id: Option<String>,
     pub submitted_at: Option<DateTime<Utc>>,
+}
+
+type LookupOutcomes = Vec<PortResult<Option<ProviderPost>>>;
+
+/// One remote status read, returning outcomes in the order of its request indices.
+pub struct LookupRead<'a> {
+    pub indices: Vec<usize>,
+    pub fetch: std::pin::Pin<Box<dyn Future<Output = LookupOutcomes> + Send + 'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -452,7 +464,35 @@ pub trait PostizDataSource: Send + Sync {
     async fn find_slot(&self, integration_id: &str) -> PortResult<DateTime<Utc>>;
 }
 
+/// Run four independent items at a time without cancelling the rest on failure.
+pub async fn for_each_status<I, F, Fut>(items: I, read: F) -> crate::DResult<()>
+where
+    I: Iterator + Send,
+    F: Fn(I::Item) -> Fut + Sync,
+    Fut: Future<Output = crate::DResult<()>> + Send,
+{
+    let items = std::sync::Mutex::new(items);
+    let lane = || async {
+        let mut result = Ok(());
+        loop {
+            let item = items.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some(item) = item else { return result };
+            result = result.and(read(item).await);
+        }
+    };
+    let (a, b, c, d) = tokio::join!(lane(), lane(), lane(), lane());
+    a.and(b).and(c).and(d)
+}
+
 // ── Durable media ───────────────────────────────────────────────────────────
+
+pub type AssetReader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+/// Validated bytes not yet visible to readers. Dropping discards the staging object.
+#[async_trait]
+pub trait StagedAsset: Send {
+    async fn publish(self: Box<Self>) -> std::io::Result<(String, u64)>;
+}
 
 #[async_trait]
 pub trait AssetStore: Send + Sync {
@@ -460,6 +500,15 @@ pub trait AssetStore: Send + Sync {
     /// into place; returns the storage key only once the object is final.
     async fn put(&self, sha256: &str, bytes: &[u8]) -> std::io::Result<String>;
     async fn get(&self, key: &str) -> std::io::Result<Vec<u8>>;
+    /// Validate the advertised digest and size without publishing the object.
+    async fn stage_reader(
+        &self,
+        sha256: &str,
+        body: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
+        limit: u64,
+    ) -> std::io::Result<Box<dyn StagedAsset>>;
+    /// Verify the whole immutable object before returning a reader for that same object.
+    async fn open_verified(&self, key: &str, sha256: &str) -> std::io::Result<AssetReader>;
 }
 
 // ── Creative assistant (local inference) ────────────────────────────────────

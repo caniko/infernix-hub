@@ -712,6 +712,12 @@ in {
       };
     };
 
+    postizData.url = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Postiz API base URL for data sync. Uses credentials.postizToken without enabling publishing.";
+    };
+
     assistant = {
       endpoint = mkOption {
         type = types.enum ["llama-swap" "load-balancer" "custom"];
@@ -1128,8 +1134,8 @@ in {
           message = "fleetix-hub: a live publisher needs live Paperclip; fixture approvals cannot authorize real posts.";
         }
         {
-          assertion = cfg.integrations.publisher != "live" || cfg.credentials.postizToken != null;
-          message = "fleetix-hub: a live publisher needs credentials.postizToken.";
+          assertion = (cfg.integrations.publisher != "live" && cfg.postizData.url == null) || cfg.credentials.postizToken != null;
+          message = "fleetix-hub: live Postiz publishing or data sync needs credentials.postizToken.";
         }
         {
           assertion = allFixture || cfg.companyId != null;
@@ -1230,6 +1236,7 @@ in {
           // optionalAttrs (credentials ? paperclip-token) {PAPERCLIP_TOKEN_FILE = "%d/paperclip-token";}
           // optionalAttrs (credentials ? windmill-token) {WINDMILL_TOKEN_FILE = "%d/windmill-token";}
           // optionalAttrs (credentials ? postiz-token) {POSTIZ_TOKEN_FILE = "%d/postiz-token";}
+          // optionalAttrs (cfg.postizData.url != null) {POSTIZ_URL = cfg.postizData.url;}
           // cfg.environment;
         serviceConfig =
           harbor-rs.lib.hardeningProfiles.network-service

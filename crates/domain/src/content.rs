@@ -114,14 +114,21 @@ pub async fn update_brief(hub: &Hub, actor: &Actor, id: Uuid, brief: contracts::
     Ok(item)
 }
 
-pub async fn list(hub: &Hub, actor: &Actor) -> DResult<Vec<ContentItem>> {
+pub async fn list(hub: &Hub, actor: &Actor, query: contracts::ListPageQuery) -> DResult<contracts::ListPage<ContentItem>> {
     actor.require(crate::ANY_READER)?;
+    let cursor = crate::ListCursor::parse(query.cursor.as_deref(), "content", false)?;
+    let limit = crate::list_limit(&query);
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "select to_jsonb(t) from (select {ITEM_COLS} from content_items order by updated_at desc limit 200) t"
+        "select to_jsonb(t) from (select {ITEM_COLS} from content_items) t
+         where $2::uuid is null or (updated_at, id) < ($1, $2)
+         order by updated_at desc, id desc limit $3"
     ))
+    .bind(cursor.as_ref().and_then(|c| c.at))
+    .bind(cursor.map(|c| c.id))
+    .bind((limit + 1) as i64)
     .fetch_all(&hub.db)
     .await?;
-    decode(rows)
+    Ok(crate::ListCursor::page(decode(rows)?, limit, "content", |item: &ContentItem| (Some(item.updated_at), item.id)))
 }
 
 pub async fn detail(hub: &Hub, actor: &Actor, id: Uuid) -> DResult<ContentDetail> {

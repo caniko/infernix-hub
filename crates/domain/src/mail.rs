@@ -411,31 +411,35 @@ impl Hub {
         if q.is_some_and(|q| q.len() > 1024) {
             return Err(invalid("mail_search", "mail search query is too long"));
         }
+        let text_filter = if q.is_some() {
+            "and (to_tsvector('simple',coalesce(m.subject,'') || ' ' || coalesce(m.from_addr,'') || ' ' ||
+                  coalesce(m.from_name,'') || ' ' || coalesce(m.body_text,'')) @@ websearch_to_tsquery('simple',$9)
+                  or m.subject ilike $10 escape '!' or m.from_addr ilike $10 escape '!'
+                  or m.from_name ilike $10 escape '!' or m.body_text ilike $10 escape '!')"
+        } else {
+            ""
+        };
         let sql = format!(
             "select to_jsonb(t) from (select {MESSAGE_SUMMARY} {MESSAGE_SCOPE}
              and ($2::uuid is null or m.account_id=$2) and ($4::text is null or a.provider=$4)
              and ($5::text is null or coalesce(n.user_override_classification,n.classification)=$5)
              and ($6 or not coalesce(n.user_override_junk,n.is_junk))
-             and ($7::text is null
-                or to_tsvector('simple',coalesce(m.subject,'') || ' ' || coalesce(m.from_addr,'') || ' ' ||
-                     coalesce(m.from_name,'') || ' ' || coalesce(m.body_text,'')) @@ websearch_to_tsquery('simple',$7)
-                or m.subject ilike $8 escape '!' or m.from_addr ilike $8 escape '!'
-                or m.from_name ilike $8 escape '!' or m.body_text ilike $8 escape '!')
-             order by m.received_at desc,m.id limit $9 offset $10) t",
+             {text_filter}
+             order by m.received_at desc,m.id limit $7 offset $8) t",
         );
-        let rows = sqlx::query_scalar(&sql)
+        let mut statement = sqlx::query_scalar(&sql)
             .bind(owner)
             .bind(query.account_id)
             .bind(shared)
             .bind(&query.provider)
             .bind(&query.classification)
             .bind(query.include_junk)
-            .bind(q)
-            .bind(q.map(|q| format!("%{}%", q.replace('!', "!!").replace('%', "!%").replace('_', "!_"))))
             .bind(i64::from(query.limit.unwrap_or(50).clamp(1, 100)))
-            .bind(i64::from(query.offset.unwrap_or_default()))
-            .fetch_all(&self.db)
-            .await?;
+            .bind(i64::from(query.offset.unwrap_or_default()));
+        if let Some(q) = q {
+            statement = statement.bind(q).bind(format!("%{}%", q.replace('!', "!!").replace('%', "!%").replace('_', "!_")));
+        }
+        let rows = statement.fetch_all(&self.db).await?;
         decode(rows)
     }
 
@@ -475,6 +479,7 @@ impl Hub {
             sqlx::query_scalar(&format!(
                 "select to_jsonb(t) from (select {MESSAGE_SUMMARY},{MESSAGE_DETAIL} {MESSAGE_SCOPE}
              and (not $4 or not coalesce(n.user_override_junk,n.is_junk)) and n.analyzer_kind='heuristic'
+             and (m.enrichment_next_retry_at is null or m.enrichment_next_retry_at<=now())
              order by m.received_at desc,m.id limit $2) t",
             ))
             .bind(owner)
@@ -484,6 +489,35 @@ impl Hub {
             .fetch_all(&self.db)
             .await?,
         )
+    }
+
+    /// Delay only this message; keep its heuristic analysis available.
+    pub async fn record_mail_enrichment_failure(&self, actor: &Actor, owner: &str, id: Uuid, error: &str) -> DResult<()> {
+        let owner = Self::sync_owner(actor, owner)?;
+        let mut tx = self.db.begin().await?;
+        // Serialize with successful enrichment before reading the analyzer kind.
+        sqlx::query("select 1 from mail_messages where owner=$1 and id=$2 for update")
+            .bind(owner)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(DomainError::NotFound("mail message"))?;
+        sqlx::query(
+            "update mail_messages m set enrichment_attempts=least(enrichment_attempts,2147483646)+1,
+                 enrichment_next_retry_at=now()+case enrichment_attempts
+                     when 0 then interval '5 minutes' when 1 then interval '15 minutes'
+                     when 2 then interval '1 hour' when 3 then interval '6 hours' else interval '24 hours' end,
+                 enrichment_last_error=$3
+             from mail_analysis n where (n.owner,n.message_id)=(m.owner,m.id)
+                 and m.owner=$1 and m.id=$2 and n.analyzer_kind='heuristic'",
+        )
+        .bind(owner)
+        .bind(id)
+        .bind(bounded_snippet(error, ""))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn mail_owners_system(&self, actor: &Actor) -> DResult<Vec<String>> {
@@ -500,8 +534,18 @@ impl Hub {
         {
             return Err(invalid("mail_analysis", "invalid analysis priority, junk score or model"));
         }
-        let mut conn = self.db.acquire().await?;
-        save_analysis(&mut conn, owner, id, analysis, Some(model)).await
+        let mut tx = self.db.begin().await?;
+        sqlx::query(
+            "update mail_messages set enrichment_attempts=0,enrichment_next_retry_at=null,enrichment_last_error=null
+             where owner=$1 and id=$2",
+        )
+        .bind(owner)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        save_analysis(&mut tx, owner, id, analysis, Some(model)).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn mail_bi_overview(&self, actor: &Actor) -> DResult<MailBiOverview> {

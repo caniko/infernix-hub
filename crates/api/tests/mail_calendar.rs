@@ -1,3 +1,4 @@
+use axum::response::IntoResponse;
 use contracts::{
     MailSearchQuery, Role,
     client::{ClientError, HubClient},
@@ -42,6 +43,7 @@ async fn imports_are_idempotent_and_mail_isolated_by_principal() {
     .unwrap();
     settings.calendar_config = Some(calendar_config);
     let (state, _) = bootstrap::build(&settings).await.unwrap();
+    let calendar_db = state.hub.db.clone();
     let mut clients = Vec::new();
     for principal in ["can", "dejana"] {
         let token = Uuid::new_v4().to_string();
@@ -64,6 +66,71 @@ async fn imports_are_idempotent_and_mail_isolated_by_principal() {
     assert_eq!((synced[0].status.as_str(), synced[0].event_count), ("ok", 1));
     assert_eq!(can.calendar_agenda_days(14).await.unwrap().events.len(), 1);
     assert!(dejana.calendar_agenda_days(14).await.unwrap().events.is_empty());
+    // Simulate an existing ETag from the pre-recurrence parser. The first sync
+    // must reparse; the second must reuse the ETag and keep the new occurrences.
+    sqlx::query("update calendar_sources set sync_schema_version=0,sync_etag='\"same\"' where id=$1")
+        .bind(synced[0].id)
+        .execute(&calendar_db)
+        .await
+        .unwrap();
+    let feed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_url = format!("http://{}/", feed.local_addr().unwrap());
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let feed_server = tokio::spawn(async move {
+        let body = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTART;VALUE=DATE:{event_day}\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let body = body.clone();
+                let sent = sent.clone();
+                async move {
+                    let etag = headers.get("if-none-match").and_then(|value| value.to_str().ok());
+                    sent.send(etag.map(str::to_owned)).unwrap();
+                    if etag == Some("\"same\"") {
+                        axum::http::StatusCode::NOT_MODIFIED.into_response()
+                    } else {
+                        (axum::http::StatusCode::OK, [("etag", "\"same\"")], body).into_response()
+                    }
+                }
+            }),
+        );
+        axum::serve(feed, app).await.unwrap();
+    });
+    tokio::fs::write(&credential, &feed_url).await.unwrap();
+    assert_eq!(can.sync_calendar().await.unwrap()[0].event_count, 1);
+    assert_eq!(received.try_recv().unwrap(), None);
+    assert_eq!(can.calendar_agenda_days(14).await.unwrap().events.len(), 2);
+    assert_eq!(can.sync_calendar().await.unwrap()[0].status, "ok");
+    assert_eq!(received.try_recv().unwrap().as_deref(), Some("\"same\""));
+    assert_eq!(can.calendar_agenda_days(14).await.unwrap().events.len(), 2);
+    // A changed URL must not send the old validator, even when the new feed
+    // improperly returns 304 without a conditional request.
+    let changed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let changed_url = format!("http://{}/", changed.local_addr().unwrap());
+    let changed_server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                assert!(headers.get("if-none-match").is_none());
+                axum::http::StatusCode::NOT_MODIFIED
+            }),
+        );
+        axum::serve(changed, app).await.unwrap();
+    });
+    tokio::fs::write(&credential, changed_url).await.unwrap();
+    let rejected = can.sync_calendar().await.unwrap();
+    assert_eq!((rejected[0].status.as_str(), rejected[0].event_count), ("error", 0));
+    assert_eq!(rejected[0].last_error.as_deref(), Some("unexpected calendar not-modified response"));
+    assert!(rejected[0].sync_etag.is_none());
+    assert!(rejected[0].last_sync_at.is_none());
+    assert!(can.calendar_agenda_days(14).await.unwrap().events.is_empty());
+    changed_server.abort();
+    let _ = changed_server.await;
+    feed_server.abort();
+    let _ = feed_server.await;
+    drop(calendar_db);
     let common =
         integrations::mail_parse::parse_eml(b"From: billing@example.org\r\nSubject: Invoice common\r\n\r\nInvoice INV-123", "INBOX")
             .unwrap();

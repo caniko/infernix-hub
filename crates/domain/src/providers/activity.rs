@@ -27,38 +27,30 @@ pub async fn ingest_activity(hub: &Hub, actor: &Actor, batch: ActivityIngestBatc
     let capture_policy = capture::get_capture_policy(hub, &super::internal_operator("activity-ingest")).await.unwrap_or_default();
 
     let mut tx = hub.db.begin().await?;
+    // Take the same lock as clear_data before touching details, identities or totals.
+    // Ordering writers here also prevents overlapping batches from taking total/edge locks in reverse order.
+    let cutoff: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select cleared_at from activity_clear_cutoff where singleton for update").fetch_one(&mut *tx).await?;
+    let now = Utc::now();
+    let retention = Duration::days(i64::from(capture_policy.body_retention_days));
     let mut accepted = 0usize;
     let mut deduplicated = 0usize;
 
     for ex in &batch.exchanges {
-        if is_empty_model_zero_token(
-            &ex.requested_model,
-            &ex.effective_model,
-            ex.input_tokens,
-            ex.output_tokens,
-            ex.cache_read_tokens,
-            ex.cache_write_tokens,
-            ex.thinking_tokens,
-        ) {
+        if cutoff.is_some_and(|cleared_at| ex.occurred_at <= cleared_at)
+            || is_empty_model_zero_token(
+                &ex.requested_model,
+                &ex.effective_model,
+                ex.input_tokens,
+                ex.output_tokens,
+                ex.cache_read_tokens,
+                ex.cache_write_tokens,
+                ex.thinking_tokens,
+            )
+        {
             deduplicated += 1;
             continue;
         }
-        let exists: bool = sqlx::query_scalar(
-            "select exists(
-                select 1 from activity_identities
-                where source_host = $1 and source_user = $2 and source_exchange_id = $3
-             )",
-        )
-        .bind(&batch.source_host)
-        .bind(&batch.source_user)
-        .bind(&ex.source_exchange_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if exists {
-            deduplicated += 1;
-            continue;
-        }
-
         let exchange_id = Uuid::new_v4();
         let price = pricing::lookup_price(&ex.effective_model, &catalog);
         let cost = price.map(|p| {
@@ -77,6 +69,35 @@ pub async fn ingest_activity(hub: &Hub, actor: &Actor, batch: ActivityIngestBatc
 
         let source_str = enum_str(ex.source, "proxy");
         let purpose_str = enum_str(ex.purpose, "ordinary");
+        let hour_bucket = truncate_hour(ex.occurred_at);
+        let claimed = sqlx::query(
+            "insert into activity_identities
+                (source_host, source_user, source_exchange_id, canonical_exchange_id, hour_bucket, contribution)
+             select $1, $2, $3, $4, $5, $6
+             where not exists (
+                 select 1 from activity_clear_tombstones
+                 where source_host = $1 and source_user = $2 and source_exchange_id = $3
+             )
+             on conflict (source_host, source_user, source_exchange_id) do nothing",
+        )
+        .bind(&batch.source_host)
+        .bind(&batch.source_user)
+        .bind(&ex.source_exchange_id)
+        .bind(exchange_id)
+        .bind(hour_bucket)
+        .bind(json!({
+            "cost_usd": cost,
+            "input_tokens": ex.input_tokens,
+            "output_tokens": ex.output_tokens,
+            "purpose": purpose_str
+        }))
+        .execute(&mut *tx)
+        .await?;
+        if claimed.rows_affected() == 0 {
+            deduplicated += 1;
+            continue;
+        }
+
         let capture_str = enum_str(ex.capture_state, "none");
         let edge_str = ex.parent_edge_kind.map(|k| enum_str(k, "subagent"));
         let moved_from = ex.attempts.iter().find_map(|a| a.moved_from_account_id.clone());
@@ -128,7 +149,7 @@ pub async fn ingest_activity(hub: &Hub, actor: &Actor, batch: ActivityIngestBatc
         .bind(ex.fast_mode)
         .bind(cost)
         .bind(&capture_str)
-        .bind(if capture_policy.capture_bodies_enabled { ex.searchable_text.as_deref() } else { None })
+        .bind(if capture_policy.capture_bodies_enabled && ex.occurred_at > now - retention { ex.searchable_text.as_deref() } else { None })
         .bind(ex.occurred_at)
         .execute(&mut *tx)
         .await?;
@@ -192,13 +213,15 @@ pub async fn ingest_activity(hub: &Hub, actor: &Actor, batch: ActivityIngestBatc
             .execute(&mut *tx)
             .await?;
 
-            // Only store captured bodies when opt-in capture is explicitly enabled.
+            let captured_at = att.finished_at.unwrap_or(ex.occurred_at).min(now);
+            let expires_at = captured_at.checked_add_signed(retention);
+            // Delayed replay must not restart the retention clock.
             if capture_policy.capture_bodies_enabled
+                && let Some(expires_at) = expires_at.filter(|&expiry| expiry > now)
                 && let Some(body) = &att.captured_body
             {
                 let (clean_body, redacted) = capture::redact_json(body);
                 let size_bytes = serde_json::to_vec(&clean_body).map(|b| b.len() as i64).unwrap_or(0);
-                let expires_at = Utc::now() + Duration::days(capture_policy.body_retention_days as i64);
                 sqlx::query(
                     "insert into activity_captures
                         (id, exchange_id, attempt_id, representation, redacted, size_bytes, payload, expires_at)
@@ -228,26 +251,6 @@ pub async fn ingest_activity(hub: &Hub, actor: &Actor, batch: ActivityIngestBatc
             .execute(&mut *tx)
             .await?;
         }
-
-        let hour_bucket = truncate_hour(ex.occurred_at);
-        sqlx::query(
-            "insert into activity_identities
-                (source_host, source_user, source_exchange_id, canonical_exchange_id, hour_bucket, contribution)
-             values ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(&batch.source_host)
-        .bind(&batch.source_user)
-        .bind(&ex.source_exchange_id)
-        .bind(exchange_id)
-        .bind(hour_bucket)
-        .bind(json!({
-            "cost_usd": cost,
-            "input_tokens": ex.input_tokens,
-            "output_tokens": ex.output_tokens,
-            "purpose": purpose_str
-        }))
-        .execute(&mut *tx)
-        .await?;
 
         // Window starters, canaries, thinking tests and eval replays stay outside ordinary activity totals.
         if ex.purpose == ActivityPurpose::Ordinary {

@@ -169,15 +169,26 @@ pub async fn enforce_retention(hub: &Hub) -> DResult<u64> {
     let policy: CapturePolicy = raw.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
 
     let mut evicted = 0u64;
-    let body_res = sqlx::query(
-        "delete from activity_captures
-         where (expires_at is not null and expires_at <= now())
-            or created_at < now() - make_interval(days => $1)",
+    let mut tx = hub.db.begin().await?;
+    sqlx::query("select 1 from activity_clear_cutoff where singleton for update").fetch_one(&mut *tx).await?;
+    let expired: i64 = sqlx::query_scalar(
+        "with expired as (
+            delete from activity_captures
+            where expires_at <= now() or created_at < now() - make_interval(days => $1)
+            returning exchange_id
+         ), scrubbed as (
+            update activity_exchanges set searchable_text = null
+            where searchable_text is not null and (
+                occurred_at <= now() - make_interval(days => $1) or id in (select exchange_id from expired)
+            )
+         )
+         select count(*) from expired",
     )
     .bind(policy.body_retention_days as i32)
-    .execute(&hub.db)
+    .fetch_one(&mut *tx)
     .await?;
-    evicted += body_res.rows_affected();
+    tx.commit().await?;
+    evicted += expired as u64;
 
     let detail_res = sqlx::query(
         "delete from activity_exchanges
@@ -227,6 +238,9 @@ pub async fn enforce_retention(hub: &Hub) -> DResult<u64> {
 pub async fn clear_data(hub: &Hub, actor: &Actor, input: ClearDataIn) -> DResult<ClearDataOut> {
     actor.require(OPERATOR)?;
     let mut tx = hub.db.begin().await?;
+    if input.target != ClearTarget::QuotaHistory {
+        sqlx::query("select 1 from activity_clear_cutoff where singleton for update").fetch_one(&mut *tx).await?;
+    }
     let rows_deleted = match input.target {
         ClearTarget::QuotaHistory => {
             let n = sqlx::query("delete from model_quota_samples").execute(&mut *tx).await?.rows_affected();
@@ -235,9 +249,14 @@ pub async fn clear_data(hub: &Hub, actor: &Actor, input: ClearDataIn) -> DResult
         }
         ClearTarget::CapturedBodies => {
             let n = sqlx::query("delete from activity_captures").execute(&mut *tx).await?.rows_affected();
-            sqlx::query("update activity_exchanges set capture_state = 'evicted' where capture_state in ('transformed', 'raw_wire')")
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "update activity_exchanges
+                 set searchable_text = null,
+                     capture_state = case when capture_state in ('transformed', 'raw_wire') then 'evicted' else capture_state end
+                 where searchable_text is not null or capture_state in ('transformed', 'raw_wire')",
+            )
+            .execute(&mut *tx)
+            .await?;
             n
         }
         ClearTarget::ActivityDetails => {
@@ -245,6 +264,23 @@ pub async fn clear_data(hub: &Hub, actor: &Actor, input: ClearDataIn) -> DResult
             sqlx::query("delete from activity_exchanges").execute(&mut *tx).await?.rows_affected()
         }
         ClearTarget::ActivityAll => {
+            // Use wall clock after acquiring the lock, not the transaction start time.
+            sqlx::query("update activity_clear_cutoff set cleared_at = greatest(cleared_at, clock_timestamp()) where singleton")
+                .execute(&mut *tx)
+                .await?;
+            // Detail-only clears may already have removed the exact timestamp.
+            // In that case preserve any identity whose hour could overlap the cutoff.
+            sqlx::query(
+                "insert into activity_clear_tombstones (source_host, source_user, source_exchange_id)
+                 select i.source_host, i.source_user, i.source_exchange_id
+                 from activity_identities i
+                 left join activity_exchanges e on e.id = i.canonical_exchange_id
+                 where coalesce(e.occurred_at, i.hour_bucket + interval '1 hour') >=
+                       (select cleared_at from activity_clear_cutoff where singleton)
+                 on conflict do nothing",
+            )
+            .execute(&mut *tx)
+            .await?;
             let a = sqlx::query("delete from activity_exchanges").execute(&mut *tx).await?.rows_affected();
             let b = sqlx::query("delete from activity_totals").execute(&mut *tx).await?.rows_affected();
             let c = sqlx::query("delete from activity_identities").execute(&mut *tx).await?.rows_affected();

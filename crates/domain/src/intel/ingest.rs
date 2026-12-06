@@ -255,6 +255,7 @@ async fn ingest_delivery(
     if promotion.is_none() {
         sqlx::query(
             "update intel_sources set policy_version = $2, last_ingest_at = now(), last_event_at = greatest(last_event_at,$3),
+           last_success_at = case when $4 = 'ok' then now() else last_success_at end,
            last_status = $4, watermark = $5, last_error_code = $6, last_error_detail = $7, updated_at = now() where id = $1",
         )
         .bind(&input.source)

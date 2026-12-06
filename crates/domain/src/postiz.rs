@@ -30,12 +30,13 @@ async fn read_generation<'e, E: sqlx::PgExecutor<'e>>(executor: E) -> DResult<i6
     Ok(sqlx::query_scalar("select generation from postiz_sync_state where singleton = true").fetch_optional(executor).await?.unwrap_or(0))
 }
 
-async fn bump_generation(tx: &mut sqlx::PgConnection, next_gen: i64) -> DResult<()> {
+async fn bump_generation(tx: &mut sqlx::PgConnection, next_gen: i64, synced_at: DateTime<Utc>) -> DResult<()> {
     sqlx::query(
-        "insert into postiz_sync_state (singleton, generation) values (true, $1)
-         on conflict (singleton) do update set generation = excluded.generation",
+        "insert into postiz_sync_state (singleton, generation, integrations_synced_at) values (true, $1, $2)
+         on conflict (singleton) do update set generation = excluded.generation, integrations_synced_at = excluded.integrations_synced_at",
     )
     .bind(next_gen)
+    .bind(synced_at)
     .execute(tx)
     .await?;
     Ok(())
@@ -45,11 +46,15 @@ pub async fn sync_if_configured(hub: &Hub) -> DResult<Option<PostizSyncOut>> {
     if hub.postiz_data.is_none() {
         return Ok(None);
     }
-    sync(hub, &Actor::system(), PostizSyncIn::default()).await.map(Some)
+    sync_snapshot(hub, &Actor::system(), PostizSyncIn::default(), false).await.map(Some)
 }
 
 pub async fn sync(hub: &Hub, actor: &Actor, input: PostizSyncIn) -> DResult<PostizSyncOut> {
     actor.require(OPERATOR)?;
+    sync_snapshot(hub, actor, input, true).await
+}
+
+async fn sync_snapshot(hub: &Hub, actor: &Actor, input: PostizSyncIn, manual: bool) -> DResult<PostizSyncOut> {
     let data = source(hub)?;
     let now = Utc::now();
     let start_date = input.start_date.unwrap_or(now - Duration::days(7));
@@ -73,29 +78,34 @@ pub async fn sync(hub: &Hub, actor: &Actor, input: PostizSyncIn) -> DResult<Post
             tx.rollback().await?;
             continue;
         }
-        replace_integrations(&mut tx, &integrations, synced_at).await?;
-        for p in &posts {
-            sqlx::query(
-                "insert into postiz_posts (post_id, integration_id, state, publish_date, release_url, content_preview, raw, synced_at)
-                 values ($1,$2,$3,$4,$5,$6,$7,$8)
-                 on conflict (post_id, publish_date) do update set integration_id = excluded.integration_id, state = excluded.state,
-                   release_url = excluded.release_url, content_preview = excluded.content_preview,
-                   raw = excluded.raw, synced_at = excluded.synced_at",
-            )
-            .bind(&p.post_id)
-            .bind(&p.integration_id)
-            .bind(&p.state)
-            .bind(p.publish_date)
-            .bind(&p.release_url)
-            .bind(&p.content_preview)
-            .bind(&p.raw)
-            .bind(synced_at)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let mut changed = replace_integrations(&mut tx, &integrations, synced_at).await?;
         let ids: Vec<_> = posts.iter().map(|p| p.post_id.as_str()).collect();
         let dates: Vec<_> = posts.iter().map(|p| p.publish_date).collect();
-        sqlx::query(
+        changed += sqlx::query(
+            "insert into postiz_posts (post_id, integration_id, state, publish_date, release_url, content_preview, raw, synced_at)
+             select distinct on (post_id, publish_date)
+               post_id, integration_id, state, publish_date, release_url, content_preview, raw, $8
+             from unnest($1::text[], $2::timestamptz[], $3::text[], $4::text[], $5::text[], $6::text[], $7::jsonb[])
+               with ordinality as p(post_id, publish_date, integration_id, state, release_url, content_preview, raw, ord)
+             order by post_id, publish_date, ord desc
+             on conflict (post_id, publish_date) do update set integration_id = excluded.integration_id, state = excluded.state,
+               release_url = excluded.release_url, content_preview = excluded.content_preview, raw = excluded.raw,
+               synced_at = excluded.synced_at
+             where (postiz_posts.integration_id, postiz_posts.state, postiz_posts.release_url, postiz_posts.content_preview, postiz_posts.raw)
+               is distinct from (excluded.integration_id, excluded.state, excluded.release_url, excluded.content_preview, excluded.raw)",
+        )
+        .bind(&ids)
+        .bind(&dates)
+        .bind(posts.iter().map(|p| p.integration_id.as_str()).collect::<Vec<_>>())
+        .bind(posts.iter().map(|p| p.state.as_str()).collect::<Vec<_>>())
+        .bind(posts.iter().map(|p| p.release_url.as_deref()).collect::<Vec<_>>())
+        .bind(posts.iter().map(|p| p.content_preview.as_str()).collect::<Vec<_>>())
+        .bind(posts.iter().map(|p| &p.raw).collect::<Vec<_>>())
+        .bind(synced_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        changed += sqlx::query(
             "delete from postiz_posts p where p.publish_date between $1 and $2
              and not exists (select 1 from unnest($3::text[], $4::timestamptz[]) as keep(post_id, publish_date)
                              where keep.post_id = p.post_id and keep.publish_date = p.publish_date)",
@@ -105,8 +115,27 @@ pub async fn sync(hub: &Hub, actor: &Actor, input: PostizSyncIn) -> DResult<Post
         .bind(ids)
         .bind(dates)
         .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        // Keep disjoint intervals so a narrow refresh does not claim freshness for
+        // posts outside its window. Preserve only the uncovered parts of old intervals.
+        sqlx::query(
+            "with incoming as (select tstzrange($1, $2, '[]') as covered),
+             old as (
+                 delete from postiz_sync_windows p using incoming i where p.covered && i.covered
+                 returning tstzmultirange(p.covered) - tstzmultirange(i.covered) as remaining, p.synced_at
+             )
+             insert into postiz_sync_windows (covered, synced_at)
+             select piece, o.synced_at from old o cross join lateral unnest(o.remaining) piece
+                where exists (select 1 from postiz_posts p where piece @> p.publish_date)
+             union all select covered, $3 from incoming",
+        )
+        .bind(start_date)
+        .bind(end_date)
+        .bind(synced_at)
+        .execute(&mut *tx)
         .await?;
-        bump_generation(&mut tx, base_gen + 1).await?;
+        bump_generation(&mut tx, base_gen + 1, synced_at).await?;
         let output = PostizSyncOut {
             integrations_synced: integrations.len() as u64,
             posts_synced: posts.len() as u64,
@@ -114,7 +143,9 @@ pub async fn sync(hub: &Hub, actor: &Actor, input: PostizSyncIn) -> DResult<Post
             end_date,
             synced_at,
         };
-        audit(&mut tx, actor, "postiz.synced", "publisher", "postiz", json!(output)).await?;
+        if manual || changed != 0 {
+            audit(&mut tx, actor, "postiz.synced", "publisher", "postiz", json!(output)).await?;
+        }
         tx.commit().await?;
         return Ok(output);
     }
@@ -125,35 +156,41 @@ async fn replace_integrations(
     tx: &mut sqlx::PgConnection,
     integrations: &[RemotePostizIntegration],
     synced_at: DateTime<Utc>,
-) -> DResult<()> {
-    for i in integrations {
-        sqlx::query(
-            "insert into postiz_integrations (id, name, identifier, profile, disabled, picture, raw, synced_at)
-             values ($1,$2,$3,$4,$5,$6,$7,$8)
-             on conflict (id) do update set name = excluded.name, identifier = excluded.identifier,
-               profile = excluded.profile, disabled = excluded.disabled, picture = excluded.picture,
-               raw = excluded.raw, synced_at = excluded.synced_at",
-        )
-        .bind(&i.id)
-        .bind(&i.name)
-        .bind(&i.identifier)
-        .bind(&i.profile)
-        .bind(i.disabled)
-        .bind(&i.picture)
-        .bind(&i.raw)
-        .bind(synced_at)
-        .execute(&mut *tx)
-        .await?;
-    }
+) -> DResult<u64> {
     let ids: Vec<_> = integrations.iter().map(|i| i.id.as_str()).collect();
-    sqlx::query("delete from postiz_integrations where not (id = any($1))").bind(ids).execute(&mut *tx).await?;
-    Ok(())
+    let changed = sqlx::query(
+        "insert into postiz_integrations (id, name, identifier, profile, disabled, picture, raw, synced_at)
+         select distinct on (id) id, name, identifier, profile, disabled, picture, raw, $8
+         from unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::bool[], $6::text[], $7::jsonb[])
+           with ordinality as i(id, name, identifier, profile, disabled, picture, raw, ord)
+         order by id, ord desc
+         on conflict (id) do update set name = excluded.name, identifier = excluded.identifier,
+           profile = excluded.profile, disabled = excluded.disabled, picture = excluded.picture,
+           raw = excluded.raw, synced_at = excluded.synced_at
+         where (postiz_integrations.name, postiz_integrations.identifier, postiz_integrations.profile,
+                postiz_integrations.disabled, postiz_integrations.picture, postiz_integrations.raw)
+           is distinct from (excluded.name, excluded.identifier, excluded.profile, excluded.disabled, excluded.picture, excluded.raw)",
+    )
+    .bind(&ids)
+    .bind(integrations.iter().map(|i| i.name.as_str()).collect::<Vec<_>>())
+    .bind(integrations.iter().map(|i| i.identifier.as_str()).collect::<Vec<_>>())
+    .bind(integrations.iter().map(|i| i.profile.as_deref()).collect::<Vec<_>>())
+    .bind(integrations.iter().map(|i| i.disabled).collect::<Vec<_>>())
+    .bind(integrations.iter().map(|i| i.picture.as_deref()).collect::<Vec<_>>())
+    .bind(integrations.iter().map(|i| &i.raw).collect::<Vec<_>>())
+    .bind(synced_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let deleted = sqlx::query("delete from postiz_integrations where not (id = any($1))").bind(ids).execute(&mut *tx).await?;
+    Ok(changed + deleted.rows_affected())
 }
 
 pub async fn list_integrations(hub: &Hub, actor: &Actor, refresh: bool) -> DResult<Vec<PostizIntegration>> {
     actor.require(OPERATOR)?;
-    const LIST: &str = "select to_jsonb(t) from (select id, name, identifier, profile, disabled, picture, synced_at
-                       from postiz_integrations order by name, id) t";
+    const LIST: &str = "select to_jsonb(t) from (select id, name, identifier, profile, disabled, picture,
+                         coalesce(s.integrations_synced_at, i.synced_at) as synced_at
+                       from postiz_integrations i left join postiz_sync_state s on s.singleton order by name, id) t";
     let rows: Vec<Value> = sqlx::query_scalar(LIST).fetch_all(&hub.db).await?;
     if (rows.is_empty() || refresh)
         && let Some(data) = hub.postiz_data.as_deref()
@@ -172,8 +209,9 @@ pub async fn list_integrations(hub: &Hub, actor: &Actor, refresh: bool) -> DResu
                 tx.rollback().await?;
                 continue;
             }
-            replace_integrations(&mut tx, &integrations, Utc::now()).await?;
-            bump_generation(&mut tx, base_gen + 1).await?;
+            let synced_at = Utc::now();
+            replace_integrations(&mut tx, &integrations, synced_at).await?;
+            bump_generation(&mut tx, base_gen + 1, synced_at).await?;
             let rows = sqlx::query_scalar(LIST).fetch_all(&mut *tx).await?;
             tx.commit().await?;
             return decode(rows);
@@ -192,8 +230,10 @@ pub async fn list_posts(hub: &Hub, actor: &Actor, query: PostizPostsQuery) -> DR
     }
     let rows = sqlx::query_scalar(
         "select to_jsonb(t) from (
-           select p.post_id, p.integration_id, p.state, p.publish_date, p.release_url, p.content_preview, p.synced_at, matched.id as intent_id
-           from postiz_posts p left join lateral (
+           select p.post_id, p.integration_id, p.state, p.publish_date, p.release_url, p.content_preview,
+             coalesce(w.synced_at, p.synced_at) as synced_at, matched.id as intent_id
+           from postiz_posts p left join postiz_sync_windows w on w.covered @> p.publish_date
+           left join lateral (
              select i.id from publication_intents i where i.provider_post_id = p.post_id order by i.updated_at desc, i.id limit 1
            ) matched on true
            where ($1::timestamptz is null or p.publish_date >= $1)

@@ -4,8 +4,8 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono_tz::{GapInfo, Tz};
 use contracts::CalendarEventIn;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 use ring::{
@@ -14,6 +14,7 @@ use ring::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::{borrow::Cow, io};
 use tokio::io::AsyncReadExt;
 
@@ -56,8 +57,27 @@ fn offset(line: &str, delimiter: char) -> Option<usize> {
     })
 }
 
-fn ical_datetime(value: &str, parameters: &str, default_zone: &str) -> io::Result<(DateTime<Utc>, String, bool)> {
-    let mut zone = default_zone;
+fn timezone_id(zone: &str) -> Option<Tz> {
+    let iana = match zone {
+        "Eastern Standard Time" => "America/New_York",
+        "Central Standard Time" => "America/Chicago",
+        "Mountain Standard Time" => "America/Denver",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "GMT Standard Time" => "Europe/London",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Central European Standard Time" => "Europe/Warsaw",
+        _ => zone,
+    };
+    iana.parse().ok()
+}
+
+fn ical_datetime(
+    value: &str,
+    parameters: &str,
+    default_zone: &str,
+    aliases: &BTreeMap<String, Tz>,
+) -> io::Result<(DateTime<Utc>, String, bool, Option<NaiveDateTime>)> {
+    let mut tzid = None;
     let mut date = value.len() == 8;
     let mut parameters = parameters;
     while !parameters.is_empty() {
@@ -67,7 +87,7 @@ fn ical_datetime(value: &str, parameters: &str, default_zone: &str) -> io::Resul
         if let Some((key, val)) = part.split_once('=') {
             let val = val.trim_matches('"');
             if key.eq_ignore_ascii_case("TZID") {
-                zone = val;
+                tzid = Some(val);
             }
             if key.eq_ignore_ascii_case("VALUE") {
                 date = val.eq_ignore_ascii_case("DATE");
@@ -77,18 +97,32 @@ fn ical_datetime(value: &str, parameters: &str, default_zone: &str) -> io::Resul
     let malformed = || invalid("invalid calendar date or timezone");
     if date {
         let naive = NaiveDate::parse_from_str(value, "%Y%m%d").map_err(|_| malformed())?.and_hms_opt(0, 0, 0).ok_or_else(malformed)?;
-        return Ok((naive.and_utc(), "UTC".into(), true));
+        return Ok((naive.and_utc(), "UTC".into(), true, None));
     }
+    let mut zone = tzid.unwrap_or(default_zone);
     let local = if let Some(value) = value.strip_suffix('Z') {
         zone = "UTC";
+        tzid = None;
         value
     } else {
         value
     };
     let naive = NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").map_err(|_| malformed())?;
-    let timezone = zone.parse::<Tz>().map_err(|_| malformed())?;
-    let time = timezone.from_local_datetime(&naive).earliest().ok_or_else(malformed)?;
-    Ok((time.with_timezone(&Utc), zone.into(), false))
+    let timezone = timezone_id(zone).or_else(|| aliases.get(zone).copied()).unwrap_or_else(|| {
+        tracing::warn!("unrecognized calendar TZID; using the event timezone or UTC");
+        timezone_id(default_zone).unwrap_or(chrono_tz::UTC)
+    });
+    let time = timezone
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|time| time.to_utc())
+        .or_else(|| {
+            // Explicit wall times in a forward gap use the old offset (RFC 5545 §3.3.5).
+            let (_, before) = GapInfo::new(&naive, &timezone)?.begin?;
+            naive.checked_sub_offset(before.fix()).map(|utc| utc.and_utc())
+        })
+        .ok_or_else(malformed)?;
+    Ok((time, timezone.name().into(), false, tzid.map(|_| naive)))
 }
 
 fn ical_duration(value: &str) -> io::Result<Duration> {
@@ -128,26 +162,74 @@ fn ical_duration(value: &str) -> io::Result<Duration> {
     Duration::try_seconds(seconds).ok_or_else(fail)
 }
 
-fn event(properties: &[(String, String, String)]) -> io::Result<CalendarEventIn> {
+fn occurrence_key(value: &str, parameters: &str, timezone: &str, aliases: &BTreeMap<String, Tz>) -> io::Result<String> {
+    let (time, _, all_day, _) = ical_datetime(value, parameters, timezone, aliases)?;
+    Ok(if all_day { time.date_naive().to_string() } else { time.to_rfc3339() })
+}
+
+fn recurrence_dates<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a str)>,
+    timezone: &str,
+    aliases: &BTreeMap<String, Tz>,
+    allow_periods: bool,
+) -> io::Result<Vec<String>> {
+    let mut dates = Vec::new();
+    for (parameters, values) in fields {
+        for value in values.split(',') {
+            if dates.len() == 5000 {
+                return Err(invalid("calendar event exceeds recurrence date limit"));
+            }
+            if let Some((start, end)) = value.split_once('/').filter(|_| allow_periods) {
+                let fail = || invalid("invalid calendar recurrence period");
+                let (start, zone, all_day, _) = ical_datetime(start, parameters, timezone, aliases)?;
+                let end = if end.starts_with(['P', '+']) {
+                    start.checked_add_signed(ical_duration(end)?).ok_or_else(fail)?
+                } else {
+                    ical_datetime(end, parameters, &zone, aliases)?.0
+                };
+                if all_day || end <= start {
+                    return Err(fail());
+                }
+                dates.push(format!("{}/{}", start.to_rfc3339(), end.to_rfc3339()));
+            } else {
+                dates.push(occurrence_key(value, parameters, timezone, aliases)?);
+            }
+        }
+    }
+    Ok(dates)
+}
+
+fn event(properties: &[(String, String, String)], aliases: &BTreeMap<String, Tz>) -> io::Result<CalendarEventIn> {
     let field = |key: &str| properties.iter().find(|(name, _, _)| name == key).map(|(_, par, val)| (par.as_str(), val.as_str()));
     let value = |key| field(key).map(|(_, v)| v).unwrap_or_default();
     let uid = value("UID").to_owned();
     if uid.is_empty() {
         return Err(invalid("calendar event has no UID"));
     }
-    let (start_params, start_value) = field("DTSTART").ok_or_else(|| invalid("calendar event has no DTSTART"))?;
-    let (starts_at, timezone, all_day) = ical_datetime(start_value, start_params, "UTC")?;
+    let status = field("STATUS").map_or_else(|| "confirmed".into(), |(_, s)| s.to_ascii_lowercase());
+    let original = field("RECURRENCE-ID");
+    let (start_params, start_value) = field("DTSTART")
+        .or_else(|| if status == "cancelled" { original } else { None })
+        .ok_or_else(|| invalid("calendar event has no DTSTART"))?;
+    let (starts_at, timezone, all_day, dtstart_local) = ical_datetime(start_value, start_params, "UTC", aliases)?;
     let ends_at = if let Some((par, val)) = field("DTEND") {
-        ical_datetime(val, par, &timezone)?.0
+        ical_datetime(val, par, &timezone, aliases)?.0
     } else {
         let duration = field("DURATION").map(|(_, value)| ical_duration(value)).transpose()?.unwrap_or(Duration::days(i64::from(all_day)));
         starts_at.checked_add_signed(duration).ok_or_else(|| invalid("calendar end date out of range"))?
     };
-    let status = field("STATUS").map_or_else(|| "confirmed".into(), |(_, s)| s.to_ascii_lowercase());
+    let dates = |key| {
+        recurrence_dates(
+            properties.iter().filter(|(name, _, _)| name == key).map(|(_, par, val)| (par.as_str(), val.as_str())),
+            &timezone,
+            aliases,
+            key == "RDATE",
+        )
+    };
     let organizer = value("ORGANIZER");
     Ok(CalendarEventIn {
         uid,
-        recurrence_id: value("RECURRENCE-ID").into(),
+        recurrence_id: original.map(|(par, val)| occurrence_key(val, par, &timezone, aliases)).transpose()?.unwrap_or_default(),
         title: text(value("SUMMARY")),
         description: text(value("DESCRIPTION")),
         location: text(value("LOCATION")),
@@ -159,6 +241,10 @@ fn event(properties: &[(String, String, String)]) -> io::Result<CalendarEventIn>
             .collect(),
         starts_at,
         ends_at,
+        exdates: dates("EXDATE")?,
+        rdates: dates("RDATE")?,
+        dtstart_tz: (!all_day).then(|| timezone.clone()),
+        dtstart_local,
         timezone,
         all_day,
         status,
@@ -175,6 +261,8 @@ pub fn parse_ics(input: &str) -> io::Result<Vec<CalendarEventIn>> {
     let mut stack = Vec::new();
     let mut properties = Vec::new();
     let mut events = Vec::new();
+    let mut aliases = BTreeMap::new();
+    let (mut tzid, mut location) = (None, None);
     let mut complete = false;
     while let Some(line) = lines.next() {
         if line.starts_with([' ', '\t']) {
@@ -210,14 +298,21 @@ pub fn parse_ics(input: &str) -> io::Result<Vec<CalendarEventIn>> {
                     if events.len() == MAX_EVENTS {
                         return Err(invalid("calendar snapshot exceeds event limit"));
                     }
-                    events.push(event(&properties)?);
-                    properties.clear();
+                    events.push(std::mem::take(&mut properties));
+                }
+                if component == "VTIMEZONE" && stack.as_slice() == ["VCALENDAR"] {
+                    let (id, zone) = (tzid.take(), location.take());
+                    if let (Some(id), Some(zone)) = (id, zone) {
+                        aliases.insert(id, zone);
+                    }
                 }
                 if stack.is_empty() {
                     complete = true;
                 }
             }
             _ if stack.as_slice() == ["VCALENDAR", "VEVENT"] => properties.push((key, params.into(), value.into())),
+            "TZID" if stack.as_slice() == ["VCALENDAR", "VTIMEZONE"] => tzid = Some(value.to_owned()),
+            "X-LIC-LOCATION" if stack.as_slice() == ["VCALENDAR", "VTIMEZONE"] => location = timezone_id(value.trim()),
             _ if stack.is_empty() => return Err(invalid("calendar property outside VCALENDAR")),
             _ => {}
         }
@@ -225,7 +320,7 @@ pub fn parse_ics(input: &str) -> io::Result<Vec<CalendarEventIn>> {
     if !complete || !stack.is_empty() {
         return Err(invalid("incomplete calendar snapshot"));
     }
-    Ok(events)
+    events.into_iter().map(|properties| event(&properties, &aliases)).collect()
 }
 
 pub enum Snapshot {
@@ -243,13 +338,13 @@ async fn send(request: RequestBuilder) -> io::Result<Response> {
     request.send().await.map_err(|_| invalid("calendar request failed"))
 }
 
-async fn response_text(mut response: Response) -> io::Result<String> {
+async fn response_text(mut response: Response, max_bytes: usize) -> io::Result<String> {
     if !response.status().is_success() {
         return Err(invalid("calendar source returned a non-success status"));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| invalid("calendar response was interrupted"))? {
-        if body.len() + chunk.len() > MAX_BYTES {
+        if chunk.len() > max_bytes - body.len() {
             return Err(invalid("calendar response exceeds size limit"));
         }
         body.extend_from_slice(&chunk);
@@ -293,7 +388,7 @@ pub async fn fetch_ics_source(client: &Client, url: &str, auth: Option<Auth<'_>>
                 return Err(invalid("calendar source did not return a complete snapshot"));
             }
             let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
-            (response_text(response).await?, etag)
+            (response_text(response, MAX_BYTES).await?, etag)
         }
         _ => return Err(invalid("unsupported calendar source scheme")),
     };
@@ -314,7 +409,7 @@ pub async fn fetch_caldav_source(client: &Client, url: &str, username: &str, pas
     if response.status() != StatusCode::MULTI_STATUS {
         return Err(invalid("CalDAV REPORT did not return multistatus"));
     }
-    let body = response_text(response).await?;
+    let body = response_text(response, MAX_BYTES).await?;
     let options = roxmltree::ParsingOptions { nodes_limit: 250_000, ..Default::default() };
     let document = roxmltree::Document::parse_with_options(&body, options).map_err(|_| invalid("invalid CalDAV XML"))?;
     let root = document.root_element();
@@ -385,46 +480,57 @@ fn google_date(value: &Value) -> io::Result<(DateTime<Utc>, bool)> {
     Ok((date.and_hms_opt(0, 0, 0).expect("valid midnight").and_utc(), true))
 }
 
-pub async fn fetch_google_calendar_api(client: &Client, credentials: &str, calendar_id: &str) -> io::Result<Snapshot> {
-    let assertion = google_assertion(credentials)?;
-    let response = send(
-        client
-            .post("https://oauth2.googleapis.com/token")
-            .form(&[("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", assertion.as_str())]),
-    )
-    .await?;
-    if response.status() != StatusCode::OK {
-        return Err(invalid("Google OAuth request failed"));
-    }
-    let auth: Value = serde_json::from_str(&response_text(response).await?).map_err(|_| invalid("invalid Google OAuth response"))?;
-    let token = auth["access_token"].as_str().ok_or_else(|| invalid("missing Google access token"))?;
-    let mut url = Url::parse("https://www.googleapis.com/calendar/v3/calendars/").expect("valid Google URL");
-    url.path_segments_mut().expect("hierarchical URL").pop_if_empty().push(calendar_id).push("events");
-    let mut page = None;
-    let mut events = Vec::new();
-    for _ in 0..100 {
-        let mut request = client.get(url.clone()).bearer_auth(token).query(&[("maxResults", "250")]);
-        if let Some(value) = page.as_deref() {
-            request = request.query(&[("pageToken", value)]);
-        }
-        let response = send(request).await?;
-        if response.status() != StatusCode::OK {
-            return Err(invalid("Google calendar did not return a complete page"));
-        }
-        let data: Value = serde_json::from_str(&response_text(response).await?).map_err(|_| invalid("invalid Google calendar response"))?;
+#[derive(Default)]
+struct GoogleSnapshot {
+    events: Vec<CalendarEventIn>,
+    masters: BTreeMap<String, usize>,
+    overrides: Vec<(usize, String)>,
+}
+
+impl GoogleSnapshot {
+    fn add_page(&mut self, data: &Value) -> io::Result<()> {
         for item in data["items"].as_array().ok_or_else(|| invalid("incomplete Google calendar response"))? {
             let field = |key: &str| item[key].as_str().unwrap_or_default();
-            if field("status") == "cancelled" && item["start"].is_null() {
+            let cancelled = field("status") == "cancelled";
+            let series = item["recurringEventId"].as_str().filter(|id| !id.is_empty());
+            let original = &item["originalStartTime"];
+            let recurrence_id = original["dateTime"].as_str().or_else(|| original["date"].as_str());
+            if cancelled && item["start"].is_null() && series.is_none() {
+                // Standalone deletion tombstone, not an exception to a recurring series.
                 continue;
             }
-            if events.len() == MAX_EVENTS {
+            if self.events.len() == MAX_EVENTS {
                 return Err(invalid("calendar snapshot exceeds event limit"));
             }
-            let (starts_at, all_day) = google_date(&item["start"])?;
-            let (ends_at, _) = google_date(&item["end"])?;
-            let uid = item["iCalUID"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| invalid("Google event has no iCalUID"))?;
-            let recurrence_id = item["originalStartTime"]["dateTime"].as_str().or_else(|| item["originalStartTime"]["date"].as_str());
-            events.push(CalendarEventIn {
+            if series.is_some() && recurrence_id.is_none() {
+                return Err(invalid("Google recurring instance has no original start"));
+            }
+            let start = if cancelled && item["start"].is_null() { original } else { &item["start"] };
+            let (starts_at, all_day) = google_date(start)?;
+            let ends_at = if cancelled && item["end"].is_null() { starts_at } else { google_date(&item["end"])?.0 };
+            let uid =
+                item["iCalUID"].as_str().filter(|v| !v.is_empty()).or(series).ok_or_else(|| invalid("Google event has no iCalUID"))?;
+            let timezone = start["timeZone"].as_str().or_else(|| data["timeZone"].as_str()).unwrap_or("UTC");
+            let recurrence = || item["recurrence"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            let dates = |name| {
+                recurrence_dates(
+                    recurrence().filter_map(|line| {
+                        let (property, value) = line.split_once(':')?;
+                        let (key, params) = property.split_once(';').unwrap_or((property, ""));
+                        (key == name).then_some((params, value))
+                    }),
+                    timezone,
+                    &BTreeMap::new(),
+                    name == "RDATE",
+                )
+            };
+            let index = self.events.len();
+            if let Some(series) = series {
+                self.overrides.push((index, series.into()));
+            } else if let Some(id) = item["id"].as_str() {
+                self.masters.insert(id.into(), index);
+            }
+            self.events.push(CalendarEventIn {
                 uid: uid.into(),
                 recurrence_id: recurrence_id.unwrap_or_default().into(),
                 title: field("summary").into(),
@@ -439,23 +545,169 @@ pub async fn fetch_google_calendar_api(client: &Client, credentials: &str, calen
                     .collect(),
                 starts_at,
                 ends_at,
-                timezone: item["start"]["timeZone"].as_str().or_else(|| data["timeZone"].as_str()).unwrap_or("UTC").into(),
+                timezone: timezone.into(),
+                dtstart_tz: (!all_day).then(|| timezone.into()),
+                dtstart_local: None,
                 all_day,
                 status: item["status"].as_str().unwrap_or("confirmed").into(),
-                rrule: item["recurrence"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .find_map(|s| s.strip_prefix("RRULE:"))
-                    .map(str::to_owned),
+                rrule: recurrence().find_map(|s| s.strip_prefix("RRULE:")).map(str::to_owned),
+                exdates: dates("EXDATE")?,
+                rdates: dates("RDATE")?,
                 etag: item["etag"].as_str().map(str::to_owned),
             });
         }
+        Ok(())
+    }
+
+    fn complete(mut self) -> Snapshot {
+        // Tombstones may only carry the Google event ID, and the master can be on a later page.
+        for (index, series) in self.overrides {
+            if let Some(&master) = self.masters.get(&series) {
+                self.events[index].uid = self.events[master].uid.clone();
+            }
+        }
+        Snapshot::Complete { events: self.events, etag: None }
+    }
+}
+
+pub async fn fetch_google_calendar_api(client: &Client, credentials: &str, calendar_id: &str) -> io::Result<Snapshot> {
+    let assertion = google_assertion(credentials)?;
+    let response = send(
+        client
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", assertion.as_str())]),
+    )
+    .await?;
+    if response.status() != StatusCode::OK {
+        return Err(invalid("Google OAuth request failed"));
+    }
+    let auth: Value =
+        serde_json::from_str(&response_text(response, MAX_BYTES).await?).map_err(|_| invalid("invalid Google OAuth response"))?;
+    let token = auth["access_token"].as_str().ok_or_else(|| invalid("missing Google access token"))?;
+    let mut url = Url::parse("https://www.googleapis.com/calendar/v3/calendars/").expect("valid Google URL");
+    url.path_segments_mut().expect("hierarchical URL").pop_if_empty().push(calendar_id).push("events");
+    google_calendar_pages(client, url, token, MAX_BYTES).await
+}
+
+async fn google_calendar_pages(client: &Client, url: Url, token: &str, mut remaining: usize) -> io::Result<Snapshot> {
+    let mut page = None;
+    let mut snapshot = GoogleSnapshot::default();
+    for _ in 0..100 {
+        let mut request = client.get(url.clone()).bearer_auth(token).query(&[("maxResults", "250"), ("showDeleted", "true")]);
+        if let Some(value) = page.as_deref() {
+            request = request.query(&[("pageToken", value)]);
+        }
+        let response = send(request).await?;
+        if response.status() != StatusCode::OK {
+            return Err(invalid("Google calendar did not return a complete page"));
+        }
+        let body = response_text(response, remaining).await?;
+        remaining -= body.len();
+        let data: Value = serde_json::from_str(&body).map_err(|_| invalid("invalid Google calendar response"))?;
+        snapshot.add_page(&data)?;
         page = data["nextPageToken"].as_str().map(str::to_owned);
         if page.is_none() {
-            return Ok(Snapshot::Complete { events, etag: None });
+            return Ok(snapshot.complete());
         }
     }
     Err(invalid("Google calendar snapshot exceeds page limit"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_gap_windows_aliases_and_unknown_tzids() {
+        let input = "BEGIN:VCALENDAR\n\
+            BEGIN:VEVENT\nUID:gap\nDTSTART;TZID=Eastern Standard Time:20260308T023000\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:alias\nDTSTART;TZID=Custom:20260308T090000\nEND:VEVENT\n\
+            BEGIN:VEVENT\nUID:unknown\nDTSTART;TZID=Unknown:20260308T090000\nEND:VEVENT\n\
+            BEGIN:VTIMEZONE\nTZID:Custom\nX-LIC-LOCATION:Europe/Berlin\nEND:VTIMEZONE\n\
+            END:VCALENDAR";
+        let events = parse_ics(input).unwrap();
+        assert_eq!(
+            events.iter().map(|event| (event.timezone.as_str(), event.starts_at.to_rfc3339())).collect::<Vec<_>>(),
+            [
+                ("America/New_York", "2026-03-08T07:30:00+00:00".into()),
+                ("Europe/Berlin", "2026-03-08T08:00:00+00:00".into()),
+                ("UTC", "2026-03-08T09:00:00+00:00".into()),
+            ]
+        );
+        assert_eq!(events[0].dtstart_local, Some("2026-03-08T02:30:00".parse().unwrap()));
+    }
+
+    #[test]
+    fn rdate_periods_normalize_explicit_ends_and_durations() {
+        let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:period\nDTSTART:20260101T090000Z\n\
+            RDATE;VALUE=PERIOD:20260102T090000Z/20260102T113000Z,20260103T090000Z/PT3H\n\
+            END:VEVENT\nEND:VCALENDAR";
+        assert_eq!(
+            parse_ics(input).unwrap()[0].rdates,
+            ["2026-01-02T09:00:00+00:00/2026-01-02T11:30:00+00:00", "2026-01-03T09:00:00+00:00/2026-01-03T12:00:00+00:00"]
+        );
+    }
+
+    #[tokio::test]
+    async fn google_snapshot_budget_applies_across_pages() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/events", listener.local_addr().unwrap())).unwrap();
+        let pages = [r#"{"items":[],"nextPageToken":"continue"}"#, r#"{"items":[]}"#];
+        let server = tokio::spawn(async move {
+            for body in pages {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build().unwrap();
+        let result = google_calendar_pages(&client, url, "fixture", pages.iter().map(|page| page.len()).sum::<usize>() - 1).await;
+        assert_eq!(result.err().unwrap().to_string(), "calendar response exceeds size limit");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn google_startless_cancellations_use_the_master_uid_across_pages() {
+        let mut snapshot = GoogleSnapshot::default();
+        snapshot
+            .add_page(&json!({"items":[
+                {"id":"deleted-standalone","status":"cancelled"},
+                {"id":"deleted-day","status":"cancelled","recurringEventId":"series-day",
+                 "originalStartTime":{"date":"2026-04-02"}},
+                {"id":"deleted-time","status":"cancelled","recurringEventId":"series-time",
+                 "originalStartTime":{"dateTime":"2026-04-02T09:00:00+02:00"}}
+            ]}))
+            .unwrap();
+        snapshot
+            .add_page(&json!({"items":[
+                {"id":"series-day","iCalUID":"ical-day","start":{"date":"2026-04-01"},"end":{"date":"2026-04-02"},
+                 "recurrence":["RRULE:FREQ=DAILY","EXDATE;VALUE=DATE:20260404"]},
+                {"id":"series-time","iCalUID":"ical-time","start":{"dateTime":"2026-04-01T09:00:00+02:00"},
+                 "end":{"dateTime":"2026-04-01T10:00:00+02:00"},"recurrence":["RRULE:FREQ=DAILY"]}
+            ]}))
+            .unwrap();
+        let Snapshot::Complete { events, .. } = snapshot.complete() else { unreachable!() };
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            (events[0].uid.as_str(), events[0].recurrence_id.as_str(), events[0].status.as_str()),
+            ("ical-day", "2026-04-02", "cancelled")
+        );
+        assert_eq!(events[0].starts_at.to_rfc3339(), "2026-04-02T00:00:00+00:00");
+        assert!(events[0].all_day);
+        assert_eq!((events[1].uid.as_str(), events[1].recurrence_id.as_str()), ("ical-time", "2026-04-02T09:00:00+02:00"));
+        assert_eq!(events[1].starts_at.to_rfc3339(), "2026-04-02T07:00:00+00:00");
+        assert_eq!(events[2].exdates, ["2026-04-04"]);
+    }
 }

@@ -208,7 +208,7 @@ pub fn router_with(state: AppState, pack_routes: Vec<(String, Router<AppState>)>
         .route("/generations/{id}/cancel", post(cancel_generation))
         .route("/generations/{id}/receipts", post(receipt))
         // Artifact bytes (renders, videos) are far past the JSON body limit.
-        .route("/generations/{id}/artifacts", post(upload_artifact).layer(axum::extract::DefaultBodyLimit::max(MAX_ARTIFACT_BYTES)))
+        .route("/generations/{id}/artifacts", post(upload_artifact))
         .route("/assets", get(assets))
         .route("/assets/{id}/select", post(select_asset))
         .route("/assets/{id}/content", get(asset_content))
@@ -911,7 +911,7 @@ async fn upload_look_image(
 ) -> R<Asset> {
     let mime = header(&h, axum::http::header::CONTENT_TYPE.as_str()).unwrap_or_default();
     let attested = h.get("x-attest-not-real-person").is_some_and(|value| value == "true");
-    call!(a, domain::look::upload(&s.hub, &a, id, &mime, attested, &body))
+    call!(a, domain::look::upload(&s.hub, &a, id, mime, attested, &body))
 }
 async fn add_look_source(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>, Json(b): Json<LookSourceIn>) -> R<Asset> {
     call!(a, domain::look::add_source(&s.hub, &a, id, b))
@@ -1071,8 +1071,16 @@ async fn workflows(State(s): State<AppState>, Caller(a): Caller) -> R<Vec<Workfl
 async fn accounts(State(s): State<AppState>, Caller(a): Caller) -> R<Vec<Account>> {
     call!(a, domain::system::accounts(&s.hub, &a))
 }
-async fn content_list(State(s): State<AppState>, Caller(a): Caller) -> R<Vec<ContentItem>> {
-    call!(a, domain::content::list(&s.hub, &a))
+async fn content_list(State(s): State<AppState>, Caller(a): Caller, Query(query): Query<ListPageQuery>) -> Result<Response, ApiErr> {
+    domain::content::list(&s.hub, &a, query).await.map(list_response).map_err(err(&a))
+}
+
+fn list_response<T: serde::Serialize>(page: ListPage<T>) -> Response {
+    let mut response = Json(page.items).into_response();
+    if let Some(cursor) = page.next_cursor {
+        response.headers_mut().insert(NEXT_CURSOR_HEADER, HeaderValue::try_from(cursor).expect("list cursor is ASCII"));
+    }
+    response
 }
 async fn create_brief(State(s): State<AppState>, Caller(a): Caller, Json(b): Json<CreateBriefIn>) -> R<ContentItem> {
     call!(a, domain::content::create_brief(&s.hub, &a, b))
@@ -1096,12 +1104,8 @@ async fn receipt(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uu
     call!(a, domain::production::record_receipt(&s.hub, &a, id, b))
 }
 
-/// Largest artifact a pipeline may upload. The bytes are buffered while the
-/// hash is verified and the object is finalized, so this is a memory bound too.
-const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
-
-fn header(h: &HeaderMap, name: &str) -> Option<String> {
-    h.get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    h.get(name).and_then(|v| v.to_str().ok())
 }
 
 /// `POST /v1/generations/{id}/artifacts`: raw output bytes with
@@ -1111,12 +1115,19 @@ async fn upload_artifact(
     Caller(a): Caller,
     Path(id): Path<Uuid>,
     h: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> R<GenerationRequest> {
     let source = header(&h, "x-artifact-source").unwrap_or_default();
     let sha256 = header(&h, "x-sha256").unwrap_or_default();
-    let mime = header(&h, axum::http::header::CONTENT_TYPE.as_str()).unwrap_or_else(|| "application/octet-stream".into());
-    call!(a, domain::production::upload_artifact(&s.hub, &a, id, &source, &mime, &sha256, &body))
+    let mime = header(&h, axum::http::header::CONTENT_TYPE.as_str()).unwrap_or("application/octet-stream");
+    let mut body = integrations::store::body_reader(body.into_data_stream());
+    domain::production::upload_artifact(&s.hub, &a, id, source, mime, sha256, &mut body).await.map(Json).map_err(|error| {
+        if error.code() == "artifact_too_large" {
+            ApiErr::coded(StatusCode::PAYLOAD_TOO_LARGE, error.code(), error.to_string(), a.correlation_id)
+        } else {
+            err(&a)(error)
+        }
+    })
 }
 async fn assets(State(s): State<AppState>, Caller(a): Caller) -> R<Vec<Asset>> {
     call!(a, domain::production::all_assets(&s.hub, &a))
@@ -1125,8 +1136,8 @@ async fn select_asset(State(s): State<AppState>, Caller(a): Caller, Path(id): Pa
     call!(a, domain::production::select_asset(&s.hub, &a, id, b))
 }
 async fn asset_content(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>) -> Result<Response, ApiErr> {
-    let (mime, bytes) = domain::production::asset_content(&s.hub, &a, id).await.map_err(err(&a))?;
-    let mut resp = bytes.into_response();
+    let (mime, reader) = domain::production::asset_content(&s.hub, &a, id).await.map_err(err(&a))?;
+    let mut resp = axum::body::Body::from_stream(integrations::store::asset_stream(reader)).into_response();
     resp.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
@@ -1178,8 +1189,8 @@ async fn resolve_intent(
 ) -> R<PublicationIntent> {
     call!(a, domain::release::resolve_intent(&s.hub, &a, id, b))
 }
-async fn relationships(State(s): State<AppState>, Caller(a): Caller) -> R<Vec<Relationship>> {
-    call!(a, domain::engagement::list(&s.hub, &a))
+async fn relationships(State(s): State<AppState>, Caller(a): Caller, Query(query): Query<ListPageQuery>) -> Result<Response, ApiErr> {
+    domain::engagement::list(&s.hub, &a, query).await.map(list_response).map_err(err(&a))
 }
 async fn relationship(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>) -> R<RelationshipDetail> {
     call!(a, domain::engagement::detail(&s.hub, &a, id))

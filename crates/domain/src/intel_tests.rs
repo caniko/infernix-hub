@@ -103,6 +103,81 @@ fn intel_config_rejects_unsafe_grants_and_invalid_source_ids() {
 }
 
 #[tokio::test]
+async fn failed_and_partial_intel_contacts_do_not_refresh_source_success() {
+    let Some((db, admin, database)) = test_database().await else { return };
+    let hub = test_hub(db.clone(), HubConfig { intel: config(), ..Default::default() });
+    let writer = actor("writer", Role::Ingest);
+    let reader = actor("reader", Role::Agent);
+    let mut input = batch("acme.feed", "Feed", Audience::CompanyInternal);
+    input.signals.clear();
+    for (status, stale) in [("failed", true), ("ok", false), ("failed", true), ("partial", true), ("ok", false)] {
+        input.run.status = serde_json::from_value(json!(status)).unwrap();
+        ingest_batch(&hub, &writer, input.clone(), None).await.unwrap();
+        let source = list_sources(&hub, &reader).await.unwrap().into_iter().find(|s| s.id == "acme.feed").unwrap();
+        assert_eq!(source.stale, stale, "run {status}");
+        assert!(source.last_ingest_at.is_some());
+        assert_eq!(source.last_status.unwrap().as_str(), status);
+        if status == "ok" {
+            sqlx::query("update intel_sources set last_success_at = now() - interval '61 seconds' where id = 'acme.feed'")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    }
+    db.close().await;
+    sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+}
+
+#[tokio::test]
+async fn intel_success_migration_uses_producer_audit_history_not_mail_promotions() {
+    let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") else { return };
+    use sqlx::{migrate::Migrate, postgres::PgConnectOptions};
+
+    let opts: PgConnectOptions = url.parse().unwrap();
+    let admin = sqlx::PgPool::connect_with(opts.clone()).await.unwrap();
+    let database = format!("hub_test_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {database}")).execute(&admin).await.unwrap();
+    let db = sqlx::PgPool::connect_with(opts.database(&database)).await.unwrap();
+    let mut conn = db.acquire().await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    for migration in MIGRATOR.iter().take_while(|m| m.version < 32) {
+        conn.apply(migration).await.unwrap();
+    }
+
+    sqlx::raw_sql(
+        "insert into intel_sources (id, company_id, last_status, last_ingest_at) values
+           ('history', 'acme', 'failed', '2026-01-03T00:00:00Z'),
+           ('fallback', 'acme', 'ok', '2026-01-03T00:00:00Z'),
+           ('mail-only', 'acme', 'partial', '2026-01-03T00:00:00Z');
+         insert into audit_log (at, actor, action, subject_type, subject_id, detail) values
+           ('2026-01-01T00:00:00Z', 'producer', 'intel.ingest', 'intel_source', 'history', '{\"status\":\"ok\"}'),
+           ('2026-01-02T00:00:00Z', 'producer', 'intel.ingest', 'intel_source', 'history', '{\"status\":\"ok\"}'),
+           ('2026-01-03T00:00:00Z', 'producer', 'intel.ingest', 'intel_source', 'history', '{\"status\":\"failed\"}'),
+           ('2026-01-04T00:00:00Z', 'member', 'intel.ingest', 'intel_source', 'history', '{\"status\":\"ok\",\"delivery_id\":\"mail1\"}'),
+           ('2026-01-04T00:00:00Z', 'member', 'intel.ingest', 'intel_source', 'mail-only', '{\"status\":\"ok\",\"delivery_id\":\"mail2\"}');
+         insert into intel_deliveries (company_id, source_id, operation, idempotency_key, request_sha256, receipt_json) values
+           ('acme', 'history', 'promotion', '1', 'h', '{\"delivery_id\":\"mail1\"}'),
+           ('acme', 'mail-only', 'promotion', '2', 'h', '{\"delivery_id\":\"mail2\"}');",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    MIGRATOR.run(&db).await.unwrap();
+    let actual: Vec<(String, Option<String>)> =
+        sqlx::query_as("select id, to_char(last_success_at at time zone 'UTC', 'YYYY-MM-DD') from intel_sources order by id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        actual,
+        [("fallback".into(), Some("2026-01-03".into())), ("history".into(), Some("2026-01-02".into())), ("mail-only".into(), None),]
+    );
+    db.close().await;
+    sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+}
+
+#[tokio::test]
 async fn intel_postgres_visibility_and_revision_lifecycle() {
     let Some((db, admin, database)) = test_database().await else {
         eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");

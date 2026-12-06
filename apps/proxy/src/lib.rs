@@ -6,6 +6,7 @@ mod management;
 mod pool;
 mod rolling;
 mod router;
+mod spool;
 pub mod verify;
 pub mod worker;
 
@@ -27,8 +28,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
 use config::Config;
 use contracts::providers::{
-    AccountError, AccountErrorKind, AccountErrorSource, ActivityExchangeIn, ProxyLogEntry, QuotaObservationState, QuotaStatus, QuotaWindow,
-    ResetGrant,
+    AccountError, AccountErrorKind, AccountErrorSource, ProxyLogEntry, QuotaObservationState, QuotaStatus, QuotaWindow, ResetGrant,
 };
 use error_classify::{account_secrets, classify_oauth_error, classify_upstream_http_error, local_error, probe_error, safe_label};
 pub use pool::Lane;
@@ -52,6 +52,7 @@ pub struct Proxy {
     pub(crate) source_host: String,
     pub(crate) source_user: String,
     state: Arc<RwLock<ProxyState>>,
+    activity: Arc<Mutex<spool::Spool>>,
     http: reqwest::Client,
     credential_changes: RwLock<()>,
     oauth_refresh: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -130,7 +131,6 @@ struct ProxyState {
     pool: Pool,
     usage_refreshes: HashMap<ProbeKey, UsageRefresh>,
     probe_generation: u64,
-    activity: VecDeque<ActivityExchangeIn>,
     logs: VecDeque<ProxyLogEntry>,
     recent_errors: VecDeque<RecentUpstreamError>,
     captures: Captures,
@@ -145,7 +145,6 @@ struct Captures {
     records: VecDeque<Value>,
 }
 
-const ACTIVITY_CAP: usize = 1024;
 const LOG_CAP: usize = 256;
 const CAPTURE_CAP: usize = 96;
 const CAPTURE_BYTES: usize = 64 * 1024;
@@ -206,11 +205,11 @@ impl Proxy {
             source_host,
             source_user,
             http,
+            activity: Arc::new(Mutex::new(spool::Spool::memory())),
             state: Arc::new(RwLock::new(ProxyState {
                 pool,
                 usage_refreshes: HashMap::new(),
                 probe_generation: 0,
-                activity: VecDeque::new(),
                 logs: VecDeque::new(),
                 recent_errors: VecDeque::new(),
                 captures: Captures::default(),

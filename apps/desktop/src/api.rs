@@ -198,7 +198,7 @@ pub async fn refresh_base(store: Store, client: HubClient) {
         Ok(v) => put(store.accounts, v),
         Err(e) => keep(store.accounts, e),
     }
-    match timed(client.content()).await {
+    match timed(client.content_page(&Default::default())).await {
         Ok(v) => put(store.content, v),
         Err(e) => keep(store.content, e),
     }
@@ -206,7 +206,7 @@ pub async fn refresh_base(store: Store, client: HubClient) {
         Ok(v) => put(store.intents, v),
         Err(e) => keep(store.intents, e),
     }
-    match timed(client.relationships()).await {
+    match timed(client.relationships_page(&Default::default())).await {
         Ok(v) => put(store.relationships, v),
         Err(e) => keep(store.relationships, e),
     }
@@ -215,19 +215,15 @@ pub async fn refresh_base(store: Store, client: HubClient) {
         Err(e) => keep(store.assets, e),
     }
 
-    ensure_selection((store.content).cloned(), store.selected_content, |item| item.id);
+    // Absence from the first page no longer means the item disappeared.
+    if store.selected_content.peek().is_none()
+        && let Some(item) = store.content.peek().data.as_ref().and_then(|page| page.items.first())
+    {
+        store.set_selected_content(Some(item.id));
+    }
     ensure_selection((store.news).cloned(), store.selected_news, |item| item.id);
     ensure_selection((store.personas).cloned(), store.selected_persona, |item| item.id);
     ensure_selection((store.projects).cloned(), store.selected_project, |item| item.id);
-    // No default thread: the view filters its list, so an automatic pick could
-    // be one the filter hides. Only drop a selection that no longer exists.
-    let mut selected_relationship = store.selected_relationship;
-    if let Some(items) = (store.relationships).cloned().data
-        && let Some(current) = selected_relationship.cloned()
-        && !items.iter().any(|item| item.id == current)
-    {
-        selected_relationship.set(None);
-    }
 
     store.set_poll_busy(false);
 }
@@ -247,6 +243,11 @@ pub async fn load_content_detail(store: Store, client: HubClient, id: Uuid) {
         Ok(detail) => {
             store.set_content_detail(Loaded::ready(detail.clone()));
             load_asset_bytes(store, client, &detail.assets).await;
+        }
+        Err(error) if error.access_lost() => {
+            let mut detail = Loaded::default();
+            detail.failed(error);
+            store.set_content_detail(detail);
         }
         Err(error) => keep(store.content_detail, error),
     }
@@ -271,6 +272,11 @@ pub async fn load_asset_bytes(store: Store, client: HubClient, assets: &[Asset])
 pub async fn load_relationship_detail(store: Store, client: HubClient, id: Uuid) {
     match timed(client.relationship(id)).await {
         Ok(detail) => store.set_relationship_detail(Loaded::ready(detail)),
+        Err(error) if error.access_lost() => {
+            let mut detail = Loaded::default();
+            detail.failed(error);
+            store.set_relationship_detail(detail);
+        }
         Err(error) => keep(store.relationship_detail, error),
     }
 }

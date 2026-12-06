@@ -465,7 +465,7 @@ mod tests {
             .unwrap();
         assert_eq!(publishers, 0, "pull providers never register a push collector");
         hub.db.close().await;
-        sqlx::query(&format!("drop database {name}")).execute(&admin).await.unwrap();
+        sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
         let _ = std::fs::remove_dir_all(settings.asset_dir);
     }
 

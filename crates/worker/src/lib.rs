@@ -11,6 +11,9 @@ use domain::{DResult, Hub, engagement, notifications, outbox, production, releas
 use serde_json::Value;
 use uuid::Uuid;
 
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(75);
+const APPROVAL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn classify(e: PortError, ambiguous_retry_safe: bool) -> Delivery {
     match e {
         PortError::Unreachable(m) => Delivery::Retry(m),
@@ -156,15 +159,12 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
         }
         outbox::PAPERCLIP_CREATE_APPROVAL => {
             let Some(release_id) = uuid_field(p, "release_revision_id") else { return Delivery::Dead("bad payload".into()) };
-            // Replay after a crash that lost only the outbox commit: the
-            // approval was created and recorded; do not create a second one.
-            match domain::sqlx::query_scalar::<_, bool>("select paperclip_approval_id is not null from release_revisions where id = $1")
-                .bind(release_id)
-                .fetch_optional(&hub.db)
-                .await
-            {
-                Ok(Some(true)) => return Delivery::Done,
-                Ok(_) => {}
+            match release::begin_approval_dispatch(hub, release_id, row).await {
+                Ok(release::ApprovalDispatch::Started) => {}
+                Ok(release::ApprovalDispatch::Recorded | release::ApprovalDispatch::Skipped) => return Delivery::Done,
+                Ok(release::ApprovalDispatch::Reconcile) => {
+                    return Delivery::Dead("approval dispatch already started; reconcile in Paperclip and use link-approval".into());
+                }
                 Err(e) => return Delivery::Retry(e.to_string()),
             }
             let req = ApprovalRequest {
@@ -181,10 +181,15 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
                     Ok(()) => Delivery::Done,
                     Err(e) => Delivery::Retry(e.to_string()),
                 },
-                // Paperclip 0.3.1 approvals have no idempotency key: an
-                // ambiguous create is dead-lettered and the operator links the
-                // approval that exists (`link-approval` verifies its hash).
-                Err(e) => classify(e, false),
+                Err(e @ (PortError::Unreachable(_) | PortError::Rejected { status: 429, .. })) => {
+                    match release::clear_approval_dispatch(hub, release_id, row).await {
+                        Ok(()) => Delivery::Retry(e.to_string()),
+                        Err(e) => Delivery::Retry(e.to_string()),
+                    }
+                }
+                // There is no remote idempotency key. A retry can only
+                // reconcile this dispatch, never send a second POST.
+                Err(e) => Delivery::Dead(format!("approval dispatch failed; reconcile in Paperclip before retrying: {e}")),
             }
         }
         outbox::WINDMILL_RUN_GENERATION => {
@@ -196,6 +201,12 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
             if let Err(e) = production::push_source_image(hub, gen_id).await {
                 return classify(e, true);
             }
+            match production::begin_windmill_dispatch(hub, gen_id, row).await {
+                Ok(production::WindmillDispatch::Started) => {}
+                Ok(production::WindmillDispatch::Changed) => return Delivery::Retry("generation changed before dispatch".into()),
+                Ok(production::WindmillDispatch::Deferred) => return Delivery::Defer(Duration::from_secs(5)),
+                Err(e) => return Delivery::Retry(e.to_string()),
+            }
             // A second procedure run could resubmit prompts; on an ambiguous
             // start we stop and let prompt reconciliation find the work.
             match hub.windmill.run_generation(&job).await {
@@ -203,7 +214,25 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
                     Ok(()) => Delivery::Done,
                     Err(e) => Delivery::Dead(format!("procedure {job_id} started but not recorded: {e}")),
                 },
-                Err(e) => classify(e, false),
+                Err(e @ (PortError::Unreachable(_) | PortError::Rejected { status: 429, .. })) => {
+                    match production::clear_windmill_dispatch(hub, gen_id, row).await {
+                        Ok(()) => Delivery::Retry(e.to_string()),
+                        Err(e) => Delivery::Retry(e.to_string()),
+                    }
+                }
+                Err(e) => Delivery::Dead(format!("procedure dispatch failed; reconcile before retrying: {e}")),
+            }
+        }
+        outbox::WINDMILL_CANCEL_JOB => {
+            let (Some(attempt_id), Some(job_id)) = (uuid_field(p, "attempt_id"), p["job_id"].as_str()) else {
+                return Delivery::Dead("bad payload".into());
+            };
+            match hub.windmill.cancel_job(job_id).await {
+                Ok(()) => match production::record_windmill_cancelled(hub, attempt_id).await {
+                    Ok(()) => Delivery::Done,
+                    Err(e) => Delivery::Retry(e.to_string()),
+                },
+                Err(e) => classify(e, true),
             }
         }
         production::PIPELINE_RUN => {
@@ -251,146 +280,155 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
     }
 }
 
-async fn record_failure(tx: &mut domain::sqlx::PgConnection, row: &outbox::OutboxRow, error: &str, permanent: bool) -> DResult<bool> {
-    let dead = outbox::fail(tx, row.id, error, permanent).await?;
-    if dead {
-        dead_letter_pipeline(tx, row, error).await?;
+async fn record_failure(tx: &mut domain::sqlx::PgConnection, row: &outbox::OutboxRow, error: &str, permanent: bool) -> DResult<()> {
+    match outbox::fail(tx, row, error, permanent).await? {
+        Some(true) => {
+            dead_letter_pipeline(tx, row, error).await?;
+            tracing::error!(%error, attempts = row.attempts + 1, "outbox item dead-lettered");
+        }
+        Some(false) => tracing::warn!(%error, attempts = row.attempts + 1, "outbox delivery will retry"),
+        None => tracing::warn!(id = %row.id, "outbox lease was superseded"),
     }
-    Ok(dead)
+    Ok(())
 }
 
-fn log_failure(error: &str, attempts: i32, dead: bool) {
-    if dead {
-        tracing::error!(%error, attempts, "outbox item dead-lettered");
-    } else {
-        tracing::warn!(%error, attempts, "outbox delivery will retry");
-    }
-}
-
-/// Deliver due outbox rows, one row per transaction.
-// ponytail: the row lock is held across the remote call; fine for one worker
-// and small batches, switch to a lease column if delivery gets slow. A crash
-// between a non-idempotent call and its record still replays it; approvals and
-// generations check their recorded effect first, which closes the common case.
+/// Deliver at most 32 rows, yielding after ten seconds between deliveries.
 pub async fn drain_outbox(hub: &Hub) -> DResult<usize> {
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut n = 0;
-    loop {
-        let mut tx = hub.db.begin().await?;
-        let rows = outbox::claim_due(&mut tx, 1).await?;
-        let Some(row) = rows.into_iter().next() else { return Ok(n) };
+    while n < 32 && Instant::now() < deadline {
+        let Some(row) = outbox::claim_due(&hub.db).await? else { break };
         let span = tracing::info_span!("outbox", topic = %row.topic, correlation_id = row.correlation_id.as_deref().unwrap_or(""));
-        let _g = span.enter();
-        let gen_id = match row.topic.as_str() {
-            outbox::WINDMILL_RUN_GENERATION => row.payload["generation_request_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
-            production::PIPELINE_RUN => row.payload["request"]["generation_request_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()),
-            _ => None,
-        };
-        // The ComfyUI procedure records its start; a pipeline submission
-        // guards itself in `deliver_pipeline`.
-        if row.topic == outbox::WINDMILL_RUN_GENERATION
-            && let Some(gen_id) = gen_id
-            && let Some((done, why)) = production::dispatch_blocker(hub, gen_id).await?
-        {
-            tracing::info!(%why, "generation command not sent");
-            let dead = if done {
-                outbox::mark_delivered(&mut tx, row.id).await?;
-                None
-            } else {
-                Some(record_failure(&mut tx, &row, &why, true).await?)
-            };
-            tx.commit().await?;
-            hub.record_worker_tick();
-            if let Some(dead) = dead {
-                log_failure(&why, row.attempts + 1, dead);
+        use tracing::Instrument as _;
+        match tokio::time::timeout(DELIVERY_TIMEOUT, deliver_claim(hub, &row).instrument(span)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                // A write may have reached its destination. Non-idempotent
+                // handlers reconcile their durable dispatch claim on replay.
+                let mut tx = hub.db.begin().await?;
+                record_failure(&mut tx, &row, "outbox delivery timed out; remote outcome unknown", false).await?;
+                tx.commit().await?;
             }
-            n += 1;
-            continue;
-        }
-        if let Some(gen_id) = gen_id
-            && let production::Admission::Defer(reason) = production::admission(hub, gen_id).await?
-        {
-            if outbox::defer(&mut tx, row.id, 5, &reason).await? {
-                tracing::info!(%reason, "generation awaiting GPU admission");
-                domain::sqlx::query(
-                    "insert into audit_log (actor, action, subject_type, subject_id, detail) values ('system:worker', 'generation.awaiting_admission', 'generation', $1, $2)",
-                )
-                .bind(gen_id.to_string())
-                .bind(serde_json::json!({ "reason": reason }))
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-            hub.record_worker_tick();
-            n += 1;
-            continue;
-        }
-        let delivery = deliver(hub, &row).await;
-        let failure = match &delivery {
-            Delivery::Retry(e) | Delivery::Dead(e) => {
-                Some((e, record_failure(&mut tx, &row, e, matches!(delivery, Delivery::Dead(_))).await?))
-            }
-            Delivery::Done => {
-                outbox::mark_delivered(&mut tx, row.id).await?;
-                None
-            }
-            Delivery::Defer(wait) => {
-                tracing::info!(secs = wait.as_secs(), "outbox delivery deferred by its handler");
-                outbox::defer(&mut tx, row.id, wait.as_secs() as i64, "deferred by topic handler").await?;
-                None
-            }
-        };
-        tx.commit().await?;
-        hub.record_worker_tick();
-        if let Some((error, dead)) = failure {
-            log_failure(error, row.attempts + 1, dead);
         }
         n += 1;
     }
+    Ok(n)
 }
 
-/// One reconciliation pass over every open external receipt.
+async fn deliver_claim(hub: &Hub, row: &outbox::OutboxRow) -> DResult<()> {
+    let gen_id = match row.topic.as_str() {
+        outbox::WINDMILL_RUN_GENERATION => uuid_field(&row.payload, "generation_request_id"),
+        production::PIPELINE_RUN => uuid_field(&row.payload["request"], "generation_request_id"),
+        _ => None,
+    };
+    // The ComfyUI procedure records its own start; a pipeline submission
+    // guards itself in `deliver_pipeline`.
+    if row.topic == outbox::WINDMILL_RUN_GENERATION
+        && let Some(gen_id) = gen_id
+        && let Some((done, why)) = production::dispatch_blocker(hub, gen_id).await?
+    {
+        tracing::info!(%why, "generation command not sent");
+        let mut tx = hub.db.begin().await?;
+        if done {
+            outbox::mark_delivered(&mut tx, row).await?;
+        } else {
+            record_failure(&mut tx, row, &why, true).await?;
+        }
+        return Ok(tx.commit().await?);
+    }
+    if let Some(gen_id) = gen_id
+        && let production::Admission::Defer(reason) = production::admission(hub, gen_id).await?
+    {
+        let mut tx = hub.db.begin().await?;
+        if outbox::defer(&mut tx, row, 5, &reason).await? {
+            tracing::info!(%reason, "generation awaiting GPU admission");
+            domain::sqlx::query(
+                "insert into audit_log (actor, action, subject_type, subject_id, detail) values ('system:worker', 'generation.awaiting_admission', 'generation', $1, $2)",
+            )
+            .bind(gen_id.to_string())
+            .bind(serde_json::json!({ "reason": reason }))
+            .execute(&mut *tx)
+            .await?;
+        }
+        return Ok(tx.commit().await?);
+    }
+    let delivery = deliver(hub, row).await;
+    let mut tx = hub.db.begin().await?;
+    match delivery {
+        Delivery::Retry(e) => record_failure(&mut tx, row, &e, false).await?,
+        Delivery::Dead(e) => record_failure(&mut tx, row, &e, true).await?,
+        Delivery::Done => outbox::mark_delivered(&mut tx, row).await?,
+        Delivery::Defer(wait) => {
+            tracing::info!(secs = wait.as_secs(), "outbox delivery deferred by its handler");
+            outbox::defer(&mut tx, row, wait.as_secs() as i64, "deferred by topic handler").await?;
+        }
+    }
+    Ok(tx.commit().await?)
+}
+
+/// One bounded reconciliation pass over open external receipts.
 pub async fn reconcile(hub: &Hub) -> DResult<()> {
     reconcile_inner(hub, None).await
 }
 
+async fn reconcile_prompts(hub: &Hub) -> DResult<()> {
+    let prompts = production::open_prompts(hub).await?;
+    domain::ports::for_each_status(prompts.into_iter(), |prompt| async move {
+        match production::reconcile_prompt(hub, &prompt).await {
+            Ok(()) => {}
+            Err(e @ domain::DomainError::Db(_)) => return Err(e),
+            Err(error) => tracing::warn!(prompt = %prompt.prompt_id, %error, "prompt reconciliation failed"),
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn reconcile_approvals(hub: &Hub) -> DResult<()> {
+    let releases = release::releases_in_review(hub).await?;
+    domain::ports::for_each_status(releases.into_iter(), |(release_id, approval_id)| async move {
+        let message = match tokio::time::timeout(APPROVAL_READ_TIMEOUT, hub.paperclip.get_approval(&approval_id)).await {
+            Ok(Ok(view)) => {
+                if let Err(error) = release::apply_approval(hub, release_id, &view).await {
+                    tracing::warn!(%release_id, %approval_id, %error, "approval reconciliation failed");
+                    return Err(error);
+                }
+                return Ok(());
+            }
+            Ok(Err(PortError::NotFound)) => {
+                tracing::warn!(%release_id, %approval_id, "approval no longer exists");
+                return Ok(());
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "approval lookup timed out".into(),
+        };
+        tracing::warn!(%release_id, %approval_id, %message, "approval lookup failed");
+        Err(domain::DomainError::Unavailable { code: "paperclip_approval_read", message })
+    })
+    .await
+}
+
 async fn reconcile_inner(hub: &Hub, postiz_pacing: Option<(&mut Option<Instant>, Duration)>) -> DResult<()> {
-    // Local repairs first: pipeline deadlines and stranded generations never
-    // wait behind a remote read.
-    production::reconcile_pipeline_deadlines(hub).await?;
-    hub.record_worker_tick();
-    for p in production::open_prompts(hub).await? {
-        if let Err(e) = production::reconcile_prompt(hub, &p).await {
-            tracing::warn!(prompt_id = %p.prompt_id, error = %e, "prompt reconcile failed");
-        }
-        hub.record_worker_tick();
-    }
-    hub.record_worker_tick();
-    for (release_id, approval_id) in release::releases_in_review(hub).await? {
-        match hub.paperclip.get_approval(&approval_id).await {
-            Ok(view) => release::apply_approval(hub, release_id, &view).await?,
-            Err(e) => tracing::warn!(%approval_id, error = %e, "approval read failed"),
-        }
-        hub.record_worker_tick();
-    }
-    hub.record_worker_tick();
-    if let Some((last, interval)) = postiz_pacing {
-        let include_postiz = last.is_none_or(|at| at.elapsed() >= interval);
-        if include_postiz {
+    // Repair local deadlines before polling the backends.
+    let result = production::reconcile_pipeline_deadlines(hub).await;
+    let include_postiz = if let Some((last, interval)) = postiz_pacing {
+        let include = last.is_none_or(|at| at.elapsed() >= interval);
+        if include {
             *last = Some(Instant::now());
         }
-        release::reconcile_intents_filtered(hub, include_postiz).await?;
+        include
     } else {
-        release::reconcile_intents(hub).await?;
-    }
-    hub.record_worker_tick();
-    engagement::reconcile_replies(hub).await?;
-    hub.record_worker_tick();
-    // Each bounded poll batch (20 at up to 5 s per read) gets its own heartbeat.
-    production::reconcile_procedures(hub).await?;
-    hub.record_worker_tick();
-    production::reconcile_pipeline_runs(hub).await?;
-    hub.record_worker_tick();
-    Ok(())
+        true
+    };
+    let (prompts, approvals, publications, replies, procedures, pipelines) = tokio::join!(
+        reconcile_prompts(hub),
+        reconcile_approvals(hub),
+        release::reconcile_intents_filtered(hub, include_postiz),
+        engagement::reconcile_replies(hub),
+        production::reconcile_procedures(hub),
+        production::reconcile_pipeline_runs(hub),
+    );
+    result.and(prompts).and(approvals).and(publications).and(replies).and(procedures).and(pipelines)
 }
 
 /// Outbox + reconcile, for tests and the `dev` loop.
@@ -399,15 +437,15 @@ pub async fn tick(hub: &Hub) -> DResult<()> {
 }
 
 async fn tick_inner(hub: &Hub, postiz_pacing: Option<(&mut Option<Instant>, Duration)>) -> DResult<()> {
-    hub.record_worker_tick();
-    drain_outbox(hub).await?;
-    reconcile_inner(hub, postiz_pacing).await
+    let drain = drain_outbox(hub).await;
+    let reconcile = reconcile_inner(hub, postiz_pacing).await;
+    let result = drain.and(reconcile);
+    hub.record_worker_tick(&result);
+    result
 }
 
-/// Long-running worker: periodic ticks plus `/ws` progress listeners
-/// (reconnecting; history reconciliation stays authoritative). An engine with
-/// `capabilities.on_demand` (socket-activated, idle-exits) only gets a
-/// job-scoped subscription while one of its prompts is open.
+/// Long-running worker: periodic ticks plus one reconnecting progress
+/// listener per engine with open prompts. History remains authoritative.
 pub async fn run(hub: Hub, every: Duration) {
     hub.mark_worker_started();
     let _postiz_sync = (hub.config.postiz_periodic_sync && hub.postiz_data.is_some()).then(|| {
@@ -426,40 +464,15 @@ pub async fn run(hub: Hub, every: Duration) {
                         tracing::warn!(error = %e, "Postiz sync failed");
                     }
                 }
-                hub.record_worker_tick();
             }
         }))
     });
-    let engines: Vec<(String, String, bool)> =
-        domain::sqlx::query_as("select id, base_url, coalesce(capabilities ->> 'on_demand', 'false') = 'true' from engine_instances")
-            .fetch_all(&hub.db)
-            .await
-            .unwrap_or_default();
-    for (id, url, on_demand) in engines {
+    let engines: Vec<(String, String)> =
+        domain::sqlx::query_as("select id, base_url from engine_instances").fetch_all(&hub.db).await.unwrap_or_default();
+    let mut listeners = Vec::with_capacity(engines.len());
+    for (id, url) in engines {
         let hub = hub.clone();
-        if on_demand {
-            tokio::spawn(async move { listen_on_demand(hub, id, url, every).await });
-            continue;
-        }
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(1);
-            loop {
-                let (tx, mut rx) = tokio::sync::mpsc::channel(256);
-                let comfy = hub.comfy.clone();
-                let url2 = url.clone();
-                let sub = tokio::spawn(async move { comfy.subscribe(&url2, &production::comfy_client_id(), tx).await });
-                while let Some(ev) = rx.recv().await {
-                    backoff = Duration::from_secs(1);
-                    if let Err(e) = apply_progress(&hub, &ev).await {
-                        tracing::warn!(error = %e, "progress update failed");
-                    }
-                }
-                let result = sub.await;
-                tracing::info!(engine = %id, ?result, "progress socket closed; reconnecting");
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
-            }
-        });
+        listeners.push(AbortOnDrop(tokio::spawn(async move { listen_while_open(hub, id, url, every).await })));
     }
     let secs = std::env::var("HUB_POSTIZ_RECONCILE_INTERVAL_SECS").ok().and_then(|value| value.parse::<u64>().ok()).unwrap_or(30);
     let postiz_interval = Duration::from_secs(secs.max(5));
@@ -478,7 +491,7 @@ pub async fn run(hub: Hub, every: Duration) {
 /// Record one progress event and reconcile on a terminal hint.
 async fn apply_progress(hub: &Hub, ev: &domain::ports::ProgressEvent) -> DResult<()> {
     let Some(prompt_id) = production::record_progress(hub, ev).await? else { return Ok(()) };
-    if let Some(p) = production::open_prompts(hub).await?.into_iter().find(|p| p.prompt_id == prompt_id) {
+    if let Some(p) = production::open_prompt(hub, &prompt_id).await? {
         production::reconcile_prompt(hub, &p).await?;
     }
     Ok(())
@@ -495,41 +508,45 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-/// Subscribe per open prompt, never for the process lifetime: the socket closes
-/// as soon as its prompt reaches a terminal state, so the engine may idle-exit.
-async fn listen_on_demand(hub: Hub, engine_id: String, url: String, every: Duration) {
-    let mut subscribed: std::collections::BTreeMap<String, AbortOnDrop<()>> = std::collections::BTreeMap::new();
+/// Engines register a single socket per client ID, shared by all their prompts.
+async fn listen_while_open(hub: Hub, engine_id: String, url: String, every: Duration) {
+    let mut listener: Option<AbortOnDrop<()>> = None;
     loop {
-        let open: Vec<String> = production::open_prompts(&hub)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.engine_id == engine_id)
-            .map(|p| p.prompt_id)
-            .collect();
-        // Dropping a guard aborts its socket: that is what lets the engine idle.
-        subscribed.retain(|prompt_id, _| open.contains(prompt_id));
-        for prompt_id in open {
-            if subscribed.contains_key(&prompt_id) {
-                continue;
-            }
-            let hub = hub.clone();
-            let url = url.clone();
-            let task = tokio::spawn(async move {
-                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-                let comfy = hub.comfy.clone();
-                // Owning the spawned socket keeps it abortable: dropping this
-                // guard (including by aborting the task) closes the connection.
-                let _sub = AbortOnDrop(tokio::spawn(async move { comfy.subscribe(&url, &production::comfy_client_id(), tx).await }));
-                while let Some(ev) = rx.recv().await {
-                    if let Err(e) = apply_progress(&hub, &ev).await {
-                        tracing::warn!(error = %e, "progress update failed");
-                    }
+        match production::has_open_prompts(&hub, &engine_id).await {
+            Ok(false) => {
+                if let Some(mut task) = listener.take() {
+                    task.0.abort();
+                    let _ = (&mut task.0).await;
                 }
-            });
-            subscribed.insert(prompt_id, AbortOnDrop(task));
+            }
+            Ok(true) if listener.is_none() => {
+                let (hub, engine_id, url) = (hub.clone(), engine_id.clone(), url.clone());
+                listener = Some(AbortOnDrop(tokio::spawn(async move { listen_progress(hub, &engine_id, &url).await })));
+            }
+            Ok(true) => {}
+            Err(error) => tracing::warn!(%engine_id, %error, "could not read open prompts"),
         }
         tokio::time::sleep(every).await;
+    }
+}
+
+async fn listen_progress(hub: Hub, engine_id: &str, url: &str) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let progress = async {
+            while let Some(ev) = rx.recv().await {
+                backoff = Duration::from_secs(1);
+                if let Err(error) = apply_progress(&hub, &ev).await {
+                    tracing::warn!(%error, "progress update failed");
+                }
+            }
+        };
+        let client_id = production::comfy_client_id();
+        let (result, ()) = tokio::join!(hub.comfy.subscribe(url, &client_id, tx), progress);
+        tracing::info!(engine = %engine_id, ?result, "progress socket closed; reconnecting");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -571,7 +588,7 @@ mod tests {
             let _flag = flag;
             std::future::pending::<()>().await;
         });
-        // Drop the owner the way `subscribed.retain` does when a prompt ends.
+        // Drop the owner the way the engine watcher does when no prompts remain.
         let owner = AbortOnDrop(sub);
         drop(owner);
         for _ in 0..200 {

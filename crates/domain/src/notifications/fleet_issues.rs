@@ -551,23 +551,32 @@ mod tests {
         // Only exhausted transient creates are re-armed, with new payloads but
         // the same remote idempotency key in case a previous attempt succeeded.
         let id_for = |generation| format!("{}g{generation}", create_prefix(next));
-        let row: Uuid = sqlx::query_scalar("update outbox set attempts = $2 where idempotency_key = $1 returning id")
-            .bind(id_for(0))
-            .bind(outbox::MAX_ATTEMPTS - 2)
-            .fetch_one(&db)
-            .await
-            .unwrap();
+        let row: Uuid =
+            sqlx::query_scalar("update outbox set attempts = $2, next_attempt_at = '-infinity' where idempotency_key = $1 returning id")
+                .bind(id_for(0))
+                .bind(outbox::MAX_ATTEMPTS - 2)
+                .fetch_one(&db)
+                .await
+                .unwrap();
         let mut conn = db.acquire().await.unwrap();
-        assert!(!outbox::fail(&mut conn, row, "network", false).await.unwrap());
-        assert!(outbox::fail(&mut conn, row, "network", false).await.unwrap());
-        assert!(!outbox::fail(&mut conn, row, "network", false).await.unwrap());
+        let first = outbox::claim_due(&db).await.unwrap().unwrap();
+        assert_eq!(first.id, row);
+        assert_eq!(outbox::fail(&mut conn, &first, "network", false).await.unwrap(), Some(false));
+        sqlx::query("update outbox set next_attempt_at = '-infinity' where id = $1").bind(row).execute(&db).await.unwrap();
+        let second = outbox::claim_due(&db).await.unwrap().unwrap();
+        assert_eq!(second.id, row);
+        assert_eq!(outbox::fail(&mut conn, &second, "network", false).await.unwrap(), Some(true));
+        assert_eq!(outbox::fail(&mut conn, &first, "network", false).await.unwrap(), None);
         sync(&hub, "fleet", vec![new.clone()]).await.unwrap();
         let (id, retry): (Uuid, Value) =
             sqlx::query_as("select id, payload from outbox where idempotency_key = $1").bind(id_for(1)).fetch_one(&db).await.unwrap();
         assert_eq!(retry["priority"], "critical");
         assert!(retry["description"].as_str().unwrap().contains("gpu"));
         assert_eq!(retry["origin_key"], payloads(&db, next, outbox::PAPERCLIP_CREATE_ISSUE).await[0]["origin_key"]);
-        assert!(outbox::fail(&mut conn, id, "permanent 4xx: 404 invalid route", true).await.unwrap());
+        sqlx::query("update outbox set next_attempt_at = '-infinity' where id = $1").bind(id).execute(&db).await.unwrap();
+        let claim = outbox::claim_due(&db).await.unwrap().unwrap();
+        assert_eq!(claim.id, id);
+        assert_eq!(outbox::fail(&mut conn, &claim, "permanent 4xx: 404 invalid route", true).await.unwrap(), Some(true));
         sync(&hub, "fleet", vec![new]).await.unwrap();
         assert_eq!(payloads(&db, next, outbox::PAPERCLIP_CREATE_ISSUE).await.len(), 2);
         drop(conn);
@@ -621,6 +630,6 @@ mod tests {
         .unwrap();
         assert_eq!(crate::migration_status(&db).await.unwrap().ahead, vec![9999]);
         db.close().await;
-        sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+        sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
     }
 }

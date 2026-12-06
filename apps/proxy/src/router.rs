@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    ACTIVITY_CAP, CAPTURE_BYTES, Proxy, RecentUpstreamError,
+    CAPTURE_BYTES, Proxy, RecentUpstreamError,
     config::matches_secret,
     error_classify::{
         ERROR_BODY_LIMIT, account_secrets, classify_sse_error, classify_upstream_http_error, google_expired_credentials,
@@ -4296,6 +4296,7 @@ impl Exchange {
             events.push(terminal);
             state.captures.push(events);
         }
+        drop(state);
         let last = self.attempts.last();
         let row = ActivityExchangeIn {
             source_exchange_id: self.id,
@@ -4344,10 +4345,10 @@ impl Exchange {
         {
             return;
         }
-        if state.activity.len() == ACTIVITY_CAP {
-            state.activity.pop_front();
+        let activity = self.proxy.activity.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || activity.blocking_lock().push(row)).await {
+            tracing::error!(%error, "proxy activity spool writer stopped");
         }
-        state.activity.push_back(row);
     }
 }
 
@@ -4372,8 +4373,8 @@ async fn google_finish_without_an_alternate_keeps_completed_attempt_usage() {
     exchange.complete_attempt(Usage { input: 100, cached: 20, ..Usage::default() }, Some(42));
     let finished_at = exchange.attempts[0].finished_at.unwrap();
     exchange.finish(Some(StatusCode::SERVICE_UNAVAILABLE), "unavailable", Usage::default(), None, None).await;
-    let state = proxy.state.read().await;
-    let attempt = &state.activity.back().unwrap().attempts[0];
+    let activity = proxy.activity.lock().await;
+    let attempt = &activity.back().unwrap().attempts[0];
     assert_eq!((attempt.input_tokens, attempt.cache_read_tokens, attempt.latency_ms), (100, 20, Some(42)));
     assert_eq!(attempt.finished_at, Some(finished_at));
 }
@@ -4389,12 +4390,13 @@ async fn finish_skips_empty_model_zero_token_metadata_exchanges() {
 
     let metadata = Exchange::new(proxy.clone(), Lane::Google, "", None, None, None, ActivityPurpose::Ordinary);
     metadata.finish(Some(StatusCode::OK), "success", Usage::default(), Some(5), None).await;
-    assert!(proxy.state.read().await.activity.is_empty());
+    assert!(proxy.activity.lock().await.is_empty());
 
     let inference = Exchange::new(proxy.clone(), Lane::Google, "gemini-2.5-pro", None, None, None, ActivityPurpose::Ordinary);
     inference.finish(Some(StatusCode::OK), "success", Usage::default(), Some(12), None).await;
-    assert_eq!(proxy.state.read().await.activity.len(), 1);
-    assert_eq!(proxy.state.read().await.activity[0].effective_model, "gemini-2.5-pro");
+    let activity = proxy.activity.lock().await;
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].effective_model, "gemini-2.5-pro");
 }
 
 /// Capture structure and usage, never arbitrary text, object keys, or numbers outside

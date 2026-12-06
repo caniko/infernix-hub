@@ -551,7 +551,7 @@ pub async fn list_sources(hub: &Hub, actor: &Actor) -> DResult<Vec<IntelSourceSt
            select p.id, p.company_id, p.policy_version, p.default_audience, s.last_ingest_at, s.last_event_at, s.last_status,
              s.last_error_code, case when p.monitor then s.last_error_detail end as last_error_detail,
              case when p.monitor then coalesce(s.watermark, '{}'::jsonb) end as watermark,
-             (s.last_ingest_at is null or extract(epoch from now() - s.last_ingest_at) >= p.stale_after_secs) as stale,
+             (s.last_success_at is null or extract(epoch from now() - s.last_success_at) >= p.stale_after_secs) as stale,
              p.stale_after_secs
            from jsonb_to_recordset($1) as p(id text, company_id text, policy_version int, default_audience text,
                stale_after_secs numeric, monitor bool)

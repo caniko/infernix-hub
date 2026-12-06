@@ -211,14 +211,73 @@ pub fn approval_matches(rel: &ReleaseRevision, view: &ApprovalView) -> DResult<(
     Ok(())
 }
 
+pub enum ApprovalDispatch {
+    Started,
+    Recorded,
+    Skipped,
+    Reconcile,
+}
+
+/// Persist the dispatch before sending a POST. Once marked, the absence of an
+/// approval ID is ambiguous and requires an operator to link the remote ID.
+pub async fn begin_approval_dispatch(hub: &Hub, release_id: Uuid, row: &outbox::OutboxRow) -> DResult<ApprovalDispatch> {
+    let mut tx = hub.db.begin().await?;
+    let updated = if outbox::lock_claim(&mut tx, row).await? {
+        sqlx::query(
+            "update release_revisions set approval_dispatch_started_at = now()
+             where id = $1 and state = 'in_review' and paperclip_approval_id is null and approval_dispatch_started_at is null",
+        )
+        .bind(release_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+    } else {
+        0
+    };
+    tx.commit().await?;
+    if updated != 0 {
+        return Ok(ApprovalDispatch::Started);
+    }
+    let (recorded, skipped): (bool, bool) = sqlx::query_as(
+        "select paperclip_approval_id is not null, state <> 'in_review' and approval_dispatch_started_at is null
+         from release_revisions where id = $1",
+    )
+    .bind(release_id)
+    .fetch_optional(&hub.db)
+    .await?
+    .ok_or(DomainError::NotFound("release revision"))?;
+    Ok(if recorded {
+        ApprovalDispatch::Recorded
+    } else if skipped {
+        ApprovalDispatch::Skipped
+    } else {
+        ApprovalDispatch::Reconcile
+    })
+}
+
+/// Only a definite pre-execution refusal can reopen the current approval dispatch.
+pub async fn clear_approval_dispatch(hub: &Hub, release_id: Uuid, row: &outbox::OutboxRow) -> DResult<()> {
+    let mut tx = hub.db.begin().await?;
+    if outbox::lock_claim(&mut tx, row).await? {
+        sqlx::query("update release_revisions set approval_dispatch_started_at = null where id = $1 and paperclip_approval_id is null")
+            .bind(release_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(tx.commit().await?)
+}
+
 /// Record the created approval id (worker, after outbox delivery).
 pub async fn record_approval_created(hub: &Hub, release_id: Uuid, approval_id: &str) -> DResult<()> {
     let mut tx = hub.db.begin().await?;
-    sqlx::query("update release_revisions set paperclip_approval_id = $2 where id = $1 and paperclip_approval_id is null")
+    let updated = sqlx::query("update release_revisions set paperclip_approval_id = $2 where id = $1 and paperclip_approval_id is null")
         .bind(release_id)
         .bind(approval_id)
         .execute(&mut *tx)
         .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(());
+    }
     audit(&mut tx, &Actor::system(), "release.approval_created", "release", release_id, json!({ "approval_id": approval_id })).await?;
     tx.commit().await?;
     Ok(())
@@ -344,7 +403,12 @@ pub async fn apply_approval(hub: &Hub, release_id: Uuid, view: &ApprovalView) ->
 
 pub async fn releases_in_review(hub: &Hub) -> DResult<Vec<(Uuid, String)>> {
     Ok(sqlx::query_as(
-        "select id, paperclip_approval_id from release_revisions where state = 'in_review' and paperclip_approval_id is not null",
+        "with picked as (
+            select id from release_revisions where state = 'in_review' and paperclip_approval_id is not null
+            order by approval_polled_at nulls first, id limit 20 for update skip locked
+         )
+         update release_revisions r set approval_polled_at = now() from picked p
+         where r.id = p.id returning r.id, r.paperclip_approval_id",
     )
     .fetch_all(&hub.db)
     .await?)
@@ -838,23 +902,30 @@ pub async fn reconcile_intents_filtered(hub: &Hub, include_postiz: bool) -> DRes
         transport: Option<String>,
         provider_post_id: Option<String>,
         submitted_at: DateTime<Utc>,
+        polled_at: DateTime<Utc>,
     }
 
     let default_is_postiz = hub.channels.get("postiz").is_some_and(|p| Arc::ptr_eq(p, &hub.publisher));
     let attempts: Vec<Attempt> = sqlx::query_as(
-        "select i.id, i.account_id, d.idempotency_key, a->>'transport' as transport, i.provider_post_id, d.created_at as submitted_at
-         from publication_intents i
-         join delivery_attempts d on d.intent_id = i.id and d.attempt = (select max(attempt) from delivery_attempts where intent_id = i.id)
-         join release_revisions r on r.id = i.release_revision_id
-         left join lateral jsonb_array_elements(r.actions) a on a->>'account_id' = i.account_id
-         where (i.state in ('accepted', 'outcome_unknown') and ($1 or coalesce(a->>'transport', $2) is distinct from 'postiz'))
-            or (i.state = 'submitting' and i.claimed_at < now() - interval '2 minutes')",
+        "with picked as (
+           select i.id, i.account_id, d.idempotency_key, a->>'transport' as transport, i.provider_post_id, d.created_at as submitted_at
+           from publication_intents i
+           join lateral (select idempotency_key, created_at from delivery_attempts where intent_id = i.id order by attempt desc limit 1) d on true
+           join release_revisions r on r.id = i.release_revision_id
+           left join lateral jsonb_array_elements(r.actions) a on a->>'account_id' = i.account_id
+           where ((i.state in ('accepted', 'outcome_unknown') and ($1 or coalesce(a->>'transport', $2) is distinct from 'postiz'))
+              or (i.state = 'submitting' and i.claimed_at < now() - interval '2 minutes'))
+             and (i.reconcile_leased_until is null or i.reconcile_leased_until <= now())
+           order by i.last_reconciled_at nulls first, i.id limit 32 for update of i skip locked
+         )
+         update publication_intents i set last_reconciled_at = now(), reconcile_leased_until = now() + interval '1 minute' from picked p
+         where i.id = p.id returning p.*, i.last_reconciled_at as polled_at",
     )
     .bind(include_postiz)
     .bind(default_is_postiz.then_some("postiz"))
     .fetch_all(&hub.db)
     .await?;
-    let mut groups = BTreeMap::<_, (_, Vec<Uuid>, Vec<LookupRequest>)>::new();
+    let mut groups = BTreeMap::<_, (_, Vec<_>, Vec<_>)>::new();
     for attempt in attempts {
         let intent_id = attempt.id;
         let publisher = match publisher_for(&hub.channels, &hub.publisher, attempt.transport.as_deref()) {
@@ -864,8 +935,8 @@ pub async fn reconcile_intents_filtered(hub: &Hub, include_postiz: bool) -> DRes
                 continue;
             }
         };
-        let (_, ids, requests) = groups.entry(Arc::as_ptr(publisher).cast::<()>().addr()).or_insert_with(|| (publisher, vec![], vec![]));
-        ids.push(intent_id);
+        let (_, claims, requests) = groups.entry(Arc::as_ptr(publisher).cast::<()>().addr()).or_insert_with(|| (publisher, vec![], vec![]));
+        claims.push((intent_id, attempt.polled_at));
         requests.push(LookupRequest {
             account_id: attempt.account_id,
             idempotency_key: attempt.idempotency_key,
@@ -873,17 +944,25 @@ pub async fn reconcile_intents_filtered(hub: &Hub, include_postiz: bool) -> DRes
             submitted_at: Some(attempt.submitted_at),
         });
     }
-    for (publisher, ids, requests) in groups.into_values() {
-        let outcomes = publisher.lookup_posts(&requests).await;
-        if outcomes.len() != requests.len() {
-            return Err(DomainError::Internal("publisher returned a mismatched reconciliation batch".into()));
-        }
-        for ((id, request), outcome) in ids.into_iter().zip(&requests).zip(outcomes) {
-            apply_reconcile_outcome(hub, id, request, outcome).await?;
-            hub.record_worker_tick();
-        }
+
+    let mut reads = Vec::new();
+    for (publisher, claims, requests) in groups.values() {
+        reads.extend(publisher.lookup_reads(requests).into_iter().map(|read| (claims, requests, read)));
     }
-    Ok(())
+    crate::ports::for_each_status(reads.into_iter(), |(claims, requests, read)| async move {
+        let outcomes = match tokio::time::timeout(std::time::Duration::from_secs(5), read.fetch).await {
+            Ok(outcomes) if outcomes.len() == read.indices.len() => outcomes,
+            Ok(_) => return Err(DomainError::Internal("publisher returned a mismatched status read".into())),
+            Err(_) => read.indices.iter().map(|_| Err(PortError::Unreachable("publisher status read timed out".into()))).collect(),
+        };
+        let mut result = Ok(());
+        for (index, outcome) in read.indices.into_iter().zip(outcomes) {
+            let (id, polled_at) = claims[index];
+            result = result.and(apply_reconcile_outcome(hub, id, polled_at, &requests[index], outcome).await);
+        }
+        result
+    })
+    .await
 }
 
 /// Read under the intent's row lock, in a statement after the lock was taken.
@@ -897,44 +976,45 @@ async fn latest_attempt_key(tx: &mut sqlx::PgConnection, intent_id: Uuid) -> DRe
 async fn apply_reconcile_outcome(
     hub: &Hub,
     intent_id: Uuid,
+    polled_at: DateTime<Utc>,
     request: &LookupRequest,
     outcome: PortResult<Option<ProviderPost>>,
 ) -> DResult<()> {
     let key = request.idempotency_key.as_str();
+    let mut tx = hub.db.begin().await?;
+    // Drop the lease under the row lock; it is only visible after the outcome
+    // commits. An expired or superseded poll cannot apply its result.
+    let current: Option<String> = sqlx::query_scalar(
+        "update publication_intents set reconcile_leased_until = null
+         where id = $1 and last_reconciled_at = $2 and reconcile_leased_until > now() returning state",
+    )
+    .bind(intent_id)
+    .bind(polled_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(current) = current else { return Ok(()) };
+    if !matches!(current.as_str(), "accepted" | "outcome_unknown" | "submitting")
+        || latest_attempt_key(&mut tx, intent_id).await?.as_deref() != Some(key)
+    {
+        return Ok(tx.commit().await?);
+    }
     let found = match outcome {
-        Ok(f) => f,
+        Ok(found) => found,
         // No read, or a claim with no platform result (n8n `pending`).
         Err(PortError::Unsupported(_) | PortError::Ambiguous(_)) => {
-            // Leave it for an operator to resolve; never guess. Lock the intent
-            // first, then confirm `key` is still the latest attempt.
-            let mut tx = hub.db.begin().await?;
-            let current: String = sqlx::query_scalar("select state from publication_intents where id = $1 for update")
-                .bind(intent_id)
-                .fetch_one(&mut *tx)
-                .await?;
-            if current == "submitting" && latest_attempt_key(&mut tx, intent_id).await?.as_deref() == Some(key) {
+            if current == "submitting" {
                 sqlx::query("update publication_intents set state = 'outcome_unknown', updated_at = now() where id = $1")
                     .bind(intent_id)
                     .execute(&mut *tx)
                     .await?;
             }
-            tx.commit().await?;
-            return Ok(());
+            return Ok(tx.commit().await?);
         }
         Err(e) => {
             tracing::warn!(%intent_id, error = %e, "publisher reconcile read failed");
-            return Ok(());
+            return Ok(tx.commit().await?);
         }
     };
-    let mut tx = hub.db.begin().await?;
-    let current: String =
-        sqlx::query_scalar("select state from publication_intents where id = $1 for update").bind(intent_id).fetch_one(&mut *tx).await?;
-    // A newer attempt superseded this read; its own reconciliation decides.
-    if !matches!(current.as_str(), "accepted" | "outcome_unknown" | "submitting")
-        || latest_attempt_key(&mut tx, intent_id).await?.as_deref() != Some(key)
-    {
-        return Ok(());
-    }
     let next = match &found {
         Some(p) if p.state == ProviderState::Published => "published",
         Some(p) if p.state == ProviderState::Failed => "failed",

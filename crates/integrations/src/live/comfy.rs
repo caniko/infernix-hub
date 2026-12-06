@@ -258,6 +258,7 @@ impl Comfy for ComfyClient {
             .http
             .get(format!("{}/view", trim_base(base_url)))
             .query(&[("filename", file.filename.as_str()), ("subfolder", file.subfolder.as_str()), ("type", "output")])
+            .timeout(std::time::Duration::from_secs(120))
             .send()
             .await
             .map_err(|e| transport_error(e, false))?;

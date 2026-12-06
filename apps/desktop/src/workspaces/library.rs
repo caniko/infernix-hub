@@ -59,7 +59,7 @@ pub fn LibraryView() -> Element {
                             return None;
                         }
                         let title = asset.content_item_id.and_then(|id| {
-                            content.data.as_ref()?.iter().find(|item| item.id == id).map(|item| item.title.as_str())
+                            content.data.as_ref()?.items.iter().find(|item| item.id == id).map(|item| item.title.as_str())
                         });
                         let alt = asset.alt_text.trim();
                         let name = if alt.is_empty() { title.unwrap_or(kind) } else { alt };

@@ -298,6 +298,8 @@ pub struct CalendarSource {
     pub enabled: bool,
     pub status: String,
     pub sync_etag: Option<String>,
+    #[serde(default)]
+    pub sync_schema_version: i32,
     pub last_sync_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub event_count: i64,
@@ -315,6 +317,8 @@ pub struct CalendarSourceUpsert {
     pub color: String,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    #[serde(skip)]
+    pub config_feed_digest: Option<[u8; 32]>,
 }
 
 fn private() -> String {
@@ -362,11 +366,20 @@ pub struct CalendarEventIn {
     pub ends_at: DateTime<Utc>,
     #[serde(default = "utc")]
     pub timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtstart_tz: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dtstart_local: Option<chrono::NaiveDateTime>,
     #[serde(default)]
     pub all_day: bool,
     #[serde(default = "confirmed")]
     pub status: String,
     pub rrule: Option<String>,
+    /// Occurrence keys: ISO dates for all-day values, RFC 3339 for instants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exdates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdates: Vec<String>,
     pub etag: Option<String>,
 }
 

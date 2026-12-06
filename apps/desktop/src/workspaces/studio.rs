@@ -50,8 +50,13 @@ fn workflow_label(name: &str) -> &str {
 pub fn StudioView() -> Element {
     let store = use_context::<Store>();
     let client = use_context::<HubClient>();
-    let content = (store.content).cloned();
-    let content_count = content.data.as_ref().map_or(0, Vec::len);
+    let page_client = client.clone();
+    let (page, controls) = super::use_list_paging(store.content, move |query| {
+        let client = page_client.clone();
+        async move { api::timed(client.content_page(&query)).await }
+    });
+    let content = page.cloned();
+    let content_count = content.data.as_ref().map_or(0, |page| page.items.len());
     let detail = (store.content_detail).cloned();
     let selected_id = (store.selected_content).cloned();
     let detail_error = detail.error.clone();
@@ -311,19 +316,20 @@ pub fn StudioView() -> Element {
                 span { class: "form-help nowrap-unit", if content_count == 1 { "1 item" } else { "{content_count} items" } }
             }
             div { class: "context-list",
-                match content.data.clone() {
-                    Some(items) if items.is_empty() => rsx! { p { class: "ctx-empty", "No content yet — create a brief from News." } },
+                match content.data.as_ref().map(|page| page.items.as_slice()) {
+                    Some([]) => rsx! { p { class: "ctx-empty", "No content on this page." } },
                     Some(items) => rsx! {
                         for item in items {
                             {
+                                let id = item.id;
                                 let (state_label, _) = labels::content_state(item.state);
                                 rsx! {
                                     ContextItem {
-                                        key: "{item.id}",
+                                        key: "{id}",
                                         title: item.title.clone(),
                                         meta: format!("{} · {}", state_label, format::rel_time(item.updated_at.timestamp_millis().max(0) as u64)),
-                                        active: Some(item.id) == selected_id,
-                                        on_select: move |_| store.set_selected_content(Some(item.id)),
+                                        active: Some(id) == selected_id,
+                                        on_select: move |_| store.set_selected_content(Some(id)),
                                     }
                                 }
                             }
@@ -333,6 +339,7 @@ pub fn StudioView() -> Element {
                     None => rsx! {},
                 }
             }
+            {controls}
         }
         main { class: "work",
             if let Some(error) = content.error.clone() {

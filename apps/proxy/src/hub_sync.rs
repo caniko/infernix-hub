@@ -6,7 +6,10 @@ use std::{
 };
 
 use chrono::Utc;
-use contracts::{client::HubClient, providers::*};
+use contracts::{
+    client::{ClientError, HubClient},
+    providers::*,
+};
 use serde_json::json;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
@@ -40,8 +43,36 @@ pub(crate) fn source_identity() -> (String, String) {
     (host, user)
 }
 
-pub async fn run(proxy: Arc<Proxy>, url: String, token: String) {
-    let hub = HubClient::new(url, token);
+/// Try local persistence before serving requests; the sync task retries a failed bind.
+pub async fn start(proxy: Arc<Proxy>, url: String, token: String) -> tokio::task::JoinHandle<()> {
+    let url = Arc::new(url.trim_end_matches('/').to_owned());
+    let activity_bound = bind_activity(&proxy, &url).await;
+    tokio::spawn(run(proxy, url, token, activity_bound))
+}
+
+async fn bind_activity(proxy: &Arc<Proxy>, url: &Arc<String>) -> bool {
+    let proxy = proxy.clone();
+    let url = url.clone();
+    match tokio::task::spawn_blocking(move || {
+        let identity = crate::spool::Identity { hub_url: &url, source_host: &proxy.source_host, source_user: &proxy.source_user };
+        proxy.activity.blocking_lock().bind(&proxy.config.state_dir, &identity)
+    })
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "cannot bind proxy activity spool; will retry");
+            false
+        }
+        Err(error) => {
+            tracing::error!(%error, "proxy activity spool initializer stopped; will retry");
+            false
+        }
+    }
+}
+
+async fn run(proxy: Arc<Proxy>, url: Arc<String>, token: String, mut activity_bound: bool) {
+    let hub = HubClient::new(url.as_str(), token);
     let host = proxy.source_host.clone();
     let user = proxy.source_user.clone();
     let router_id = proxy.state.read().await.pool.router_instance_id.clone();
@@ -69,6 +100,9 @@ pub async fn run(proxy: Arc<Proxy>, url: String, token: String) {
                 }).await;
                 observation_due = true;
             }
+        }
+        if !activity_bound {
+            activity_bound = bind_activity(&proxy, &url).await;
         }
         observation_due |= count == 0;
         if observation_due && Instant::now() >= observation_retry_at {
@@ -100,16 +134,8 @@ pub async fn run(proxy: Arc<Proxy>, url: String, token: String) {
             }
         }
 
-        let exchanges = proxy.state.read().await.activity.iter().take(64).cloned().collect::<Vec<_>>();
-        if !exchanges.is_empty() {
-            let ids: BTreeSet<_> = exchanges.iter().map(|e| e.source_exchange_id.clone()).collect();
-            let batch = ActivityIngestBatch { source_host: host.clone(), source_user: user.clone(), exchanges };
-            let delivered = timeout(DEADLINE, hub.ingest_activity(&batch)).await;
-            if matches!(delivered, Ok(Ok(ack)) if ack.accepted.saturating_add(ack.deduplicated) == ids.len()) {
-                proxy.state.write().await.activity.retain(|e| !ids.contains(&e.source_exchange_id));
-            } else {
-                proxy.log("warn", "hub activity delivery failed").await;
-            }
+        if activity_bound {
+            deliver_activity(&proxy, &hub).await;
         }
 
         if receipts.is_empty() {
@@ -138,6 +164,61 @@ pub async fn run(proxy: Arc<Proxy>, url: String, token: String) {
                 proxy.log("warn", "hub operation receipt delivery failed").await;
                 break;
             }
+        }
+    }
+}
+
+pub(crate) async fn deliver_activity(proxy: &Proxy, hub: &HubClient) {
+    let activity = proxy.activity.clone();
+    let batches = tokio::task::spawn_blocking(move || {
+        let mut spool = activity.blocking_lock();
+        spool.purge_expired(Utc::now())?;
+        let mut batches = BTreeMap::<&str, Vec<_>>::new();
+        for row in spool.rows() {
+            let batch = batches.entry(&row.provider_id).or_default();
+            if batch.len() < 64 {
+                batch.push(row.clone());
+            }
+        }
+        Ok::<_, anyhow::Error>(batches.into_iter().map(|(provider, rows)| (provider.to_owned(), rows)).collect::<Vec<_>>())
+    })
+    .await;
+    let batches = match batches {
+        Ok(Ok(batches)) => batches,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "cannot purge expired proxy activity bodies");
+            return;
+        }
+        Err(error) => {
+            tracing::error!(%error, "proxy activity spool reader stopped");
+            return;
+        }
+    };
+    let completed = futures_util::future::join_all(batches.into_iter().map(|(provider, exchanges)| async move {
+        let batch = ActivityIngestBatch { source_host: proxy.source_host.clone(), source_user: proxy.source_user.clone(), exchanges };
+        let denied = match timeout(DEADLINE, hub.ingest_activity(&batch)).await {
+            Ok(Ok(ack)) if ack.accepted.saturating_add(ack.deduplicated) == batch.exchanges.len() => false,
+            Ok(Err(ClientError::Api { status: 403, .. })) => true,
+            _ => {
+                tracing::warn!(%provider, "hub activity delivery failed; retaining batch");
+                return None;
+            }
+        };
+        if denied {
+            tracing::warn!(%provider, discarded_rows = batch.exchanges.len(), "discarding proxy activity rejected by Hub authorization");
+        }
+        Some((provider, batch.exchanges.into_iter().map(|row| row.source_exchange_id).collect()))
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect::<BTreeMap<_, _>>();
+    if !completed.is_empty() {
+        let activity = proxy.activity.clone();
+        match tokio::task::spawn_blocking(move || activity.blocking_lock().acknowledge(&completed)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "cannot compact submitted proxy activity"),
+            Err(error) => tracing::error!(%error, "proxy activity spool writer stopped"),
         }
     }
 }

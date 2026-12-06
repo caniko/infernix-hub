@@ -5,6 +5,7 @@ use contracts::{MailImapLocationIn, MailMessageIn};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -208,6 +209,7 @@ async fn command(
         }
         let mut literal = None;
         if let Some(length) = text.strip_suffix('}').and_then(|s| s.rsplit_once('{')).map(|(_, n)| n) {
+            let length = length.strip_suffix('+').unwrap_or(length);
             let length = length
                 .parse::<usize>()
                 .ok()
@@ -215,11 +217,97 @@ async fn command(
                 .ok_or(ImapSyncError::ProtocolError("invalid or oversized IMAP literal"))?;
             let mut bytes = vec![0; length];
             socket.read_exact(&mut bytes).await.map_err(|_| ImapSyncError::ProtocolError("IMAP literal read failed"))?;
+            text.push(' ');
             text.push_str(&line(socket).await?);
             literal = Some(bytes);
         }
         response(&text, literal.as_deref())?;
     }
+}
+
+fn quoted_body(value: &str) -> Result<(Cow<'_, [u8]>, &str), ImapSyncError> {
+    let fail = ImapSyncError::FetchFailed;
+    let bytes = value.as_bytes();
+    let mut unescaped = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'"' => {
+                let body = if start == 0 {
+                    Cow::Borrowed(&bytes[..i])
+                } else {
+                    unescaped.extend_from_slice(&bytes[start..i]);
+                    Cow::Owned(unescaped)
+                };
+                let tail = &value[i + 1..];
+                if !tail.is_empty() && !tail.starts_with(|c: char| c.is_ascii_whitespace()) {
+                    return Err(fail);
+                }
+                return Ok((body, tail.trim_start()));
+            }
+            b'\\' => {
+                unescaped.extend_from_slice(&bytes[start..i]);
+                i += 1;
+                let escaped = *bytes.get(i).filter(|b| matches!(b, b'\\' | b'"')).ok_or(fail)?;
+                unescaped.push(escaped);
+                start = i + 1;
+            }
+            b'\0' | b'\r' | b'\n' => return Err(fail),
+            _ => {}
+        }
+        i += 1;
+    }
+    Err(fail)
+}
+
+fn fetch_body<'a>(line: &'a str, literal: Option<&'a [u8]>) -> Result<Option<(u32, bool, Cow<'a, [u8]>)>, ImapSyncError> {
+    let Some((head, attributes)) = line.split_once('(') else { return Ok(None) };
+    let mut head = head.split_ascii_whitespace();
+    if head.next() != Some("*")
+        || !head.next().is_some_and(|seq| seq.parse::<u32>().is_ok())
+        || !head.next().is_some_and(|kind| kind.eq_ignore_ascii_case("FETCH"))
+        || head.next().is_some()
+    {
+        return Ok(None);
+    }
+    let fail = ImapSyncError::FetchFailed;
+    let mut rest = attributes.trim_end().strip_suffix(')').ok_or(fail)?.trim();
+    let mut uid = None;
+    let mut seen = false;
+    let mut body = None;
+    while !rest.is_empty() {
+        let (key, value) = rest.split_once(|c: char| c.is_ascii_whitespace()).ok_or(fail)?;
+        rest = value.trim_start();
+        if key.eq_ignore_ascii_case("FLAGS") {
+            let (flags, tail) = rest.strip_prefix('(').and_then(|list| list.split_once(')')).ok_or(fail)?;
+            seen = flags.split_ascii_whitespace().any(|flag| flag.eq_ignore_ascii_case("\\Seen"));
+            rest = tail.trim_start();
+            continue;
+        }
+        if key.eq_ignore_ascii_case("BODY[]") {
+            if let Some(value) = rest.strip_prefix('"') {
+                let (raw, tail) = quoted_body(value)?;
+                body = Some(raw);
+                rest = tail;
+                continue;
+            }
+        }
+        let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
+        let (value, tail) = rest.split_at(end);
+        rest = tail.trim_start();
+        if key.eq_ignore_ascii_case("UID") {
+            uid = Some(value.parse::<u32>().map_err(|_| fail)?);
+        } else if key.eq_ignore_ascii_case("BODY[]") {
+            // NIL is an absent body, not an empty message. Fail the page so its UID is retried.
+            if !value.starts_with('{') || !value.ends_with('}') {
+                return Err(fail);
+            }
+            body = Some(Cow::Borrowed(literal.ok_or(fail)?));
+        }
+    }
+    // Unsolicited FETCH flag updates carry no body and do not satisfy a UID.
+    body.map(|raw| Ok((uid.ok_or(fail)?, seen, raw))).transpose()
 }
 
 /// Fetch a bounded page per folder. Persist the returned cursor only after saving all messages.
@@ -324,25 +412,23 @@ pub async fn sync_imap(
                 &format!("UID FETCH {set} (UID FLAGS BODY.PEEK[])"),
                 ImapSyncError::FetchFailed,
                 |line, raw| {
-                    let Some(raw) = raw else { return Ok(()) };
-                    let text = line.to_ascii_uppercase();
-                    if !text.starts_with("* ") || !text.contains(" FETCH (") || !text.contains("BODY[] {") {
+                    let Some((uid, seen, raw)) = fetch_body(line, raw)? else { return Ok(()) };
+                    if !uids.contains(&uid) || !fetched.insert(uid) {
                         return Err(ImapSyncError::FetchFailed);
                     }
-                    let uid = text
-                        .split_once(" UID ")
-                        .or_else(|| text.split_once("(UID "))
-                        .and_then(|(_, u)| u.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
-                        .filter(|u| uids.contains(u) && fetched.insert(*u))
-                        .ok_or(ImapSyncError::FetchFailed)?;
-                    let mut message = parse_eml(raw, folder).map_err(|_| ImapSyncError::MessageParseFailed)?;
-                    message.is_read = text
-                        .split_once("FLAGS (")
-                        .and_then(|(_, f)| f.split_once(')'))
-                        .is_some_and(|(f, _)| f.split_ascii_whitespace().any(|flag| flag == "\\SEEN"));
+                    let mut message = if raw.is_empty() {
+                        MailMessageIn {
+                            folder: folder.clone(),
+                            content_sha256: Some(hex::encode(Sha256::digest(&raw))),
+                            ..Default::default()
+                        }
+                    } else {
+                        parse_eml(&raw, folder).map_err(|_| ImapSyncError::MessageParseFailed)?
+                    };
+                    message.is_read = seen;
                     message.imap_location =
                         Some(MailImapLocationIn { folder: folder.clone(), uidvalidity: validity.into(), uid: uid.into() });
-                    message.raw_path = archive(&message, raw).map_err(|_| ImapSyncError::ArchiveFailed)?;
+                    message.raw_path = archive(&message, &raw).map_err(|_| ImapSyncError::ArchiveFailed)?;
                     messages.push(message);
                     Ok(())
                 },
@@ -361,4 +447,20 @@ pub async fn sync_imap(
     })
     .await
     .map_err(|_| ImapSyncError::TimedOut)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_nstrings_distinguish_absence_and_decode_quoted_escapes() {
+        assert!(matches!(fetch_body("* 1 FETCH (UID 42 BODY[] NIL)", None), Err(ImapSyncError::FetchFailed)));
+        for (line, literal) in [(r#"* 1 FETCH (UID 42 BODY[] "")"#, None), ("* 1 FETCH (UID 42 BODY[] {0} )", Some(&[][..]))] {
+            assert!(fetch_body(line, literal).unwrap().unwrap().2.is_empty());
+        }
+        let (uid, seen, raw) = fetch_body(r#"* 1 FETCH (BODY[] "text \"quoted\" \\ slash" UID 42 FLAGS (\Seen))"#, None).unwrap().unwrap();
+        assert_eq!((uid, seen, raw.as_ref()), (42, true, &b"text \"quoted\" \\ slash"[..]));
+        assert!(fetch_body(r#"* 1 FETCH (UID 42 BODY[] "invalid \q")"#, None).is_err());
+    }
 }

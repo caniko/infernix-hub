@@ -82,6 +82,8 @@ pub struct Settings {
     pub windmill: AdapterMode,
     pub comfy: AdapterMode,
     pub publisher: AdapterMode,
+    pub postiz_url: Option<String>,
+    pub postiz_token_file: Option<PathBuf>,
     pub assistant: AdapterMode,
     pub humanizer: AdapterMode,
     pub humanizer_auto_apply: bool,
@@ -140,6 +142,8 @@ impl Settings {
             windmill: mode("HUB_WINDMILL")?,
             comfy: mode("HUB_COMFY")?,
             publisher: mode("HUB_PUBLISHER")?,
+            postiz_url: env("POSTIZ_URL"),
+            postiz_token_file: env("POSTIZ_TOKEN_FILE").map(PathBuf::from),
             assistant: mode("HUB_ASSISTANT")?,
             humanizer: mode_or("HUB_HUMANIZER", "disabled")?,
             humanizer_auto_apply: matches!(env("HUB_HUMANIZER_AUTO_APPLY").as_deref(), Some("1" | "true")),
@@ -171,6 +175,8 @@ impl Settings {
             windmill: AdapterMode::Fixture,
             comfy: AdapterMode::Fixture,
             publisher: AdapterMode::Fixture,
+            postiz_url: None,
+            postiz_token_file: None,
             assistant: AdapterMode::Fixture,
             humanizer: AdapterMode::Fixture,
             humanizer_auto_apply: false,
@@ -253,14 +259,18 @@ pub(crate) fn require_live_approvals(
 }
 
 pub async fn build(s: &Settings) -> anyhow::Result<(AppState, Fixtures)> {
-    build_with_mail_policy(s, true).await
+    build_with_config_policy(s, true, true).await
 }
 
 pub async fn build_worker(s: &Settings) -> anyhow::Result<(AppState, Fixtures)> {
-    build_with_mail_policy(s, s.mail_config.is_some()).await
+    build_with_config_policy(s, s.mail_config.is_some(), s.calendar_config.is_some()).await
 }
 
-async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyhow::Result<(AppState, Fixtures)> {
+async fn build_with_config_policy(
+    s: &Settings,
+    mail_config_managed: bool,
+    calendar_authoritative: bool,
+) -> anyhow::Result<(AppState, Fixtures)> {
     let intel: domain::intel::IntelConfig = load_runtime_json(s.intel_config.as_deref(), "intel")?;
     intel.validate()?;
     let principal_owners = load_runtime_json(s.principal_owners_config.as_deref(), "principal owners")?;
@@ -368,23 +378,30 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
             Arc::new(f)
         }
     };
-    let (publisher, postiz_data): (Arc<dyn ports::Publisher>, Option<Arc<dyn ports::PostizDataSource>>) = match s.publisher {
-        AdapterMode::Live => {
-            let client = Arc::new(integrations::live::PostizClient::new(
-                http.clone(),
-                integrations::live::PostizConfig::new(
-                    env("POSTIZ_URL").context("POSTIZ_URL is required for a live publisher")?,
-                    secret("POSTIZ_TOKEN")?,
-                ),
-            ));
-            (client.clone(), Some(client))
-        }
-        AdapterMode::Disabled => (Arc::new(Disabled("publisher")), None),
+    let live_postiz = match (&s.postiz_url, &s.postiz_token_file) {
+        (Some(url), Some(token_file)) => Some(Arc::new(integrations::live::PostizClient::new(
+            http.clone(),
+            integrations::live::PostizConfig::new(
+                url.clone(),
+                std::fs::read_to_string(token_file).context("reading POSTIZ_TOKEN_FILE")?.trim().to_owned(),
+            ),
+        ))),
+        _ if s.publisher == AdapterMode::Live => bail!("a live publisher requires POSTIZ_URL and POSTIZ_TOKEN_FILE"),
+        _ => None,
+    };
+    let publisher: Arc<dyn ports::Publisher> = match s.publisher {
+        AdapterMode::Live => live_postiz.clone().context("missing live Postiz client")?,
+        AdapterMode::Disabled => Arc::new(Disabled("publisher")),
         AdapterMode::Fixture => {
             let f = Arc::new(FixturePublisher::default());
             fx.publisher = Some(f.clone());
-            (f.clone(), Some(f))
+            f
         }
+    };
+    let postiz_periodic_sync = live_postiz.is_some();
+    let postiz_data: Option<Arc<dyn ports::PostizDataSource>> = match live_postiz {
+        Some(client) => Some(client),
+        None => fx.publisher.clone().map(|fixture| fixture as Arc<dyn ports::PostizDataSource>),
     };
     let assistant: Arc<dyn ports::Assistant> = match s.assistant {
         AdapterMode::Live => Arc::new(integrations::assistant::OpenAiAssistant::new(
@@ -419,7 +436,7 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
 
     let config = HubConfig {
         intel,
-        postiz_periodic_sync: s.publisher == AdapterMode::Live,
+        postiz_periodic_sync,
         public_url: s.public_url.trim_end_matches('/').to_string(),
         company_id,
         integrations: vec![
@@ -445,6 +462,7 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
                         "Postiz submission, channel and post sync, slot discovery and reconciliation by post ID; not live-verified"
                     }
                     AdapterMode::Fixture => "Fixture publishing and Postiz channel, post, slot and media data",
+                    AdapterMode::Disabled if postiz_periodic_sync => "Publishing disabled",
                     AdapterMode::Disabled => "Publishing and Postiz data access disabled",
                 },
             ),
@@ -455,7 +473,13 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
                 Verification::ContractVerified,
                 if s.humanizer == AdapterMode::Disabled { "disabled" } else { "humanizer-rs synchronous rewrite endpoint" },
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            (postiz_periodic_sync && s.publisher != AdapterMode::Live)
+                .then(|| status("postiz", AdapterMode::Live, Verification::Built, "Read-only: live Postiz channel, post and slot data")),
+        )
+        .collect(),
         humanizer_auto_apply: s.humanizer_auto_apply,
         dispatch_early_secs: 30,
         dispatch_window_secs: 15 * 60,
@@ -567,7 +591,8 @@ async fn build_with_mail_policy(s: &Settings, mail_config_managed: bool) -> anyh
     } else {
         domain::providers::purge_fixture_data(&hub).await?;
     }
-    mail_calendar.register(&hub, mail_config_managed).await.context("registering mail accounts and calendar sources")?;
+    mail_calendar.register_mail_accounts(&hub, mail_config_managed).await.context("registering mail accounts")?;
+    mail_calendar.reconcile_calendar_sources(&hub, calendar_authoritative).await.context("reconciling calendar sources")?;
     Ok((
         AppState {
             hub,

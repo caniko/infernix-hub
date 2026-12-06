@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+chrono-tz = "0.10"
 contracts.workspace = true
 hex.workspace = true
 serde.workspace = true

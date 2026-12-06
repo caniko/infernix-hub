@@ -177,7 +177,10 @@ async fn main() -> Result<()> {
                 None
             };
             let quota = tokio::spawn(hub_sync::poll_quota(proxy.clone()));
-            let sync = hub.map(|(url, token)| tokio::spawn(hub_sync::run(proxy.clone(), url, token)));
+            let sync = match hub {
+                Some((url, token)) => Some(hub_sync::start(proxy.clone(), url, token).await),
+                None => None,
+            };
             tracing::info!(%addr, "agent proxy listening");
             let shutdown = {
                 let proxy = proxy.clone();

@@ -91,6 +91,47 @@ pub fn invalid(code: &'static str, message: impl Into<String>) -> DomainError {
 
 pub type DResult<T> = Result<T, DomainError>;
 
+struct ListCursor {
+    at: Option<DateTime<Utc>>,
+    id: uuid::Uuid,
+}
+
+impl ListCursor {
+    fn parse(cursor: Option<&str>, collection: &str, nullable: bool) -> DResult<Option<Self>> {
+        let Some(cursor) = cursor else { return Ok(None) };
+        let invalid_cursor = || invalid("invalid_cursor", "Expected a continuation cursor from this list");
+        let (at, id) = cursor
+            .strip_prefix(collection)
+            .and_then(|tail| tail.strip_prefix('/'))
+            .and_then(|tail| tail.split_once('/'))
+            .ok_or_else(invalid_cursor)?;
+        let at = if nullable && at.is_empty() { None } else { Some(at.parse().map_err(|_| invalid_cursor())?) };
+        let id = uuid::Uuid::parse_str(id).map_err(|_| invalid_cursor())?;
+        Ok(Some(Self { at, id }))
+    }
+
+    fn page<T>(
+        mut items: Vec<T>,
+        limit: usize,
+        collection: &str,
+        key: impl FnOnce(&T) -> (Option<DateTime<Utc>>, uuid::Uuid),
+    ) -> contracts::ListPage<T> {
+        let next_cursor = if items.len() > limit {
+            items.truncate(limit);
+            let (at, id) = key(&items[limit - 1]);
+            let at = at.map(|at| at.to_rfc3339()).unwrap_or_default();
+            Some(format!("{collection}/{at}/{id}"))
+        } else {
+            None
+        };
+        contracts::ListPage { items, next_cursor }
+    }
+}
+
+fn list_limit(query: &contracts::ListPageQuery) -> usize {
+    query.limit.unwrap_or(200).clamp(1, 200) as usize
+}
+
 /// Static configuration the domain needs at runtime.
 #[derive(Debug, Clone, Default)]
 pub struct HubConfig {

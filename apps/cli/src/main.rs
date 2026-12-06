@@ -24,6 +24,16 @@ struct Cli {
     cmd: Cmd,
 }
 
+#[derive(clap::Args)]
+struct ListArgs {
+    /// Return a page with up to this many items (clamped to 1–200).
+    #[arg(long)]
+    limit: Option<u32>,
+    /// Continue from the previous page's next_cursor.
+    #[arg(long)]
+    cursor: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Integration modes, fixture flag, pause state.
@@ -58,7 +68,7 @@ enum Cmd {
     },
     Workflows,
     Accounts,
-    Content,
+    Content(ListArgs),
     /// Full detail of one content item (generations, assets, releases, history).
     Show {
         id: Uuid,
@@ -119,7 +129,7 @@ enum Cmd {
     CancelIntent {
         id: Uuid,
     },
-    Relationships,
+    Relationships(ListArgs),
     Thread {
         id: Uuid,
     },
@@ -298,6 +308,10 @@ fn print(v: impl serde::Serialize) {
     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
 }
 
+fn print_page<T: serde::Serialize>(page: ListPage<T>) {
+    print(json!({ "items": page.items, "next_cursor": page.next_cursor }));
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -361,7 +375,8 @@ async fn main() -> Result<()> {
         }
         Cmd::Workflows => print(c.workflows().await?),
         Cmd::Accounts => print(c.accounts().await?),
-        Cmd::Content => print(c.content().await?),
+        Cmd::Content(ListArgs { limit: None, cursor: None }) => print(c.content().await?),
+        Cmd::Content(ListArgs { limit, cursor }) => print_page(c.content_page(&ListPageQuery { limit, cursor }).await?),
         Cmd::Show { id } => print(c.content_detail(id).await?),
         Cmd::Search { query } => print(c.search(&query).await?),
         Cmd::Brief { persona, news, title, angle } => print(
@@ -391,7 +406,8 @@ async fn main() -> Result<()> {
         Cmd::RequestReview { release } => print(c.request_review(release).await?),
         Cmd::Schedule { release, at } => print(c.schedule(release, &ScheduleIn { due_at: at }).await?),
         Cmd::CancelIntent { id } => print(c.cancel_intent(id).await?),
-        Cmd::Relationships => print(c.relationships().await?),
+        Cmd::Relationships(ListArgs { limit: None, cursor: None }) => print(c.relationships().await?),
+        Cmd::Relationships(ListArgs { limit, cursor }) => print_page(c.relationships_page(&ListPageQuery { limit, cursor }).await?),
         Cmd::Thread { id } => print(c.relationship(id).await?),
         Cmd::Draft { relationship, body, epoch } => {
             print(c.draft_reply(relationship, &DraftReplyIn { in_reply_to: None, body, owner_epoch: epoch }).await?)
@@ -467,4 +483,24 @@ async fn main() -> Result<()> {
         Cmd::Resume => print(c.set_pause(&PauseIn { paused: false, reason: None }).await?),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_commands_accept_paging_flags_and_keep_no_arg_defaults() {
+        for command in ["content", "relationships"] {
+            let parse = |args: &[&str]| {
+                let cli = Cli::try_parse_from(["hubctl", "--token", "fixture", command].into_iter().chain(args.iter().copied())).unwrap();
+                match cli.cmd {
+                    Cmd::Content(args) | Cmd::Relationships(args) => (args.limit, args.cursor),
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(parse(&[]), (None, None));
+            assert_eq!(parse(&["--limit", "3", "--cursor", "opaque"]), (Some(3), Some("opaque".into())));
+        }
+    }
 }

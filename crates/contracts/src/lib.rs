@@ -301,6 +301,23 @@ pub const API_VERSION: &str = "v1";
 pub const CORRELATION_HEADER: &str = "x-correlation-id";
 /// Header carrying the sender's idempotency key on ingest endpoints.
 pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
+/// An opaque continuation for a vector-valued list response.
+pub const NEXT_CURSOR_HEADER: &str = "x-next-cursor";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPageQuery {
+    /// Omit for the legacy maximum of 200 rows; values are clamped to 1–200.
+    pub limit: Option<u32>,
+    /// Use the previous response's `x-next-cursor` for this endpoint.
+    pub cursor: Option<String>,
+}
+
+/// Client/domain view of a JSON vector and its separate continuation header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
 
 macro_rules! wire_enum {
     ($(#[$m:meta])* $name:ident { $($(#[$v:meta])* $variant:ident = $wire:literal),+ $(,)? }) => {

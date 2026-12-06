@@ -2986,7 +2986,7 @@ async fn scoped_worker_denies_all_other_routes_models_and_overrides_before_forwa
     let oversized = vec![b' '; crate::router::REQUEST_BODY_LIMIT + 1];
     assert_eq!(post().body(oversized).send().await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert!(proxy.state.read().await.activity.is_empty());
+    assert!(proxy.activity.lock().await.is_empty());
 }
 
 const WORKER_FIXTURE: &str = "fixture-worker-4287c94182de8ab38f";
@@ -4509,7 +4509,7 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if let Some(last) = proxy.state.read().await.activity.back()
+            if let Some(last) = proxy.activity.lock().await.back()
                 && last.outcome == "stream_error"
             {
                 assert_eq!(last.status_code, Some(502));
@@ -4552,9 +4552,10 @@ async fn scoped_google_worker_round2_hardening_regressions() {
 
     // Round-4 P2: Final malformed event without blank-line terminator produces 502/stream_error and zero account.success increment.
     let (acc_id, success_before, activity_before) = {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
         let (id, acc) = state.pool.accounts.iter().next().unwrap();
-        (id.clone(), acc.success, state.activity.len())
+        (id.clone(), acc.success, spool.len())
     };
     let trailing_bad = http
         .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
@@ -4572,15 +4573,16 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            let state = proxy.state.read().await;
-            if state.activity.len() == activity_before + 1 {
-                let last = state.activity.back().unwrap();
+            let spool = proxy.activity.lock().await;
+            if spool.len() == activity_before + 1 {
+                let last = spool.back().unwrap();
                 assert_eq!(last.outcome, "stream_error");
                 assert_eq!(last.status_code, Some(502));
+                let state = proxy.state.read().await;
                 assert_eq!(state.pool.accounts[&acc_id].success, success_before, "malformed final SSE event must not increment success");
                 break;
             }
-            drop(state);
+            drop(spool);
             assert!(tokio::time::Instant::now() < deadline, "expected trailing malformed SSE activity record");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -4615,8 +4617,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert_eq!(bad_count.status(), StatusCode::BAD_GATEWAY);
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(502));
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
@@ -4638,8 +4641,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     assert!(!truncated_sse.contains("danger_tool"), "uncommitted SSE event must not be dispatched at EOF");
     assert!(truncated_sse.contains("\"code\":502"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(502));
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
@@ -4661,8 +4665,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     assert!(oversized_err.contains("\"code\":503"));
     assert!(!oversized_err.contains("xxxxxxxx"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(503));
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
@@ -4684,8 +4689,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     assert!(resp_err.contains("\"code\":429"));
     assert!(!resp_err.contains("secret upstream billing detail"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "rate_limited");
         assert_eq!(last.status_code, Some(429));
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
@@ -4710,8 +4716,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert!(unterm_429.contains("\"code\":502"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(502));
         assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty(), "uncommitted 429 SSE must not cool account");
@@ -4734,8 +4741,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert!(multi_bad.contains("\"code\":502"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(502));
         assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty(), "invalid joined SSE payload must not cool account");
@@ -4757,8 +4765,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert!(rpc8.contains("\"code\":429"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "rate_limited");
         assert_eq!(last.status_code, Some(429));
         let cd = state.pool.accounts[&acc_id].scoped_cooldowns.get("gemini").expect("expected RPC code 8 cooldown");
@@ -4930,8 +4939,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert!(null_then_429.contains("\"code\":502"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(502));
         assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty());
@@ -4952,8 +4962,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert!(inv_then_429.contains("\"code\":502"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "stream_error");
         assert_eq!(last.status_code, Some(502));
         assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty());
@@ -4971,8 +4982,8 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         .unwrap();
     assert_eq!(json_rpc8.status(), StatusCode::TOO_MANY_REQUESTS);
     {
-        let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let spool = proxy.activity.lock().await;
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "rate_limited");
         assert_eq!(last.status_code, Some(429));
         assert!(
@@ -4993,8 +5004,9 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     let count_err_text = count_err.text().await.unwrap();
     assert!(!count_err_text.contains("secret count quota detail"));
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "rate_limited");
         assert_eq!(last.status_code, Some(429));
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
@@ -5014,8 +5026,8 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     assert_eq!(err400.status(), StatusCode::BAD_REQUEST);
     assert!(err400.headers().get("retry-after").is_none(), "upstream retry-after must be stripped");
     {
-        let state = proxy.state.read().await;
-        let last = state.activity.back().unwrap();
+        let spool = proxy.activity.lock().await;
+        let last = spool.back().unwrap();
         assert_eq!(last.outcome, "http_error");
         assert_eq!(last.status_code, Some(400));
     }
@@ -5146,15 +5158,17 @@ async fn cooldown_failover_stream_usage_and_capture() {
     let state = proxy.state.read().await;
     assert!(state.pool.accounts["a.json"].cooldown_until().is_some_and(|t| t > Utc::now() + TimeDelta::seconds(50)));
     assert_eq!(state.pool.bound(Lane::Claude, "session-1"), Some("b.json"));
-    assert_eq!(state.activity.len(), 2);
-    assert_eq!(state.activity[0].attempts.iter().map(|a| a.status_code).collect::<Vec<_>>(), [Some(429), Some(200)]);
-    assert_eq!(state.activity[1].attempts.len(), 1);
-    let activity = &state.activity[0];
+    drop(state);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.len(), 2);
+    assert_eq!(spool[0].attempts.iter().map(|a| a.status_code).collect::<Vec<_>>(), [Some(429), Some(200)]);
+    assert_eq!(spool[1].attempts.len(), 1);
+    let activity = &spool[0];
     let stored = activity.attempts[1].captured_body.as_ref().unwrap().to_string();
     assert!(stored.contains("[REDACTED]"));
     assert!(!stored.contains("fixture"));
     assert_eq!((activity.input_tokens, activity.output_tokens, activity.cache_read_tokens, activity.cache_write_tokens), (12, 4, 3, 2));
-    drop(state);
+    drop(spool);
     let page: Value = http.management("GET", "/v8/management/observability/captures?after=0", None).await.json().await.unwrap();
     assert_eq!(page["version"], 2);
     let records = page["records"].as_array().unwrap();
@@ -5292,7 +5306,9 @@ async fn usage_windows_validates_model_diagnostics_and_does_not_change_the_pool(
     assert_eq!(state.pool.accounts["google-a.json"].scoped_cooldowns["gemini"], Cooldown::new(reset, true, now));
     assert_eq!(state.pool.accounts["google-b.json"].last_error.as_ref().unwrap().backoff_until, Some(now + TimeDelta::minutes(2)));
     assert!(state.usage_refreshes.is_empty());
-    assert!(state.activity.is_empty());
+    drop(state);
+    let spool = proxy.activity.lock().await;
+    assert!(spool.is_empty());
     assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
@@ -5699,14 +5715,13 @@ async fn native_codex_data_plane_injects_pooled_identity_and_rejects_unsigned_lo
 }
 
 #[tokio::test]
-async fn hub_sync_pushes_observations_activity_and_operation_receipt() {
+async fn hub_sync_pushes_observations_and_receipts_while_activity_spool_is_unavailable() {
     use axum::{Json, extract::Path};
     use contracts::providers::{
         AccountCommand, ActivityIngestBatch, ClaimOperationsIn, ObservationBatch, OperationReceiptIn, OperationStatus, ProviderCommand,
         ProviderOperation,
     };
-    let (sent, receipt) = tokio::sync::oneshot::channel();
-    let sent = Arc::new(Mutex::new(Some(sent)));
+    let (sent, mut receipts) = tokio::sync::mpsc::unbounded_channel();
     let families = Arc::new(Mutex::new(Vec::new()));
     let observed = families.clone();
     let now = Utc::now();
@@ -5759,13 +5774,16 @@ async fn hub_sync_pushes_observations_activity_and_operation_receipt() {
             let mut operation = op.clone();
             async move {
                 assert_eq!(id, operation.id);
-                if let Some(sent) = sent.lock().await.take() { sent.send(body.status).unwrap(); }
+                sent.send(body.status).unwrap();
                 operation.status = body.status;
                 Json(operation)
             }
         }))).await;
     let dir = Scratch::new();
     let proxy = fixture(&dir, &mock);
+    let spool_lock = proxy.config.state_dir.join("activity-spool.lock");
+    std::fs::create_dir_all(&spool_lock).unwrap();
+    let sync = hub_sync::start(proxy.clone(), mock.0.to_string(), "hub-fixture".into()).await;
     let server = serve(proxy.clone().app()).await;
     let http = Http::new(&server);
     let response = http
@@ -5777,16 +5795,293 @@ async fn hub_sync_pushes_observations_activity_and_operation_receipt() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let _ = response.bytes().await.unwrap();
-    let sync = tokio::spawn(hub_sync::run(proxy.clone(), mock.0.to_string(), "hub-fixture".into()));
-    let receipt = tokio::time::timeout(Duration::from_secs(5), receipt).await;
-    sync.abort();
-    assert_eq!(receipt.unwrap().unwrap(), OperationStatus::Succeeded);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), receipts.recv()).await.unwrap(), Some(OperationStatus::Succeeded));
     let mut families = families.lock().await.clone();
     families.sort_unstable();
     assert_eq!(families, ["antigravity", "claude", "opencode"]);
+    assert_eq!(proxy.activity.lock().await.rows().len(), 1, "failed spool bind must not discard queued activity");
+    std::fs::remove_dir(&spool_lock).unwrap();
+    proxy.hub_sync_notify.notify_one();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), receipts.recv()).await.unwrap(), Some(OperationStatus::Succeeded));
+    assert_eq!(fs::metadata(proxy.config.state_dir.join("activity-spool.jsonl")).unwrap().len(), 0);
+    sync.abort();
+    let _ = sync.await;
+    assert!(proxy.activity.lock().await.is_empty());
     let state = proxy.state.read().await;
-    assert!(state.activity.is_empty());
     assert_eq!(state.pool.accounts["a.json"].priority, 6);
+}
+
+#[tokio::test]
+async fn activity_spool_persists_first_request_while_initial_hub_observation_hangs() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let observing = started.clone();
+    let mock = serve(
+        Router::new().route("/v1/messages", post(|| async { axum::Json(json!({"usage":{"input_tokens":1,"output_tokens":2}})) })).route(
+            "/v1/providers/{family}/observations",
+            post(move || async move {
+                observing.notify_one();
+                std::future::pending::<StatusCode>().await
+            }),
+        ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let sync = hub_sync::start(proxy.clone(), mock.0.to_string(), "hub-fixture".into()).await;
+    let server = serve(proxy.clone().app()).await;
+    tokio::time::timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+    Http::new(&server)
+        .request("POST", "/v1/messages")
+        .bearer_auth("inference-fixture")
+        .json(&json!({"model":"claude-fixture"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let disk = fs::read(proxy.config.state_dir.join("activity-spool.jsonl")).unwrap();
+    let row: contracts::providers::ActivityExchangeIn = serde_json::from_slice(&disk).unwrap();
+    assert_eq!(row.output_tokens, 2);
+    sync.abort();
+    let _ = sync.await;
+}
+
+fn spool_exchange(id: &str) -> contracts::providers::ActivityExchangeIn {
+    serde_json::from_value(json!({
+        "source_exchange_id": id, "source": "proxy", "client": "spool-test", "provider_id": "claude",
+        "requested_model": "claude-fixture", "effective_model": "claude-fixture", "outcome": "ok",
+        "occurred_at": Utc::now()
+    }))
+    .unwrap()
+}
+
+const TEST_SPOOL_IDENTITY: spool::Identity<'static> =
+    spool::Identity { hub_url: "http://hub.test", source_host: "test-host", source_user: "test-user" };
+
+#[test]
+fn activity_spool_rejects_overflow_and_recovers_torn_tail() {
+    use std::io::Write;
+
+    let dir = Scratch::new();
+    let path = dir.join("activity-spool.jsonl");
+    let first = spool_exchange("first");
+    let first_bytes = serde_json::to_vec(&first).unwrap().len() as u64 + 1;
+    let mut spool = spool::Spool::open(&dir.0, &TEST_SPOOL_IDENTITY, 1, first_bytes * 2).unwrap();
+    spool.push(first.clone());
+    spool.push(spool_exchange("entry-overflow"));
+    assert_eq!(spool.len(), 1);
+    assert_eq!(fs::metadata(&path).unwrap().len(), first_bytes);
+    drop(spool);
+
+    fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"incomplete\":").unwrap();
+    let mut spool = spool::Spool::open(&dir.0, &TEST_SPOOL_IDENTITY, 4, first_bytes * 2).unwrap();
+    let mut oversized = spool_exchange("byte-overflow");
+    oversized.searchable_text = Some("x".repeat(first_bytes as usize));
+    spool.push(oversized);
+    assert_eq!(spool[0], first);
+    assert_eq!(spool.len(), 1);
+    assert_eq!(fs::metadata(&path).unwrap().len(), first_bytes);
+    spool.acknowledge(&BTreeMap::from([("claude".into(), BTreeSet::from(["first".into()]))])).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    spool.push(spool_exchange("refilled"));
+    assert_eq!(spool[0].source_exchange_id, "refilled");
+}
+
+#[test]
+fn activity_spool_quarantines_missing_or_changed_identity() {
+    let dir = Scratch::new();
+    let path = dir.join("activity-spool.jsonl");
+    let mut row = spool_exchange("legacy");
+    row.searchable_text = Some("private-search-marker".into());
+    row.attempts.push(
+        serde_json::from_value(json!({
+            "source_attempt_id": "legacy-attempt", "attempt_index": 0, "provider_id": "claude",
+            "requested_model": "claude-fixture", "effective_model": "claude-fixture", "outcome": "ok",
+            "started_at": row.occurred_at, "captured_body": {"request": "private-body-marker"}
+        }))
+        .unwrap(),
+    );
+    let mut legacy = serde_json::to_vec(&row).unwrap();
+    legacy.push(b'\n');
+    fs::write(&path, &legacy).unwrap();
+    row.searchable_text = None;
+    row.attempts[0].captured_body = None;
+    let mut legacy = serde_json::to_vec(&row).unwrap();
+    legacy.push(b'\n');
+    let changed = [
+        spool::Identity { hub_url: "http://other-hub.test", ..TEST_SPOOL_IDENTITY },
+        spool::Identity { hub_url: "http://other-hub.test", source_host: "other-host", ..TEST_SPOOL_IDENTITY },
+        spool::Identity { hub_url: "http://other-hub.test", source_host: "other-host", source_user: "other-user" },
+    ];
+    let mut expected = vec![legacy];
+    for (i, identity) in std::iter::once(&TEST_SPOOL_IDENTITY).chain(&changed).enumerate() {
+        let mut current = spool::Spool::open(&dir.0, identity, 8, 65536).unwrap();
+        assert!(current.is_empty(), "previous identity's rows must not be replayed");
+        current.push(spool_exchange(&format!("identity-{i}")));
+        expected.push(fs::read(&path).unwrap());
+    }
+    let quarantined = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "quarantined"))
+        .map(|path| fs::read(path).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(quarantined.len(), expected.len() - 1);
+    assert!(expected[..expected.len() - 1].iter().all(|contents| quarantined.contains(contents)));
+    let current = spool::Spool::open(&dir.0, &changed[2], 8, 65536).unwrap();
+    assert_eq!(current[0].source_exchange_id, "identity-3");
+}
+
+#[test]
+fn activity_spool_strips_expired_bodies_on_append_and_compacts_aged_backlog() {
+    let dir = Scratch::new();
+    let path = dir.join("activity-spool.jsonl");
+    let now = Utc::now();
+    let capture = |id, time, marker| {
+        let mut row = spool_exchange(id);
+        row.occurred_at = time;
+        row.searchable_text = Some(format!("text-{marker}"));
+        row.attempts.push(
+            serde_json::from_value(json!({
+                "source_attempt_id": id, "attempt_index": 0, "provider_id": "claude",
+                "requested_model": "claude-fixture", "effective_model": "claude-fixture", "outcome": "ok",
+                "started_at": time, "finished_at": time, "captured_body": {"request": marker}
+            }))
+            .unwrap(),
+        );
+        row
+    };
+    let retention = TimeDelta::days(i64::from(contracts::providers::CapturePolicy::default().body_retention_days));
+    let mut spool = spool::Spool::open(&dir.0, &TEST_SPOOL_IDENTITY, 8, 65536).unwrap();
+    spool.push(capture("late", now - retention - TimeDelta::days(1), "expired-secret"));
+    assert!(!fs::read_to_string(&path).unwrap().contains("expired-secret"));
+    spool.push(capture("current", now, "current-secret"));
+    assert!(fs::read_to_string(&path).unwrap().contains("current-secret"));
+    spool.purge_expired(now + retention).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("current-secret"));
+    assert!(spool.iter().all(|row| row.searchable_text.is_none() && row.attempts[0].captured_body.is_none()));
+    assert_eq!(spool.iter().map(|row| row.source_exchange_id.as_str()).collect::<Vec<_>>(), ["late", "current"]);
+}
+
+#[tokio::test]
+async fn activity_spool_discards_denied_provider_and_delivers_authorized_rows_behind_it() {
+    use axum::Json;
+    use contracts::{client::HubClient, providers::ActivityIngestBatch};
+
+    let (delivered, mut received) = tokio::sync::mpsc::channel(1);
+    let mock = serve(Router::new().route(
+        "/v1/activity/ingest",
+        post(move |Json(batch): Json<ActivityIngestBatch>| {
+            let delivered = delivered.clone();
+            async move {
+                if batch.exchanges.iter().any(|row| row.provider_id == "claude") {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                assert_eq!(batch.exchanges.len(), 1);
+                assert_eq!(batch.exchanges[0].provider_id, "opencode");
+                delivered.try_send(batch.exchanges[0].source_exchange_id.clone()).unwrap();
+                Json(json!({"accepted": 1, "deduplicated": 0, "recorded_at": Utc::now()})).into_response()
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    {
+        let mut spool = proxy.activity.lock().await;
+        let identity = spool::Identity {
+            hub_url: mock.0.as_str().trim_end_matches('/'),
+            source_host: &proxy.source_host,
+            source_user: &proxy.source_user,
+        };
+        spool.bind(&dir.join("state"), &identity).unwrap();
+        for i in 0..64 {
+            spool.push(spool_exchange(&format!("denied-{i}")));
+        }
+        let mut authorized = spool_exchange("allowed");
+        authorized.provider_id = "opencode".into();
+        spool.push(authorized);
+    }
+    hub_sync::deliver_activity(&proxy, &HubClient::new(mock.0.to_string(), "hub-fixture")).await;
+    assert_eq!(received.try_recv().unwrap(), "allowed");
+    assert!(proxy.activity.lock().await.is_empty());
+    assert_eq!(fs::metadata(dir.join("state/activity-spool.jsonl")).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn activity_spool_replays_lost_ack_after_restart_and_compacts_submitted_ids() {
+    use axum::Json;
+    use contracts::providers::ActivityIngestBatch;
+
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let ingested = seen.clone();
+    let (batches, mut received) = tokio::sync::mpsc::channel(2);
+    let mock = serve(
+        Router::new()
+            .route("/v1/providers/{family}/observations", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/v1/providers/operations/claim", post(|| async { Json(json!([])) }))
+            .route(
+                "/v1/activity/ingest",
+                post(move |Json(batch): Json<ActivityIngestBatch>| {
+                    let ingested = ingested.clone();
+                    let batches = batches.clone();
+                    async move {
+                        let ids = batch.exchanges.into_iter().map(|ex| ex.source_exchange_id).collect::<Vec<_>>();
+                        let mut ingested = ingested.lock().await;
+                        let accepted = ids.iter().filter(|id| ingested.insert((*id).clone())).count();
+                        batches.send(ids.len()).await.unwrap();
+                        if ingested.len() == 64 && accepted > 0 {
+                            // The Hub committed the first batch, but the client did not receive its ACK.
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        Json(json!({"accepted": accepted, "deduplicated": ids.len() - accepted, "recorded_at": Utc::now()})).into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    {
+        let mut spool = proxy.activity.lock().await;
+        for i in 0..65 {
+            spool.push(spool_exchange(&format!("exchange-{i}")));
+        }
+    }
+    let sync = hub_sync::start(proxy, mock.0.to_string(), "hub-fixture".into()).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap(), Some(64));
+    sync.abort();
+    let _ = sync.await;
+
+    let proxy = fixture(&dir, &mock);
+    let sync = hub_sync::start(proxy.clone(), mock.0.to_string(), "hub-fixture".into()).await;
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap(), Some(64));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            {
+                let spool = proxy.activity.lock().await;
+                if spool.len() == 1 {
+                    assert_eq!(spool[0].source_exchange_id, "exchange-64");
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    sync.abort();
+    let _ = sync.await;
+    drop(proxy);
+    let (source_host, source_user) = hub_sync::source_identity();
+    let identity = spool::Identity { hub_url: mock.0.as_str().trim_end_matches('/'), source_host: &source_host, source_user: &source_user };
+    let spool = spool::Spool::open(&dir.join("state"), &identity, 4096, 16 * 1024 * 1024).unwrap();
+    assert_eq!(spool.len(), 1);
+    assert_eq!(spool[0].source_exchange_id, "exchange-64");
+    assert_eq!(seen.lock().await.len(), 64);
 }
 
 #[tokio::test]
@@ -5819,10 +6114,10 @@ async fn rolling_start_targets_one_account_and_does_not_restart_an_open_window()
     let snapshot: Value = response.json().await.unwrap();
     assert_eq!(snapshot["usage"]["credentials"][1]["windows"][0]["used_percent"], 1.0);
     assert_eq!(http.management("POST", path, Some(body)).await.status(), 409);
-    let state = proxy.state.read().await;
-    assert_eq!(state.activity.len(), 1);
-    assert_eq!(state.activity[0].output_tokens, 1);
-    assert_eq!(state.activity[0].purpose, contracts::providers::ActivityPurpose::WindowStarter);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.len(), 1);
+    assert_eq!(spool[0].output_tokens, 1);
+    assert_eq!(spool[0].purpose, contracts::providers::ActivityPurpose::WindowStarter);
 }
 
 #[tokio::test]
@@ -6065,13 +6360,15 @@ async fn antigravity_native_auth_project_rewrite_refresh_and_failover() {
     let state = proxy.state.read().await;
     assert_eq!(state.pool.accounts["google-a.json"].email.as_deref(), Some("acct-a@example.test"));
     assert_eq!(state.pool.accounts["google-b.json"].email.as_deref(), Some("acct-b@example.test"));
-    assert_eq!(state.activity.len(), 2);
-    assert_eq!(state.activity[0].input_tokens, 12);
-    assert_eq!(state.activity[0].output_tokens, 5);
-    assert_eq!(state.activity[0].cache_read_tokens, 3);
-    assert_eq!(state.activity[0].thinking_tokens, 2);
-    assert_eq!(state.activity[1].input_tokens, 20);
-    assert_eq!(state.activity[1].output_tokens, 8);
+    drop(state);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.len(), 2);
+    assert_eq!(spool[0].input_tokens, 12);
+    assert_eq!(spool[0].output_tokens, 5);
+    assert_eq!(spool[0].cache_read_tokens, 3);
+    assert_eq!(spool[0].thinking_tokens, 2);
+    assert_eq!(spool[1].input_tokens, 20);
+    assert_eq!(spool[1].output_tokens, 8);
     assert!(refresh_hits.load(Ordering::Relaxed) >= 2);
 }
 
@@ -6118,7 +6415,7 @@ async fn google_rejects_unsupported_encodings_and_unresolved_cache_owners_before
         assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(res.json::<Value>().await.unwrap()["error"]["status"], "INVALID_ARGUMENT");
     }
-    assert!(proxy.state.read().await.activity.is_empty());
+    assert!(proxy.activity.lock().await.is_empty());
     for encoding in ["", "IDENTITY"] {
         let res = request().header("content-encoding", encoding).json(&json!({})).send().await.unwrap();
         assert_eq!(res.text().await.unwrap(), "dispatched");
@@ -6156,7 +6453,7 @@ async fn google_cache_aliases_share_project_routing_and_affinity() {
     let res = send(json!({"cached_content":cache,"request":{"cachedContent":"projects/alpha/cachedContents/cache"}})).send().await.unwrap();
     assert_eq!(res.status(), 400);
     assert_eq!(res.json::<Value>().await.unwrap()["error"]["status"], "INVALID_ARGUMENT");
-    assert!(proxy.state.read().await.activity.is_empty());
+    assert!(proxy.activity.lock().await.is_empty());
 
     for name in ["cached_content", "cachedContent"] {
         for body in [json!({(name):cache}), json!({"request":{(name):cache}})] {
@@ -6222,7 +6519,7 @@ async fn google_rejects_duplicate_wire_cache_fields_before_dispatch() {
         assert_eq!(response.status(), 400, "{body}");
         assert_eq!(response.json::<Value>().await.unwrap()["error"]["status"], "INVALID_ARGUMENT");
     }
-    assert!(proxy.state.read().await.activity.is_empty());
+    assert!(proxy.activity.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -6241,7 +6538,7 @@ async fn google_rejects_non_string_project_aliases_before_dispatch() {
             assert_eq!(res.json::<Value>().await.unwrap()["error"]["status"], "INVALID_ARGUMENT");
         }
     }
-    assert!(proxy.state.read().await.activity.is_empty());
+    assert!(proxy.activity.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -6298,7 +6595,9 @@ async fn google_preoutput_errors_obey_http_retry_policy_and_return_json() {
         }
         let state = proxy.state.read().await;
         assert_eq!(state.pool.accounts["google-a.json"].quarantined(Utc::now()), http_code == 401);
-        let row = state.activity.back().unwrap();
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        let row = spool.back().unwrap();
         assert_eq!(row.attempts.len(), if retry { 2 } else { 1 });
         let attempt = &row.attempts[0];
         assert_eq!((attempt.input_tokens, attempt.output_tokens, attempt.cache_read_tokens), (100, 10, 20));
@@ -6354,9 +6653,9 @@ async fn google_first_byte_ends_timeout_even_when_candidates_arrive_after_inspec
     assert!(prefix.starts_with(b": heartbeat"));
     release.notify_one();
     assert_eq!(res.text().await.unwrap(), "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"same attempt\"}]}}]}\n\n");
-    let state = proxy.state.read().await;
-    assert_eq!(state.activity.back().unwrap().attempts.len(), 1);
-    assert_eq!(state.activity.back().unwrap().input_tokens, 8);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.back().unwrap().attempts.len(), 1);
+    assert_eq!(spool.back().unwrap().input_tokens, 8);
 }
 
 #[tokio::test]
@@ -6395,7 +6694,7 @@ async fn google_flushes_cr_only_sse_heartbeat_before_a_stall() {
     assert_eq!(prefix, b": ping\r\r");
     release.notify_one();
     assert_eq!(response.text().await.unwrap(), "\ndata: {\"usageMetadata\":{\"promptTokenCount\":8}}\r\ndata: {}\n\n");
-    assert_eq!(proxy.state.read().await.activity.back().unwrap().input_tokens, 8);
+    assert_eq!(proxy.activity.lock().await.back().unwrap().input_tokens, 8);
 }
 
 #[tokio::test]
@@ -6437,8 +6736,8 @@ async fn sse_oversized_events_stream_before_the_delimiter_and_preserve_later_usa
         body.extend_from_slice(&response.bytes().await.unwrap());
         assert_eq!(&body[..payload.len()], payload.as_ref());
         assert_eq!(&body[payload.len()..], format!("{before}{after}data: {{\"usage\":{{\"output_tokens\":4}}}}\n\n").as_bytes());
-        let state = proxy.state.read().await;
-        let row = state.activity.back().unwrap();
+        let spool = proxy.activity.lock().await;
+        let row = spool.back().unwrap();
         assert_eq!(row.output_tokens, 4);
         assert_eq!(row.attempts[0].outcome, "success");
     }
@@ -6481,7 +6780,7 @@ async fn sse_cr_delimited_data_arrives_before_upstream_eof() {
     assert_eq!(prefix, EVENT.as_bytes());
     release.notify_one();
     assert_eq!(response.text().await.unwrap(), "\ndata: {\"usage\":{\"output_tokens\":4}}\n\n");
-    assert_eq!(proxy.state.read().await.activity.back().unwrap().output_tokens, 4);
+    assert_eq!(proxy.activity.lock().await.back().unwrap().output_tokens, 4);
 }
 
 #[tokio::test]
@@ -6526,7 +6825,7 @@ async fn google_inspection_timeout_keeps_partial_array_error_rewritable() {
     let details = body[1]["error"]["details"].as_array().unwrap();
     assert_eq!(details.len(), 1);
     assert_eq!(details[0]["reason"], "QUOTA_EXHAUSTED");
-    assert_eq!(proxy.state.read().await.activity.back().unwrap().attempts.len(), 1);
+    assert_eq!(proxy.activity.lock().await.back().unwrap().attempts.len(), 1);
 }
 
 #[tokio::test]
@@ -6593,7 +6892,7 @@ async fn verification_quarantines_fails_over_and_recovers_via_probe() {
     assert_eq!(batch.accounts[0].last_error.as_ref().unwrap().kind, AccountErrorKind::VerificationRequired);
     assert_eq!(batch.accounts[0].status, AccountStatus::Error);
     assert!(!batch.accounts[0].is_next_pick);
-    assert!(proxy.state.read().await.activity.back().unwrap().attempts[0].error_message.is_some());
+    assert!(proxy.activity.lock().await.back().unwrap().attempts[0].error_message.is_some());
 
     // Let the same rejected account become the final attempt for one request.
     {
@@ -6646,7 +6945,7 @@ async fn verification_quarantines_fails_over_and_recovers_via_probe() {
     for private in ["accounts.google.com", "private-query", "opaque-stream-google"] {
         assert!(!body.contains(private));
     }
-    assert_eq!(proxy.state.read().await.activity.back().unwrap().attempts.len(), 1);
+    assert_eq!(proxy.activity.lock().await.back().unwrap().attempts.len(), 1);
 }
 
 #[tokio::test]
@@ -6708,7 +7007,9 @@ async fn google_midstream_quota_normalizes_stale_resets_and_inspects_after_overs
         assert!(details[1].get("retryDelay").is_none());
         let state = proxy.state.read().await;
         assert!(!state.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].verified_reset);
-        let row = state.activity.back().unwrap();
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        let row = spool.back().unwrap();
         assert_eq!(row.status_code, Some(429));
         assert_eq!(row.attempts.len(), 1);
     }
@@ -6774,7 +7075,9 @@ async fn google_midstream_quota_keeps_native_delay_without_exporting_the_longer_
     assert_eq!(details[2]["keep"], true);
     let state = proxy.state.read().await;
     assert_eq!(state.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until, reset);
-    assert_eq!(state.activity.back().unwrap().attempts.len(), 1);
+    drop(state);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.back().unwrap().attempts.len(), 1);
 }
 
 #[tokio::test]
@@ -6804,8 +7107,8 @@ async fn google_usage_infers_output_from_final_inclusive_input() {
         .bytes()
         .await
         .unwrap();
-    let state = proxy.state.read().await;
-    let row = state.activity.back().unwrap();
+    let spool = proxy.activity.lock().await;
+    let row = spool.back().unwrap();
     assert_eq!((row.input_tokens, row.output_tokens, row.cache_read_tokens), (100, 10, 20));
     assert_eq!(row.attempts[0].output_tokens, 10);
 }
@@ -6910,7 +7213,7 @@ async fn google_terminal_429_prefers_expired_header_over_later_peer_reset() {
     assert_eq!(response.headers()["retry-after"], "5");
     assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
     assert_google_pool_body(&response.json().await.unwrap(), "gemini-neon");
-    assert_eq!(proxy.state.read().await.activity.back().unwrap().attempts.len(), 2);
+    assert_eq!(proxy.activity.lock().await.back().unwrap().attempts.len(), 2);
 }
 
 #[tokio::test]
@@ -6947,8 +7250,9 @@ async fn google_terminal_429_retains_an_expired_earlier_attempt_reset() {
     assert_eq!(response.headers()["retry-after"], "5");
     assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
     assert_google_pool_body(&response.json().await.unwrap(), "gemini-neon");
+    let spool = proxy.activity.lock().await;
     let state = proxy.state.read().await;
-    assert_eq!(state.activity.back().unwrap().attempts.len(), 2);
+    assert_eq!(spool.back().unwrap().attempts.len(), 2);
     assert!(state.pool.accounts["google-a.json"].quota_limited_until(Utc::now(), "gemini-neon").is_none());
 }
 
@@ -6990,8 +7294,9 @@ async fn google_first_byte_timeout_with_peer_cooldown_returns_504_not_429() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], 504);
     assert_eq!(body["error"]["status"], "DEADLINE_EXCEEDED");
+    let spool = proxy.activity.lock().await;
     let state = proxy.state.read().await;
-    let exchange = state.activity.back().unwrap();
+    let exchange = spool.back().unwrap();
     assert_eq!(exchange.status_code, Some(504));
     assert_eq!(exchange.outcome, "first_byte_timeout");
     assert_eq!(exchange.attempts.len(), 1);
@@ -7030,8 +7335,9 @@ async fn google_server_error_with_peer_cooldown_returns_503_not_429() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
-    let state = proxy.state.read().await;
-    let exchange = state.activity.back().unwrap();
+    let _ = response.bytes().await;
+    let spool = proxy.activity.lock().await;
+    let exchange = spool.back().unwrap();
     assert_eq!(exchange.status_code, Some(503));
     assert_ne!(exchange.outcome, "rate_limited");
     assert_eq!(exchange.attempts.len(), 1);
@@ -7594,8 +7900,9 @@ async fn google_in_band_quota_normalizes_after_pending_reader_outlasts_its_deadl
     assert_eq!(response.headers()["retry-after"], "5");
     assert!(!response.headers().contains_key(router::POOL_QUOTA_HEADER));
     assert_google_pool_body(&response.json().await.unwrap(), "gemini-4-neon-high");
+    let spool = proxy.activity.lock().await;
     let state = proxy.state.read().await;
-    assert_eq!(state.activity.back().unwrap().attempts.len(), 2);
+    assert_eq!(spool.back().unwrap().attempts.len(), 2);
     assert!(state.pool.next_reset(&AccountFilter::shared(Lane::Google, "gemini-4-neon-high", None), Utc::now()).is_none());
 }
 
@@ -7775,7 +8082,9 @@ async fn codex_missing_scope_403_reaches_the_client_without_quarantining_the_poo
     assert_eq!(res.json::<Value>().await.unwrap(), reply);
     let state = proxy.state.read().await;
     assert!(state.pool.accounts.values().all(|a| a.last_error.is_none()));
-    assert_eq!(state.activity.back().unwrap().attempts.len(), 1);
+    drop(state);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.back().unwrap().attempts.len(), 1);
 }
 
 #[tokio::test]
@@ -7806,7 +8115,9 @@ async fn google_request_scoped_403_reaches_the_client_without_quarantining_the_p
         assert_eq!(res.json::<Value>().await.unwrap(), reply);
         let state = proxy.state.read().await;
         assert!(state.pool.accounts.values().all(|a| a.last_error.is_none()), "{reply}");
-        assert_eq!(state.activity.back().unwrap().attempts.len(), 1, "{reply}");
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        assert_eq!(spool.back().unwrap().attempts.len(), 1, "{reply}");
     }
 }
 
@@ -7988,7 +8299,9 @@ async fn blocking_provider_errors_fail_over_but_client_errors_and_sse_are_not_re
         let state = proxy.state.read().await;
         assert!(state.pool.accounts["a.json"].last_error.is_none());
         assert_eq!(state.pool.accounts["a.json"].failure, 0);
-        assert_eq!(state.activity.back().unwrap().attempts.len(), 1);
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        assert_eq!(spool.back().unwrap().attempts.len(), 1);
     }
     for (case, kind) in [("billing", AccountErrorKind::BillingRequired), ("permission", AccountErrorKind::PermissionDenied)] {
         assert_eq!(claude(case).send().await.unwrap().text().await.unwrap(), "alternate");
@@ -7998,7 +8311,9 @@ async fn blocking_provider_errors_fail_over_but_client_errors_and_sse_are_not_re
         assert!(a.cooldown.is_none());
         assert_eq!(a.last_error.as_ref().unwrap().kind, kind);
         assert!(a.clear_account_error());
-        assert!(state.activity.back().unwrap().attempts[0].error_message.is_some());
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        assert!(spool.back().unwrap().attempts[0].error_message.is_some());
     }
     let sse = claude("sse").send().await.unwrap();
     assert_eq!(sse.status(), StatusCode::OK);
@@ -8013,7 +8328,9 @@ async fn blocking_provider_errors_fail_over_but_client_errors_and_sse_are_not_re
         let error = state.pool.accounts["a.json"].last_error.as_ref().unwrap();
         assert_eq!((error.kind, error.source), (AccountErrorKind::PermissionDenied, AccountErrorSource::Stream));
         assert!(!error.message.contains("opaque-test-value"));
-        let exchange = state.activity.back().unwrap();
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        let exchange = spool.back().unwrap();
         assert_eq!(exchange.outcome, "stream_error");
         assert_eq!(exchange.attempts.len(), 1);
         assert!(exchange.attempts[0].error_message.is_some());
@@ -8073,7 +8390,9 @@ async fn oauth_invalid_grant_records_once_and_fails_over() {
         assert_eq!((err.kind, err.source, err.consecutive_count), (AccountErrorKind::AuthExpired, AccountErrorSource::OAuthRefresh, 1));
         assert_eq!(err.provider_code.as_deref(), Some("invalid_grant"));
         assert!(account.quarantined(Utc::now()));
-        assert!(state.activity.back().unwrap().attempts[0].error_message.as_deref().unwrap().contains("revoked"));
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        assert!(spool.back().unwrap().attempts[0].error_message.as_deref().unwrap().contains("revoked"));
     }
     for (path, key) in [("/v8/management/credentials", "files"), ("/v8/management/usage/windows", "credentials")] {
         let response: Value = http.management("GET", path, None).await.json().await.unwrap();
@@ -8115,7 +8434,9 @@ async fn repeated_upstream_failures_back_off_only_at_threshold_and_rotation_clea
         let bad = &state.pool.accounts["a.json"];
         assert_eq!(bad.last_error.as_ref().unwrap().consecutive_count, count);
         assert_eq!(bad.quarantined(Utc::now()), count == 3);
-        assert_eq!(state.activity.back().unwrap().attempts.len(), 1);
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        assert_eq!(spool.back().unwrap().attempts.len(), 1);
     }
     assert_eq!(infer().send().await.unwrap().text().await.unwrap(), "ready");
     let mut state = proxy.state.write().await;
@@ -8216,8 +8537,9 @@ async fn google_ignores_shared_numeric_sessions_and_rebinds_explicit_affinity_on
     assert_eq!(state.pool.bound(Lane::Google, HUGE_NUMERIC), None);
     assert_eq!(state.pool.bound(Lane::Google, "explicit-b"), Some("google-b.json"));
     assert_eq!(state.pool.bound(Lane::Google, "trajectory-a"), Some("google-b.json"));
-    assert_eq!(state.activity.back().unwrap().requested_model, "gemini-4-argon-high");
     assert_eq!(state.usage_refreshes.len(), 1);
+    drop(state);
+    assert_eq!(proxy.activity.lock().await.back().unwrap().requested_model, "gemini-4-argon-high");
     assert_eq!(refreshes.load(Relaxed), 1);
 }
 
@@ -8265,11 +8587,12 @@ async fn google_terminal_429_uses_the_earliest_pool_reset_from_chunked_upstream_
         assert_eq!(*witness.get_or_insert(retry_at), retry_at);
         assert_google_pool_body(&response.json::<Value>().await.unwrap(), model);
     }
+    let spool = proxy.activity.lock().await;
     let state = proxy.state.read().await;
-    let final_exchange = state.activity.back().unwrap();
+    let final_exchange = spool.back().unwrap();
     assert_eq!(final_exchange.outcome, "rate_limited");
     assert!(final_exchange.attempts.is_empty());
-    assert_eq!(state.activity[0].attempts.iter().map(|a| a.status_code).collect::<Vec<_>>(), [Some(429), Some(429)]);
+    assert_eq!(spool[0].attempts.iter().map(|a| a.status_code).collect::<Vec<_>>(), [Some(429), Some(429)]);
     assert!(witness.unwrap() >= state.pool.accounts["google-a.json"].scoped_cooldowns["gemini"].until);
     assert!(state.pool.accounts["google-b.json"].scoped_cooldowns["gemini"].until > Utc::now() + TimeDelta::hours(2));
 }
@@ -9162,8 +9485,8 @@ async fn google_forbidden_headers_survive_a_stall_and_broken_first_body_chunk() 
     assert_eq!(response.headers()["x-request-id"], "forbidden");
     release.notify_one();
     assert!(response.chunk().await.is_err());
-    let state = proxy.state.read().await;
-    let attempts = &state.activity.back().unwrap().attempts;
+    let spool = proxy.activity.lock().await;
+    let attempts = &spool.back().unwrap().attempts;
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].status_code, Some(403));
 }
@@ -9213,8 +9536,8 @@ async fn google_in_band_auth_exhaustion_uses_the_same_project_reset_on_repeat() 
         // A cached request cannot witness the shorter reset of another project.
         assert_eq!(google_witness(res.headers(), "gemini-4-neon-high"), Some(expected));
         assert_google_pool_body(&res.json::<Value>().await.unwrap(), "gemini-4-neon-high");
-        let state = proxy.state.read().await;
-        let attempts = &state.activity.back().unwrap().attempts;
+        let spool = proxy.activity.lock().await;
+        let attempts = &spool.back().unwrap().attempts;
         if first {
             assert_eq!(attempts.len(), 1);
             let attempt = &attempts[0];
@@ -9305,7 +9628,7 @@ async fn assert_broken_429_preserves_prefix(clear_accounts: bool) {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(response.chunk().await.unwrap().unwrap(), Bytes::from_static(b"prefix"));
     assert!(response.chunk().await.is_err());
-    assert_eq!(proxy.state.read().await.activity.back().unwrap().outcome, "stream_error");
+    assert_eq!(proxy.activity.lock().await.back().unwrap().outcome, "stream_error");
 }
 
 #[tokio::test]
@@ -10047,7 +10370,9 @@ async fn unchanged_oauth_reload_on_401_quarantines_and_fails_over() {
     let account = &state.pool.accounts["a.json"];
     assert!(account.quarantined(Utc::now()));
     assert_eq!(account.last_error.as_ref().unwrap().kind, AccountErrorKind::AuthExpired);
-    assert_eq!(state.activity.back().unwrap().attempts.len(), 2);
+    drop(state);
+    let spool = proxy.activity.lock().await;
+    assert_eq!(spool.back().unwrap().attempts.len(), 2);
 }
 
 #[tokio::test]
@@ -10840,7 +11165,9 @@ async fn expired_claude_token_reloads_from_disk_and_activity_preserves_effort() 
     {
         let state = proxy.state.read().await;
         assert_eq!(state.pool.accounts["a.json"].success, 1, "reloaded account must record request success");
-        let recorded = state.activity.back().expect("exchange must be recorded");
+        drop(state);
+        let spool = proxy.activity.lock().await;
+        let recorded = spool.back().expect("exchange must be recorded");
         assert_eq!(recorded.effort.as_deref(), Some("high"));
         assert_eq!(recorded.attempts[0].effort.as_deref(), Some("high"));
     }
@@ -12433,6 +12760,7 @@ async fn provenance_codex_suppresses_late_signed_login_when_helper_access_fails(
     let mut restart_config = fixture_config(&dir, &mock);
     restart_config.discover_local = true;
     restart_config.exclude_local_lanes.insert(Lane::Google);
+    drop(proxy);
     let mut restarted = Proxy::new(restart_config).unwrap();
     restarted.set_mock_endpoints(mock.0.clone());
     restarted.discover_local_commands_with_opencode(Some(&local)).await;
@@ -12488,6 +12816,7 @@ async fn provenance_codex_suppresses_late_signed_login_during_opaque_rotation() 
     let mut restart_config = fixture_config(&dir, &mock);
     restart_config.discover_local = true;
     restart_config.exclude_local_lanes.insert(Lane::Google);
+    drop(proxy);
     let mut restarted = Proxy::new(restart_config).unwrap();
     restarted.set_mock_endpoints(mock.0.clone());
     restarted.discover_local_commands_with_opencode(Some(&local)).await;
@@ -12544,6 +12873,7 @@ async fn provenance_codex_suppresses_incoming_local_sharing_rotated_opaque_beare
     let mut restart_config = fixture_config(&dir, &mock);
     restart_config.discover_local = true;
     restart_config.exclude_local_lanes.insert(Lane::Google);
+    drop(proxy);
     let restarted = Proxy::new(restart_config).unwrap();
     restarted.discover_local_commands_with_opencode(Some(&local)).await;
     assert!(restarted.state.read().await.pool.accounts.is_empty());
@@ -12628,6 +12958,7 @@ async fn provenance_codex_early_suppression_evicts_stale_local_and_inherits_pers
     restart_cfg2.discover_local = true;
     restart_cfg2.exclude_local_lanes.insert(Lane::Google);
     restart_cfg2.provenance_oauth_bin = proxy2.config.provenance_oauth_bin.clone();
+    drop(proxy2);
     let restarted2 = Proxy::new(restart_cfg2).unwrap();
     restarted2.discover_local_commands_with_opencode(Some(&local_b)).await;
     {
@@ -12687,7 +13018,7 @@ async fn provenance_codex_early_suppression_evicts_stale_local_and_inherits_pers
     let mut cfg4 = fixture_config(&dir4, &mock);
     cfg4.discover_local = true;
     cfg4.exclude_local_lanes.insert(Lane::Google);
-    cfg4.provenance_oauth_bin = proxy2.config.provenance_oauth_bin.clone();
+    cfg4.provenance_oauth_bin = restarted2.config.provenance_oauth_bin.clone();
     let manifest4 = cfg4.provenance_oauth_dir.join(format!("{}-openai-fixture.json", hub_sync::source_identity().1));
     let proxy4 = Proxy::new(cfg4).unwrap();
     proxy4.discover_local_commands_with_opencode(Some(&local_a)).await;
@@ -12719,7 +13050,8 @@ async fn provenance_codex_early_suppression_evicts_stale_local_and_inherits_pers
     let mut restart_cfg4 = fixture_config(&dir4, &mock);
     restart_cfg4.discover_local = true;
     restart_cfg4.exclude_local_lanes.insert(Lane::Google);
-    restart_cfg4.provenance_oauth_bin = proxy2.config.provenance_oauth_bin.clone();
+    restart_cfg4.provenance_oauth_bin = restarted2.config.provenance_oauth_bin.clone();
+    drop(proxy4);
     let restarted4 = Proxy::new(restart_cfg4).unwrap();
     restarted4.discover_local_commands_with_opencode(None).await;
     assert!(
@@ -13497,8 +13829,9 @@ async fn batch_a_live_touch_borrows_ultra_once_without_rebinding() {
     }
     assert_eq!(send().await["token"], "google-a.json", "borrowed pre-output failure falls back to the bound account");
     {
+        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        assert_eq!(state.activity.back().unwrap().attempts.len(), 2);
+        assert_eq!(spool.back().unwrap().attempts.len(), 2);
         let status = state.pool.rolling_touches.view(&state.pool.accounts);
         assert!(!status[0]["status"]["backoff_until"].is_null());
         state.pool.rolling_touches.forget("google-b.json");

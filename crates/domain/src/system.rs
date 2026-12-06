@@ -15,7 +15,11 @@ impl Hub {
         *self.worker_started_at.write().unwrap_or_else(|e| e.into_inner()) = Some(Utc::now());
     }
 
-    pub fn record_worker_tick(&self) {
+    pub fn record_worker_tick(&self, result: &DResult<()>) {
+        match result {
+            Ok(()) => self.record_sync_ok("worker"),
+            Err(error) => self.record_sync_error("worker", error),
+        }
         *self.worker_last_tick.write().unwrap_or_else(|e| e.into_inner()) = Some(Utc::now());
     }
 
@@ -28,6 +32,11 @@ impl Hub {
         let latest = started.max(tick).ok_or_else(|| "worker has not started".to_string())?;
         if now.signed_duration_since(latest).to_std().is_ok_and(|age| age > max_stall) {
             return Err(format!("worker stalled; last activity at {}", latest.to_rfc3339()));
+        }
+        let sources = self.sync_health.read().unwrap_or_else(|e| e.into_inner());
+        let last_success = sources.get("worker").and_then(|health| health.last_ok_at).or(started);
+        if last_success.is_none_or(|at| now.signed_duration_since(at).to_std().is_ok_and(|age| age > max_stall)) {
+            return Err("worker has not completed a successful tick within the health window".into());
         }
         Ok(())
     }
@@ -198,8 +207,12 @@ async fn worker_heartbeat_and_sync_failures_are_shared_across_hub_clones() {
     assert!(hub.worker_health(Utc::now(), window).is_ok());
     let later = Utc::now() + chrono::Duration::seconds(31);
     assert!(hub.worker_health(later, window).is_err());
-    worker.record_worker_tick();
+    worker.record_worker_tick(&Ok(()));
     assert!(hub.worker_health(Utc::now(), window).is_ok());
+    worker.record_worker_tick(&Err(crate::DomainError::Internal("reconcile failed".into())));
+    worker.record_sync_ok("postiz");
+    assert!(hub.worker_health(later, window).is_err());
+    worker.record_worker_tick(&Ok(()));
 
     hub.record_sync_ok("fleet");
     worker.record_sync_error("fleet", "first");

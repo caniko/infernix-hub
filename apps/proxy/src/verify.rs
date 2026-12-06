@@ -852,9 +852,9 @@ async fn check_antigravity_cloudcode_endpoints() -> Result<String> {
     let seen = seen_paths.lock().await;
     ensure!(seen.len() == endpoints.len(), "expected {} upstream calls, saw {}", endpoints.len(), seen.len());
     ensure!(seen.iter().all(|(_, meta)| *meta), "expected Google metadata headers forwarded on all Cloud Code endpoints");
-    let state = proxy.state.read().await;
+    let activity = proxy.activity.lock().await;
     let count_tokens_model =
-        state.activity.iter().find(|row| row.requested_model == "gemini-4-neon-high").map(|row| row.requested_model.as_str());
+        activity.rows().iter().find(|row| row.requested_model == "gemini-4-neon-high").map(|row| row.requested_model.as_str());
     ensure!(count_tokens_model == Some("gemini-4-neon-high"), "expected normalized model without models/ prefix");
     Ok(format!("all {} Antigravity Cloud Code & v1beta endpoints forwarded with Google headers intact", endpoints.len()))
 }
@@ -939,12 +939,13 @@ async fn check_antigravity_mcp_tooling_and_streaming() -> Result<String> {
 
     // Yield briefly for Wire::next drop/completion recording to settle
     tokio::time::sleep(Duration::from_millis(25)).await;
-    let state = proxy.state.read().await;
-    ensure!(state.activity.len() == 2, "expected 2 recorded exchanges, got {}", state.activity.len());
-    ensure!(state.activity[0].cache_read_tokens == 3200, "turn 1 cache_read_tokens mismatch");
-    ensure!(state.activity[0].thinking_tokens == 64, "turn 1 thinking_tokens mismatch");
-    ensure!(state.activity[1].cache_read_tokens == 4100, "turn 2 cache_read_tokens mismatch");
-    ensure!(state.activity.iter().all(|row| row.session_id.is_none()), "derived cache routing leaked into trace session IDs");
+    let activity = proxy.activity.lock().await;
+    let rows = activity.rows();
+    ensure!(rows.len() == 2, "expected 2 recorded exchanges, got {}", rows.len());
+    ensure!(rows[0].cache_read_tokens == 3200, "turn 1 cache_read_tokens mismatch");
+    ensure!(rows[0].thinking_tokens == 64, "turn 1 thinking_tokens mismatch");
+    ensure!(rows[1].cache_read_tokens == 4100, "turn 2 cache_read_tokens mismatch");
+    ensure!(rows.iter().all(|row| row.session_id.is_none()), "derived cache routing leaked into trace session IDs");
 
     Ok("2-turn MCP tool-call SSE stream (thoughtSignature + functionCall/Response) preserved byte-for-byte; request JSON key order preserved on project rewrite".into())
 }
@@ -1435,8 +1436,9 @@ async fn check_antigravity_in_band_errors() -> Result<String> {
         } else {
             ensure!(body == format!("data: {CALL}\r\n\r\ndata: {UNAVAILABLE}\r\n\r\n"));
         }
+        let activity = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let row = state.activity.back().context("missing activity")?;
+        let row = activity.rows().back().context("missing activity")?;
         let failed = if code == 429 { "rate_limited" } else { "http_error" };
         ensure!(row.outcome == if early { "success" } else { failed }, "{case}: {}", row.outcome);
         ensure!(row.attempts.len() == if early { 2 } else { 1 }, "{case}: replayed or missing attempt");
@@ -1597,8 +1599,8 @@ async fn check_hub_activity_cache_hit_sync() -> Result<String> {
     let _ = res.text().await?;
     tokio::time::sleep(Duration::from_millis(25)).await;
 
-    let state = proxy.state.read().await;
-    let row = state.activity.back().ok_or_else(|| anyhow!("missing recorded activity exchange"))?;
+    let activity = proxy.activity.lock().await;
+    let row = activity.rows().back().ok_or_else(|| anyhow!("missing recorded activity exchange"))?;
     ensure!(row.session_id.is_none(), "expected no trace session without an explicit ID, got {:?}", row.session_id);
     ensure!(row.input_tokens == 20_000, "expected input_tokens=20000, got {}", row.input_tokens);
     ensure!(row.cache_read_tokens == 15_000, "expected cache_read_tokens=15000 from cacheTokensDetails, got {}", row.cache_read_tokens);

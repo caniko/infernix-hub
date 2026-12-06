@@ -52,6 +52,23 @@ fn ical_unfolds_and_keeps_recurrence_and_timezone() {
 }
 
 #[test]
+fn ical_preserves_multi_line_recurrence_dates_and_normalizes_override_keys() {
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:one\n\
+        DTSTART;TZID=Europe/Berlin:20260328T090000\nRRULE:FREQ=DAILY;COUNT=4\n\
+        EXDATE;TZID=Europe/Berlin:20260329T090000,20260330T090000\nEXDATE:20260331T070000Z\n\
+        RDATE;TZID=Europe/Berlin:20260401T090000,20260402T090000\nRDATE;VALUE=DATE:20260403\n\
+        END:VEVENT\nBEGIN:VEVENT\nUID:one\n\
+        RECURRENCE-ID;TZID=Europe/Berlin:20260328T090000\nSTATUS:CANCELLED\n\
+        END:VEVENT\nEND:VCALENDAR\n";
+    let events = calendar_sync::parse_ics(input).unwrap();
+    assert_eq!(events[0].dtstart_tz.as_deref(), Some("Europe/Berlin"));
+    assert_eq!(events[0].exdates, ["2026-03-29T07:00:00+00:00", "2026-03-30T07:00:00+00:00", "2026-03-31T07:00:00+00:00"]);
+    assert_eq!(events[0].rdates, ["2026-04-01T07:00:00+00:00", "2026-04-02T07:00:00+00:00", "2026-04-03"]);
+    assert_eq!(events[1].recurrence_id, "2026-03-28T08:00:00+00:00");
+    assert_eq!(events[1].status, "cancelled");
+}
+
+#[test]
 fn plain_imap_is_loopback_only() {
     for host in ["example.org", "127.0.0.2", "localhost.example.org", "0.0.0.0"] {
         assert!(imap_sync::validate_transport(host, imap_sync::TlsMode::Plain).is_err());
@@ -67,8 +84,7 @@ fn llm_json_is_strict_but_accepts_fences() {
     assert!(local_llm_bi::parse_response("{\"classification\":\"invoice\"}").is_err());
 }
 
-#[tokio::test]
-async fn imap_resets_uidvalidity_and_fetches_without_modifying_flags() {
+async fn imap_fetch_fixture(search: &'static str, fetch: String) -> (u16, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -79,15 +95,8 @@ async fn imap_resets_uidvalidity_and_fetches_without_modifying_flags() {
         for (expected, response) in [
             ("H1 LOGIN \"user\" \"test\"\r\n", "H1 OK\r\n".to_string()),
             ("H2 SELECT \"INBOX\"\r\n", "* OK [UIDVALIDITY 7] current\r\nH2 OK\r\n".into()),
-            ("H3 UID SEARCH UID 1:*\r\n", "* SEARCH 12\r\nH3 OK\r\n".into()),
-            (
-                "H4 UID FETCH 12 (UID FLAGS BODY.PEEK[])\r\n",
-                format!(
-                    "* 1 FETCH (BODY[] {{{}}}\r\n{} UID 12 FLAGS (\\Seen))\r\nH4 OK\r\n",
-                    MESSAGE.len(),
-                    std::str::from_utf8(MESSAGE).unwrap()
-                ),
-            ),
+            ("H3 UID SEARCH UID 1:*\r\n", format!("* SEARCH {}\r\nH3 OK\r\n", search.replace(',', " "))),
+            (format!("H4 UID FETCH {search} (UID FLAGS BODY.PEEK[])\r\n").as_str(), fetch),
         ] {
             let mut command = String::new();
             socket.read_line(&mut command).await.unwrap();
@@ -95,20 +104,54 @@ async fn imap_resets_uidvalidity_and_fetches_without_modifying_flags() {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     });
+    (port, server)
+}
+
+#[tokio::test]
+async fn imap_resets_uidvalidity_and_fetches_dovecot_attribute_order_and_empty_bodies() {
+    let (port, server) = imap_fetch_fixture(
+        "42,43,44",
+        format!(
+            "* 1 FETCH (BODY[] {{{}+}}\r\n{} FLAGS (\\Seen) UID 42)\r\n\
+             * 2 FETCH (UID 43 BODY[] \"\" FLAGS ())\r\n\
+             * 3 FETCH (FLAGS (\\Seen) UID 44 BODY[] {{0}}\r\n)\r\nH4 OK\r\n",
+            MESSAGE.len(),
+            std::str::from_utf8(MESSAGE).unwrap(),
+        ),
+    )
+    .await;
     let connection = imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
     let cursor = serde_json::json!({"INBOX":{"uidvalidity":6,"last_uid":200}});
-    let (batch, cursor) = imap_sync::sync_imap(&connection, &["INBOX".into()], &cursor, |_, raw| {
-        assert_eq!(raw, MESSAGE);
+    let (batch, cursor) = imap_sync::sync_imap(&connection, &["INBOX".into()], &cursor, |message, raw| {
+        let uid = message.imap_location.as_ref().unwrap().uid;
+        assert_eq!(raw, if uid == 42 { MESSAGE } else { &[] });
         Ok(None)
     })
     .await
     .unwrap();
     server.await.unwrap();
-    assert_eq!(batch.len(), 1);
-    assert!(batch[0].is_read);
-    assert_eq!(batch[0].imap_location.as_ref().unwrap().uid, 12);
-    assert_eq!(batch[0].imap_location.as_ref().unwrap().uidvalidity, 7);
-    assert_eq!(cursor, serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":12}}));
+    assert_eq!(batch.iter().map(|message| message.is_read).collect::<Vec<_>>(), [true, false, true]);
+    let locations = batch.iter().map(|message| message.imap_location.as_ref().unwrap()).collect::<Vec<_>>();
+    assert_eq!(locations.iter().map(|location| location.uid).collect::<Vec<_>>(), [42, 43, 44]);
+    assert!(locations.iter().all(|location| location.uidvalidity == 7));
+    assert_eq!(cursor, serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":44}}));
+}
+
+#[tokio::test]
+async fn imap_rejects_nil_missing_duplicate_and_unrequested_fetch_uids() {
+    for response in [
+        "* 1 FETCH (UID 42 BODY[] NIL)\r\n* 2 FETCH (UID 43 BODY[] \"\")\r\nH4 OK\r\n",
+        "* 1 FETCH (UID 42 BODY[] \"\")\r\n* 2 FETCH (UID 43 FLAGS (\\Seen))\r\nH4 OK\r\n",
+        "* 1 FETCH (UID 42 BODY[] \"\")\r\n* 2 FETCH (UID 42 BODY[] \"\")\r\nH4 OK\r\n",
+        "* 1 FETCH (UID 42 BODY[] \"\")\r\n* 2 FETCH (UID 44 BODY[] \"\")\r\nH4 OK\r\n",
+    ] {
+        let (port, server) = imap_fetch_fixture("42,43", response.into()).await;
+        let connection =
+            imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+        let result = imap_sync::sync_imap(&connection, &["INBOX".into()], &serde_json::Value::Null, |_, _| Ok(None)).await;
+        assert_eq!(result.unwrap_err(), imap_sync::ImapSyncError::FetchFailed);
+        server.await.unwrap();
+    }
 }
 
 #[test]
