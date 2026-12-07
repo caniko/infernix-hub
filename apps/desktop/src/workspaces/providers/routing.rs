@@ -127,7 +127,7 @@ pub(super) fn policy_editor_key(view: &RoutingView) -> String {
         view.router_id.as_deref().unwrap_or(""),
         view.revision,
         view.cas_revision(),
-        view.policy_verified(),
+        view.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE),
         view.policy_revision
     )
 }
@@ -230,7 +230,7 @@ fn RouterDetails(provider: ProviderSummary, view: RoutingView) -> Element {
             display_revision,
             revision: cas_revision,
             router_id: view.router_id.clone(),
-            verified: view.policy_verified(),
+            verified: view.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE),
         }
         if panel.operator() && supports(&provider, None, ProviderCapability::ConfigureProxy) && let Some(runtime) = &view.runtime {
             details { class: "provider-inset", summary { "Proxy configuration" }
@@ -319,6 +319,11 @@ const STRATEGIES: &[RouteStrategy] = &[
 const ORDERS: &[(ApiKeyOrder, &str)] =
     &[(ApiKeyOrder::KeysLast, "Keys last"), (ApiKeyOrder::KeysFirst, "Keys first"), (ApiKeyOrder::SubscriptionsOnly, "Subscriptions only")];
 
+fn policy_editor_command(mut policy: RoutingPolicy) -> ProviderCommand {
+    policy.omit_weekly_forecast_rescue = true;
+    ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy })
+}
+
 #[component]
 fn RoutingPolicyView(
     provider: ProviderSummary,
@@ -328,7 +333,7 @@ fn RoutingPolicyView(
     #[props(optional)] router_id: Option<String>,
     verified: bool,
 ) -> Element {
-    let mut draft = use_signal(|| policy.clone());
+    let mut draft = use_signal(|| policy.writable());
     let mut affinity = use_signal(|| policy.session_affinity_secs.to_string());
     let mut cooldown = use_signal(|| policy.failover_cooldown_secs.to_string());
     let mut near_reset = use_signal(|| policy.near_reset_wait_secs.to_string());
@@ -413,7 +418,7 @@ fn RoutingPolicyView(
                 div { class: "row",
                     Check { label: "Switch on server error", value: current.switch_on_server_error, change: move |v| draft.write().switch_on_server_error = v }
                     OperationButton { provider: provider.clone(), label: "Save policy", tone: "primary", revision, router_id: router_id.clone(), disabled: !valid || !verified,
-                        command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) }
+                        command: policy_editor_command(policy) }
                 }
             }
         }
@@ -637,7 +642,7 @@ mod tests {
 
     use contracts::providers::{ObservedPolicyField, RollingWindowStarterConfig, RoutingCommand, RoutingPolicy, RoutingView};
 
-    use super::{describe_override_action, policy_editor_key};
+    use super::{describe_override_action, policy_editor_command, policy_editor_key};
     use crate::workspaces::providers::dashboard::starter_editor_key;
 
     fn sample_view(router_id: &str, revision: i64, full_policy: bool, full_starter: bool) -> RoutingView {
@@ -662,6 +667,24 @@ mod tests {
             unresolvable_policy_fields: BTreeSet::new(),
             rolling_starter_observed: full_starter,
         }
+    }
+
+    #[test]
+    fn legacy_routing_policy_unlocks_editor_at_the_same_revision() {
+        let partial = sample_view("router-a", 8, false, false);
+        let mut legacy = partial.clone();
+        legacy.observed_policy_fields = Some(ObservedPolicyField::LEGACY_WRITABLE.into_iter().collect());
+        legacy.policy_revision = Some(8);
+        assert!(!legacy.policy_verified());
+        assert!(legacy.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE));
+        assert_ne!(policy_editor_key(&partial), policy_editor_key(&legacy));
+        legacy.policy.weekly_forecast_rescue.enabled = true;
+        let command = serde_json::to_value(policy_editor_command(legacy.policy.writable())).unwrap();
+        assert_eq!(command["payload"]["op"], "set_route_policy");
+        assert!(command.pointer("/payload/policy/weekly_forecast_rescue").is_none());
+
+        legacy.cas_revision = Some(9);
+        assert!(!legacy.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE));
     }
 
     #[test]

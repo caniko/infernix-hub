@@ -110,7 +110,7 @@ pub(super) struct PolicyOptions {
 }
 
 impl PolicyOptions {
-    fn apply(self, mut policy: RoutingPolicy) -> RoutingPolicy {
+    fn apply(&self, mut policy: RoutingPolicy) -> RoutingPolicy {
         policy.strategy = self.strategy.unwrap_or(policy.strategy);
         policy.failover_cooldown_secs = self.failover_cooldown_secs.unwrap_or(policy.failover_cooldown_secs);
         policy.switch_on_server_error = self.switch_on_server_error.unwrap_or(policy.switch_on_server_error);
@@ -417,19 +417,7 @@ pub(super) async fn run(client: &HubClient, cmd: Command) -> Result<()> {
             let (command, expected_revision, target_router_id) = if options.reset {
                 (RoutingCommand::ResetRoutePolicy, None, None)
             } else {
-                let routing = client.provider_routing(&provider_id).await?;
-                if !routing.policy_verified() {
-                    bail!(
-                        "routing policy for `{provider_id}` is incomplete or unverified at revision {} (policy_revision={:?}); wait for a full proxy observation before editing, or use --reset",
-                        routing.cas_revision(),
-                        routing.policy_revision
-                    );
-                }
-                (
-                    RoutingCommand::SetRoutePolicy { policy: options.apply(routing.policy.writable()) },
-                    Some(routing.cas_revision()),
-                    routing.router_id,
-                )
+                options.guarded_edit(&provider_id, client.provider_routing(&provider_id).await?)?
             };
             submit(client, &provider_id, ProviderCommand::Routing(command), None, None, None, expected_revision, target_router_id).await?;
         }
@@ -519,6 +507,21 @@ fn print_forecast(f: &QuotaForecast) {
     );
 }
 
+impl PolicyOptions {
+    fn guarded_edit(&self, provider_id: &str, routing: RoutingView) -> Result<(RoutingCommand, Option<i64>, Option<String>)> {
+        if !routing.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE) {
+            bail!(
+                "routing policy for `{provider_id}` is incomplete or unverified at revision {} (policy_revision={:?}); wait for a full proxy observation before editing, or use --reset",
+                routing.cas_revision(),
+                routing.policy_revision
+            );
+        }
+        let mut policy = self.apply(routing.policy.writable());
+        policy.omit_weekly_forecast_rescue = true;
+        Ok((RoutingCommand::SetRoutePolicy { policy }, Some(routing.cas_revision()), routing.router_id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -591,6 +594,30 @@ mod tests {
             parse(&["account", "capacity", "claude", "--account", "a", "--plan", "Max", "--multiplier", "5"]).unwrap().command,
             Command::Account { command: AccountAction::Capacity { multiplier: Some(5.0), .. } }
         ));
+    }
+
+    #[test]
+    fn policy_set_accepts_verified_legacy_fields_at_the_current_revision() {
+        let args = ["providers", "policy", "set", "claude", "--strategy", "round-robin"];
+        let Command::Policy { command: PolicyCommand::Set { options, .. } } = Cli::try_parse_from(args).unwrap().command else {
+            panic!("expected policy edit");
+        };
+        let mut retained = RoutingPolicy::default();
+        retained.weekly_forecast_rescue.enabled = true;
+        let mut routing: RoutingView = serde_json::from_value(serde_json::json!({
+            "provider_id": "claude", "router_id": "legacy", "revision": 8, "provenance_version": 1,
+            "revision_observed": true, "policy_revision": 8, "policy": retained,
+            "clients": [], "lockouts": [], "recent_logs": [], "rolling_starter": RollingWindowStarterConfig::default(),
+            "observed_policy_fields": ObservedPolicyField::LEGACY_WRITABLE,
+        }))
+        .unwrap();
+        let (command, revision, router) = options.guarded_edit("claude", routing.clone()).unwrap();
+        let wire = serde_json::to_value(ProviderCommand::Routing(command)).unwrap();
+        assert_eq!(wire["payload"]["policy"]["strategy"], "round_robin");
+        assert!(wire.pointer("/payload/policy/weekly_forecast_rescue").is_none());
+        assert_eq!((revision, router.as_deref()), (Some(8), Some("legacy")));
+        routing.observed_policy_fields.as_mut().unwrap().remove(&ObservedPolicyField::FirstByteTimeoutSecs);
+        assert!(options.guarded_edit("claude", routing).is_err());
     }
 
     #[test]

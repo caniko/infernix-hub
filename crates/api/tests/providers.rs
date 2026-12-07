@@ -2112,3 +2112,201 @@ async fn astra_a260_http_receipt_distinguishes_explicit_null_and_omission() {
     domain::sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
     let _ = std::fs::remove_dir_all(assets);
 }
+
+#[tokio::test]
+async fn weekly_rescue_policy_http_preserves_omission_but_applies_explicit_disable() {
+    use contracts::providers::{ObservedPolicyField, OperationStatus, ProviderOperation, RouteStrategy, RoutingPolicy, RoutingView};
+    use domain::sqlx;
+
+    let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed API test");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+    let mut url = reqwest::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{name}"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut settings = Settings::fixture(url.as_str(), &addr.to_string());
+    settings.asset_dir = std::env::temp_dir().join(&name);
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let (state, _) = bootstrap::build(&settings).await.unwrap();
+    let token = Uuid::new_v4().to_string();
+    domain::system::issue_token(&state.hub.db, "operator", contracts::Role::Operator, Some(token.clone())).await.unwrap();
+    let hub = state.hub.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+    let post = |path| http.post(format!("http://{addr}/v1/providers/{path}")).bearer_auth(&token);
+    let mut policy = RoutingPolicy::default();
+    let observe = |revision, policy: Value, fields: Value| {
+        post("rescue-test/observations").json(&json!({
+            "provider_id": "rescue-test", "provider_label": "Rescue Test", "provider_family": "claude",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": chrono::Utc::now(), "router_id": "rescue-router", "capabilities": ["set_route_policy"], "accounts": [],
+            "routing_status": {
+                "provider_id": "rescue-test", "router_id": "rescue-router", "revision": revision,
+                "revision_observed": true, "provenance_version": 1, "policy_revision": revision,
+                "clients": [], "lockouts": [], "recent_logs": [], "policy": policy, "rolling_starter": {},
+                "observed_policy_fields": fields,
+            }
+        }))
+    };
+    observe(7, json!(policy), Value::Null).send().await.unwrap().error_for_status().unwrap();
+    let mut revision_8 = json!(policy);
+    revision_8.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+    observe(8, revision_8, json!(ObservedPolicyField::LEGACY_WRITABLE)).send().await.unwrap().error_for_status().unwrap();
+    // The proxy enabled rescue at revision 8, but Hub only received the eight legacy fields.
+    policy.weekly_forecast_rescue.enabled = true;
+    policy.weekly_forecast_rescue.snapshot_ttl_secs = 180;
+    policy.strategy = RouteStrategy::FillFirst;
+    let mut legacy_policy = json!(policy);
+    legacy_policy.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+    let request = |key, revision, policy| {
+        json!({
+            "idempotency_key": key, "expected_revision": revision, "target_router_id": "rescue-router",
+            "command": {"facet": "routing", "payload": {"op": "set_route_policy", "policy": policy}},
+        })
+    };
+    let legacy = request("legacy", 8, legacy_policy.clone());
+    let submit = |body: Value| async move {
+        post("rescue-test/operations")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<ProviderOperation>()
+            .await
+            .unwrap()
+    };
+    let collector = Uuid::new_v4().to_string();
+    domain::system::issue_token(&hub.db, "legacy-collector", contracts::Role::Collector, Some(collector.clone())).await.unwrap();
+    let claim = || async {
+        http.post(format!("http://{addr}/v1/providers/operations/claim"))
+            .bearer_auth(&collector)
+            .json(&json!({"host":"atlas", "unix_user":"can", "router_id":"rescue-router", "provider_ids":["rescue-test"]}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<ProviderOperation>>()
+            .await
+            .unwrap()
+    };
+    let report = |id, receipt, bearer: &str| {
+        http.post(format!("http://{addr}/v1/providers/operations/{id}/receipt"))
+            .bearer_auth(bearer)
+            .json(&json!({"status": "succeeded", "receipt": receipt}))
+    };
+    let receipt = |id, revision, policy| report(id, json!({"applied": true, "revision": revision, "policy": policy}), &collector);
+    let preserved = submit(legacy.clone()).await;
+    let stored: Value =
+        sqlx::query_scalar("select command from model_operations where id = $1").bind(preserved.id).fetch_one(&hub.db).await.unwrap();
+    assert_eq!(stored["payload"]["policy"], legacy_policy);
+    assert_eq!(stored["_require_rescue_confirmation"], false);
+    let claimed = claim().await;
+    assert_eq!(claimed[0].id, preserved.id);
+    assert_eq!(json!(claimed[0].command)["payload"]["policy"], legacy_policy);
+    let mut explicit = policy.clone();
+    explicit.weekly_forecast_rescue = Default::default();
+    let conflict = post("rescue-test/operations").json(&request("legacy", 8, json!(explicit))).send().await.unwrap();
+    assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+    receipt(preserved.id, 9, json!(policy)).send().await.unwrap().error_for_status().unwrap();
+
+    policy.weekly_forecast_rescue = Default::default();
+    let disabled = submit(request("disable", 9, json!(policy))).await;
+    assert_eq!(json!(disabled.command)["payload"]["policy"], json!(policy));
+    assert_eq!(claim().await[0].id, disabled.id);
+    let mut wrong_policy = policy.clone();
+    wrong_policy.weekly_forecast_rescue.enabled = true;
+    let mut unresolvable = json!({"applied": true, "revision": 10, "policy": policy, "observed_policy_fields": ObservedPolicyField::ALL});
+    unresolvable["unresolvable_policy_fields"] = json!([ObservedPolicyField::WeeklyForecastRescue]);
+    let routing = || async {
+        http.get(format!("http://{addr}/v1/providers/rescue-test/routing"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<RoutingView>()
+            .await
+            .unwrap()
+    };
+    for unconfirmed in [
+        json!({"applied": true, "revision": 10, "policy": legacy_policy, "observed_policy_fields": ObservedPolicyField::LEGACY_WRITABLE}),
+        json!({"applied": true, "revision": 10, "policy": wrong_policy}),
+        unresolvable,
+    ] {
+        let response = report(disabled.id, unconfirmed, &collector).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let stored: ProviderOperation = response.json().await.unwrap();
+        assert_eq!(stored.status, OperationStatus::Ambiguous);
+        assert!(stored.error.unwrap().contains("did not confirm the requested weekly forecast rescue policy"));
+        let saved = routing().await;
+        assert_eq!(saved.revision, 9);
+        assert!(saved.policy.weekly_forecast_rescue.enabled);
+    }
+    receipt(disabled.id, 10, json!(policy)).send().await.unwrap().error_for_status().unwrap();
+    assert!(!routing().await.policy.weekly_forecast_rescue.enabled);
+    assert_eq!(submit(legacy).await.id, preserved.id, "omitted-field retries retain the original intent");
+
+    let fields = ObservedPolicyField::LEGACY_WRITABLE;
+    post("legacy-test/observations")
+        .json(&json!({
+            "provider_id": "legacy-test", "provider_label": "Legacy Test", "provider_family": "claude",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": chrono::Utc::now(), "router_id": "legacy-router", "capabilities": ["set_route_policy"], "accounts": [],
+            "routing_status": {
+                "provider_id": "legacy-test", "router_id": "legacy-router", "revision": 1,
+                "revision_observed": true, "provenance_version": 1, "observed_policy_fields": fields,
+                "clients": [], "lockouts": [], "recent_logs": [], "policy": legacy_policy, "rolling_starter": {},
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut changed = legacy_policy;
+    changed["strategy"] = json!("round_robin");
+    let mut request = request("first-save", 1, changed.clone());
+    request["target_router_id"] = json!("legacy-router");
+    let queued: ProviderOperation =
+        post("legacy-test/operations").json(&request).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(json!(queued.command)["payload"]["policy"], changed);
+    let settled: ProviderOperation = report(queued.id, json!({"applied": true, "revision": 2, "policy": changed}), &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settled.status, OperationStatus::Succeeded);
+    let saved: RoutingView = http
+        .get(format!("http://{addr}/v1/providers/legacy-test/routing"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved.policy.strategy, RouteStrategy::RoundRobin);
+    assert_eq!(saved.observed_policy_fields, Some(fields.into_iter().collect()));
+    assert!(saved.policy_verified_for(&fields));
+
+    server.abort();
+    hub.db.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+    let _ = std::fs::remove_dir_all(settings.asset_dir);
+}

@@ -103,7 +103,27 @@ fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
         return false;
     }
     let effective_scope = window_effective_scope(w);
+    if w.kind == QuotaWindowKind::ModelScoped && effective_scope.is_none() {
+        return false;
+    }
     if let QuotaTarget::Bucket(lane, scope) = target {
+        if lane == Lane::Google {
+            // Canonical keys take precedence over both display labels and unscoped windows.
+            let key = w.window_key.trim().to_ascii_lowercase();
+            if key.starts_with("gemini-argon") {
+                return scope == "gemini-argon";
+            }
+            if key.starts_with("gemini-") {
+                return scope == "gemini";
+            }
+            if key.starts_with("3p-") {
+                return scope == "3p";
+            }
+            if matches!(scope, "gemini" | "gemini-argon") {
+                return gemini_quota_bucket(&w.window_key, effective_scope)
+                    .map_or_else(|| effective_scope.is_none() && !key.starts_with("3p"), |bucket| bucket == scope);
+            }
+        }
         return match effective_scope {
             Some(s) => {
                 if lane == Lane::Google {
@@ -112,14 +132,11 @@ fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
                     s.eq_ignore_ascii_case(scope)
                 }
             }
-            None => w.kind != QuotaWindowKind::ModelScoped,
+            None => true,
         };
     }
     let QuotaTarget::Model(model) = target else {
-        if w.kind == QuotaWindowKind::ModelScoped && effective_scope.is_none() {
-            return false;
-        }
-        let key = w.window_key.to_ascii_lowercase();
+        let key = w.window_key.trim().to_ascii_lowercase();
         return !key.starts_with("gemini-argon")
             && !key.starts_with("3p-")
             && (key.starts_with("gemini-")
@@ -128,13 +145,10 @@ fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
                     None => true,
                 });
     };
-    let Some(scope) = effective_scope else {
-        return w.kind != QuotaWindowKind::ModelScoped;
-    };
     if model.is_empty() {
-        return false;
+        return effective_scope.is_none();
     }
-    let (model, key, scope) = (model.to_ascii_lowercase(), w.window_key.to_ascii_lowercase(), scope.to_ascii_lowercase());
+    let (model, key) = (model.to_ascii_lowercase(), w.window_key.trim().to_ascii_lowercase());
     let gemini = model.starts_with("gemini-");
     let argon = model.contains("argon");
     let claude = model.starts_with("claude-");
@@ -150,6 +164,10 @@ fn window_applies(w: &QuotaWindow, target: QuotaTarget<'_>) -> bool {
     if key.starts_with("3p-") {
         return claude || gpt;
     }
+    let Some(scope) = effective_scope else {
+        return true;
+    };
+    let scope = scope.to_ascii_lowercase();
     match key.as_str() {
         "seven_day_opus" => return model.contains("opus"),
         "seven_day_sonnet" => return model.contains("sonnet"),
@@ -462,6 +480,32 @@ impl Account {
 
     pub(crate) fn current_secrets(&self) -> [&str; 3] {
         [&self.access, self.refresh.as_deref().unwrap_or_default(), self.google_secret.as_deref().unwrap_or_default()]
+    }
+
+    fn rescue_entitlement(&self) -> (u8, &str) {
+        // Aliases can differ in project or auth slot while sharing one OAuth entitlement.
+        if !self.api_key {
+            if let Some(refresh) = self.refresh.as_deref().filter(|token| !token.is_empty()) {
+                return (0, refresh);
+            }
+            if let Some(enrollment) = self.provenance_enrollment.as_deref() {
+                return (1, enrollment);
+            }
+        }
+        (2, &self.id)
+    }
+
+    pub(crate) fn credential_fingerprint(&self) -> Option<String> {
+        let (kind, identity) = self.rescue_entitlement();
+        // Hub already distinguishes these accounts by their host/user-scoped account ID.
+        if kind == 2 {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"fleetix-proxy:weekly-entitlement\0");
+        hash.update([kind]);
+        hash.update(identity.as_bytes());
+        Some(hex::encode(hash.finalize()))
     }
 
     pub(crate) fn known_safe_label(&self, raw: &str) -> Option<&str> {
@@ -906,7 +950,16 @@ impl Account {
     fn quota_limited_until_for(&self, now: DateTime<Utc>, target: QuotaTarget<'_>) -> Option<DateTime<Utc>> {
         self.active_quota_windows(now, target)
             .map(|w| self.window_recovery(w).unwrap_or(DateTime::<Utc>::MAX_UTC))
-            .chain(self.quota_cooldown(None).into_iter().chain(self.scoped_cooldown(target)).map(|c| c.until).filter(|until| *until > now))
+            .max()
+            .max(self.cooldown_for_quota(now, target))
+    }
+
+    fn cooldown_for_quota(&self, now: DateTime<Utc>, target: QuotaTarget<'_>) -> Option<DateTime<Utc>> {
+        self.quota_cooldown(None)
+            .into_iter()
+            .chain(self.scoped_cooldown(target))
+            .map(|c| c.until)
+            .filter(|until| *until > now)
             .chain(self.quota_backoff(now))
             .max()
     }
@@ -1637,6 +1690,9 @@ pub struct Pool {
     account_overrides: BTreeMap<String, AccountOverride>,
     account_overrides_dirty: bool,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    routing_forecast: Option<RoutingForecastSnapshot>,
+    routing_forecast_min_computed_at: Option<DateTime<Utc>>,
+    weekly_rescue_active: HashMap<String, bool>,
 }
 
 const SUPPRESSED_CREDENTIALS_FILE: &str = "suppressed-credentials.json";
@@ -1670,8 +1726,14 @@ fn overrides_map(overrides: &BTreeMap<Lane, String>) -> BTreeMap<String, String>
 }
 
 fn effective_routing_digest(policy: &RoutingPolicy, starter: &RollingWindowStarterConfig, overrides: &BTreeMap<Lane, String>) -> String {
+    let mut policy = json!(policy.writable());
+    if policy["weekly_forecast_rescue"] == json!(WeeklyForecastRescuePolicy::default())
+        && let Some(fields) = policy.as_object_mut()
+    {
+        fields.remove("weekly_forecast_rescue");
+    }
     let payload = json!({
-        "policy": policy.writable(),
+        "policy": policy,
         "rolling_starter": starter,
         "overrides": overrides_map(overrides),
     });
@@ -1742,6 +1804,17 @@ fn invalidate_suppressed_credentials(path: &Path) -> Result<()> {
 
 const AMPLE_SESSION_HEADROOM: f64 = 0.05;
 
+pub(crate) const WEEKLY_FORECAST_RESCUE: &str = "weekly_forecast_rescue";
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct WeeklyRescueStatus {
+    pub(crate) bucket_demand: Option<f64>,
+    pub(crate) prefix_pressure: f64,
+    pub(crate) pressure_hours_to_reset: Option<f64>,
+    pub(crate) unavoidable_loss_pro_pp: f64,
+    pub(crate) rescue_active: bool,
+}
+
 struct CapacityScore {
     session_left: Option<f64>,
     session_capacity: f64,
@@ -1755,6 +1828,10 @@ struct CapacityScore {
 impl CapacityScore {
     fn ample(&self) -> bool {
         self.session_left.is_some_and(|left| left >= AMPLE_SESSION_HEADROOM)
+    }
+
+    fn has_warm_headroom(&self) -> bool {
+        self.session_left.is_none() || self.ample()
     }
 
     fn cmp_rank(&self, other: &Self) -> std::cmp::Ordering {
@@ -2263,8 +2340,13 @@ impl Pool {
             let preferred = overrides_map(&next_overrides);
             let _ = crate::config::write_private(path, &serde_json::to_vec(&json!({"version": 1, "preferred": preferred}))?, true);
         }
-        if self.policy.strategy != next_policy.strategy {
+        let strategy_changed = self.policy.strategy != next_policy.strategy;
+        if strategy_changed {
             self.cursors.clear();
+        }
+        if strategy_changed || self.policy.weekly_forecast_rescue != next_policy.weekly_forecast_rescue {
+            self.clear_routing_forecast();
+            self.routing_forecast_min_computed_at = Some(Utc::now());
         }
         self.policy = next_policy;
         self.rolling_starter = next_starter;
@@ -2657,6 +2739,7 @@ impl Pool {
         filter: &AccountFilter<'_>,
         affinity: (Option<&str>, Option<&str>),
         primary: &Account,
+        reason: &'static str,
         body_bytes: usize,
         now: DateTime<Utc>,
     ) -> Option<(Account, crate::rolling::TouchGuard, bool)> {
@@ -2680,15 +2763,18 @@ impl Pool {
         if !rolling::configured(config, filter.lane, scope) {
             return None;
         }
-        let bound = affinity.0.and_then(|id| self.bound(filter.lane, id)).or_else(|| affinity.1.and_then(|id| self.bound(filter.lane, id)));
-        let may_borrow = bound.is_none() || body_bytes <= config.max_live_touch_body_bytes;
-        let tiered = self.policy.strategy == RouteStrategy::TierAscending;
-        let tier = tiered.then(|| primary.tier_rank());
         let reserve = |account: &Account, borrowed| {
             self.rolling_touches
                 .reserve(account, scope, TouchMethod::Live, Some(chrono::TimeDelta::zero()), config, now)
                 .map(|guard| (account.clone(), guard, borrowed))
         };
+        if reason == WEEKLY_FORECAST_RESCUE {
+            return reserve(primary, false);
+        }
+        let bound = affinity.0.and_then(|id| self.bound(filter.lane, id)).or_else(|| affinity.1.and_then(|id| self.bound(filter.lane, id)));
+        let may_borrow = bound.is_none() || body_bytes <= config.max_live_touch_body_bytes;
+        let tiered = self.policy.strategy == RouteStrategy::TierAscending;
+        let tier = tiered.then(|| primary.tier_rank());
         let primary_touch = || reserve(primary, bound.is_some_and(|id| id != primary.id));
         if bound == Some(primary.id.as_str())
             && let Some(touch) = primary_touch()
@@ -2988,6 +3074,180 @@ impl Pool {
             .map(|a| a.id.as_str())
     }
 
+    pub(crate) fn forecast_policy_is_current(&self, at: DateTime<Utc>) -> bool {
+        self.routing_forecast_min_computed_at.is_none_or(|minimum| at >= minimum)
+    }
+
+    pub(crate) fn set_routing_forecast(&mut self, snapshot: RoutingForecastSnapshot, now: DateTime<Utc>) {
+        if snapshot.provider_id != "antigravity"
+            || !self.forecast_policy_is_current(snapshot.computed_at)
+            || self.routing_forecast.as_ref().is_some_and(|current| current.computed_at > snapshot.computed_at)
+        {
+            return;
+        }
+        let policy = &self.policy.weekly_forecast_rescue;
+        if let Some(current) = &self.routing_forecast {
+            self.weekly_rescue_active.retain(|bucket, active| {
+                *active
+                    && Self::fresh_bucket_demand(policy, current, bucket, now).is_some()
+                    && Self::fresh_bucket_demand(policy, &snapshot, bucket, now).is_some()
+            });
+        } else {
+            self.weekly_rescue_active.clear();
+        }
+        self.routing_forecast = Some(snapshot);
+    }
+
+    pub(crate) fn clear_routing_forecast(&mut self) {
+        self.routing_forecast = None;
+        self.weekly_rescue_active.clear();
+    }
+
+    fn fresh_bucket_demand(
+        policy: &WeeklyForecastRescuePolicy,
+        snapshot: &RoutingForecastSnapshot,
+        bucket: &str,
+        now: DateTime<Utc>,
+    ) -> Option<f64> {
+        if snapshot.computed_at > now
+            || now >= snapshot.expires_at
+            || snapshot.lookback_hours != WEEKLY_FORECAST_LOOKBACK_HOURS
+            || (now - snapshot.computed_at).num_seconds() as u64 >= policy.snapshot_ttl_secs
+        {
+            return None;
+        }
+        let forecast = snapshot.buckets.iter().find(|row| row.bucket == bucket)?;
+        let latest = forecast.latest_observed_at?;
+        let demand = forecast.demand_pro_pp_per_hour;
+        (latest <= now
+            && ((now - latest).num_seconds() as u64) < policy.snapshot_ttl_secs
+            && u64::try_from(forecast.elapsed_seconds).is_ok_and(|seconds| seconds >= policy.min_coverage_secs)
+            && demand.is_finite()
+            && demand > 0.0)
+            .then_some(demand)
+    }
+
+    fn bucket_rescue_options(&self, bucket: &str, now: DateTime<Utc>) -> Vec<&Account> {
+        let target = QuotaTarget::Bucket(Lane::Google, bucket);
+        self.accounts
+            .values()
+            .filter(|a| {
+                !a.api_key
+                    && self.supports(a, Lane::Google, "", None)
+                    && a.active_quarantine(now).is_none()
+                    && a.cooldown_for_quota(now, target).is_none()
+                    && !a.active_quota_windows(now, target).any(|w| {
+                        w.window_key.trim().to_ascii_lowercase().starts_with("gemini-")
+                            || window_effective_scope(w).is_none_or(|scope| !is_concrete_model_scope(&scope.to_ascii_lowercase()))
+                    })
+                    && (a.models.is_empty()
+                        || a.models.iter().any(|m| {
+                            model_cooldown_scope(Lane::Google, m).as_deref() == Some(bucket)
+                                && a.eligible_for_quota(now, QuotaTarget::Model(m), &[])
+                        }))
+            })
+            .collect()
+    }
+
+    pub(crate) fn weekly_rescue_status(&self, now: DateTime<Utc>) -> BTreeMap<&'static str, WeeklyRescueStatus> {
+        if !self.policy.weekly_forecast_rescue.enabled || self.policy.strategy != RouteStrategy::TierAscending {
+            return BTreeMap::new();
+        }
+        ["gemini", "gemini-argon"].into_iter().map(|bucket| (bucket, self.evaluate_weekly_rescue(bucket, &[], None, now).1)).collect()
+    }
+
+    fn evaluate_weekly_rescue<'a>(
+        &self,
+        bucket: &str,
+        request_options: &[&'a Account],
+        request_target: Option<QuotaTarget<'_>>,
+        now: DateTime<Utc>,
+    ) -> (Option<&'a Account>, WeeklyRescueStatus, bool) {
+        let policy = &self.policy.weekly_forecast_rescue;
+        let Some(demand) = self.routing_forecast.as_ref().and_then(|snapshot| Self::fresh_bucket_demand(policy, snapshot, bucket, now))
+        else {
+            return (None, WeeklyRescueStatus::default(), false);
+        };
+        let mut status = WeeklyRescueStatus { bucket_demand: Some(demand), ..Default::default() };
+        let mut entitlements = HashMap::new();
+        for account in self.bucket_rescue_options(bucket, now) {
+            let weekly = account.windows.iter().filter_map(|w| {
+                if w.unit != QuotaUnit::Percent
+                    || w.observation_state != QuotaObservationState::Measured
+                    || w.stale
+                    || !w.observed_at.is_some_and(|at| at <= now && ((now - at).num_seconds() as u64) < policy.snapshot_ttl_secs)
+                    || matches!(w.kind, QuotaWindowKind::Monthly | QuotaWindowKind::Spend)
+                    || !is_weekly_quota_window(w.kind == QuotaWindowKind::Weekly, w.window_duration_mins, &w.window_key)
+                    || gemini_quota_bucket(&w.window_key, window_effective_scope(w)) != Some(bucket)
+                {
+                    return None;
+                }
+                let reset = w.resets_at.filter(|reset| *reset > now)?;
+                let volume = account.capacity_multiplier() * account.effective_percent(w, now)?;
+                (volume.is_finite() && volume > 0.0).then_some((w, reset, volume))
+            });
+            // Aliases for the same bucket are not additional quota. Use the earliest deadline,
+            // and the smaller remaining volume if observations at that deadline disagree.
+            if let Some((window, reset, volume)) = weekly.min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2))) {
+                let entry = entitlements.entry(account.rescue_entitlement()).or_insert((account, window, reset, volume, 0));
+                if account.priority > entry.0.priority || (account.priority == entry.0.priority && account.id < entry.0.id) {
+                    *entry = (account, window, reset, volume, 0);
+                }
+            }
+        }
+        let mut deadlines: Vec<_> = entitlements.into_values().collect();
+        let has_deadlines = !deadlines.is_empty();
+        {
+            let counts = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            for (account, _, _, _, in_flight) in &mut deadlines {
+                *in_flight = counts.get(&account.id).copied().unwrap_or_default();
+            }
+        }
+        deadlines.sort_unstable_by(|a, b| {
+            a.2.cmp(&b.2)
+                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| b.0.priority.cmp(&a.0.priority))
+                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.0.id.cmp(&b.0.id))
+        });
+        let was_active = self.weekly_rescue_active.get(bucket).copied().unwrap_or(false);
+        let pressured = |pressure| if was_active { pressure > policy.exit_pressure } else { pressure >= policy.enter_pressure };
+        let mut cumulative = 0.0;
+        let mut pressured_deadline = None;
+        for (_, _, reset, volume, _) in &deadlines {
+            let hours = (*reset - now).as_seconds_f64() / 3600.0;
+            if hours > 0.0 {
+                cumulative = (cumulative + volume).min(f64::MAX);
+                let forecast_volume = demand * hours;
+                let pressure = (cumulative / forecast_volume).min(f64::MAX);
+                if pressured(pressure) {
+                    pressured_deadline.get_or_insert(*reset);
+                }
+                if pressure > status.prefix_pressure {
+                    status.prefix_pressure = pressure;
+                    status.pressure_hours_to_reset = Some(hours);
+                }
+                status.unavoidable_loss_pro_pp = status.unavoidable_loss_pro_pp.max((cumulative - forecast_volume).max(0.0));
+            }
+        }
+        status.rescue_active = pressured_deadline.is_some();
+        // A narrowed request can rescue only an account within a pressured bucket prefix whose
+        // contributing weekly window applies to this request target.
+        let pick = pressured_deadline.and_then(|deadline| {
+            deadlines
+                .into_iter()
+                .take_while(|(_, _, reset, _, _)| *reset <= deadline)
+                .filter(|(_, window, _, _, _)| request_target.is_none_or(|t| window_applies(window, t)))
+                .find_map(|(account, _, _, _, _)| {
+                    request_options.iter().copied().find(|option| std::ptr::eq(account, *option)).or_else(|| {
+                        let entitlement = account.rescue_entitlement();
+                        request_options.iter().copied().find(|option| option.rescue_entitlement() == entitlement)
+                    })
+                })
+        });
+        (pick, status, has_deadlines)
+    }
+
     #[cfg(test)]
     pub fn pick(
         &mut self,
@@ -2998,7 +3258,7 @@ impl Pool {
         tried: &[String],
         now: DateTime<Utc>,
     ) -> Option<Account> {
-        self.pick_for(&AccountFilter::shared(lane, model, required_project), affinity, tried, now)
+        self.pick_for(&AccountFilter::shared(lane, model, required_project), affinity, tried, now).map(|(account, _)| account)
     }
 
     pub(crate) fn pick_for(
@@ -3007,8 +3267,9 @@ impl Pool {
         affinity: (Option<&str>, Option<&str>),
         tried: &[String],
         now: DateTime<Utc>,
-    ) -> Option<Account> {
-        let (selected, reason) = self.pick_with_quota(filter, QuotaTarget::Model(filter.model), affinity, tried, now)?;
+    ) -> Option<(Account, &'static str)> {
+        let mut rescue = None;
+        let (selected, reason) = self.pick_with_quota(filter, QuotaTarget::Model(filter.model), affinity, tried, now, &mut rescue)?;
         if tracing::enabled!(tracing::Level::DEBUG) {
             let mut excluded_counts = BTreeMap::new();
             let mut eligible_count = 0;
@@ -3028,14 +3289,21 @@ impl Pool {
                     eligible_count += 1;
                 }
             }
+            let scope = model_cooldown_scope(filter.lane, filter.model);
+            let rescue = rescue.as_ref();
             tracing::debug!(
                 account = %selected.id, lane = filter.lane.name(), model = filter.model,
-                scope = ?model_cooldown_scope(filter.lane, filter.model),
+                ?scope, bucket = ?rescue.and(scope.as_deref()),
                 tier = ?(self.policy.strategy == RouteStrategy::TierAscending).then(|| selected.tier_rank()),
+                bucket_demand = ?rescue.and_then(|status| status.bucket_demand),
+                prefix_pressure = ?rescue.map(|status| status.prefix_pressure),
+                pressure_hours_to_reset = ?rescue.and_then(|status| status.pressure_hours_to_reset),
+                unavoidable_loss_pro_pp = ?rescue.map(|status| status.unavoidable_loss_pro_pp),
+                rescue_active = rescue.is_some_and(|status| status.rescue_active),
                 strategy = ?self.policy.strategy, reason, eligible_count, ?excluded_counts, "pool selection",
             );
         }
-        Some(selected)
+        Some((selected, reason))
     }
 
     fn pick_with_quota(
@@ -3045,6 +3313,7 @@ impl Pool {
         (session, parent): (Option<&str>, Option<&str>),
         tried: &[String],
         now: DateTime<Utc>,
+        rescue_status: &mut Option<WeeklyRescueStatus>,
     ) -> Option<(Account, &'static str)> {
         let lane = filter.lane;
         let preview_models: Vec<&str> = if matches!(target, QuotaTarget::GoogleGemini) {
@@ -3069,15 +3338,40 @@ impl Pool {
         let eligible = |a: &&Account| {
             filter.supports_for(self, a, target) && a.eligible_for_quota(now, target, &preview_models) && !tried.contains(&a.id)
         };
-        if let Some(a) = self.preferred(lane).and_then(|id| self.accounts.get(id)).filter(eligible) {
-            return Some((a.clone(), "override"));
-        }
-        let mut options: Vec<_> = self.accounts.values().filter(eligible).collect();
+        let override_account = self.preferred(lane).and_then(|id| self.accounts.get(id)).filter(eligible);
+        let mut options: Vec<_> = if override_account.is_some() { Vec::new() } else { self.accounts.values().filter(eligible).collect() };
         let keys_first = self.policy.api_key_order == ApiKeyOrder::KeysFirst;
         if options.iter().any(|a| a.api_key == keys_first) {
             options.retain(|a| a.api_key == keys_first);
         }
         let strategy = self.policy.strategy;
+        let mut rescue_pick = None;
+        if lane == Lane::Google && strategy == RouteStrategy::TierAscending && self.policy.weekly_forecast_rescue.enabled {
+            let bucket =
+                if matches!(target, QuotaTarget::GoogleGemini) { Some("gemini".into()) } else { model_cooldown_scope(lane, filter.model) };
+            if let Some(bucket) = bucket.filter(|b| matches!(b.as_str(), "gemini" | "gemini-argon")) {
+                let was_active = self.weekly_rescue_active.get(&bucket).copied().unwrap_or(false);
+                let (pick, status, has_deadlines) = self.evaluate_weekly_rescue(&bucket, &options, Some(target), now);
+                let warm = has_deadlines
+                    .then(|| {
+                        [session, parent].into_iter().flatten().filter_map(|id| self.bound(lane, id)).find_map(|id| {
+                            let account = options.iter().copied().find(|a| !a.api_key && a.id == id)?;
+                            account.capacity_score_for_target(now, target, 0).has_warm_headroom().then_some(account)
+                        })
+                    })
+                    .flatten();
+                rescue_pick = warm
+                    .map(|a| (a, "affinity"))
+                    .or_else(|| pick.filter(|_| tried.is_empty() || was_active).map(|a| (a, WEEKLY_FORECAST_RESCUE)));
+                if tried.is_empty() {
+                    self.weekly_rescue_active.insert(bucket, status.rescue_active);
+                }
+                *rescue_status = Some(status);
+            }
+        }
+        if let Some((account, reason)) = override_account.map(|a| (a, "override")).or(rescue_pick) {
+            return Some((account.clone(), reason));
+        }
         if strategy == RouteStrategy::TierAscending {
             let tier = options.iter().map(|a| a.tier_rank()).min_by(f64::total_cmp)?;
             options.retain(|a| a.tier_rank() == tier);
@@ -3113,7 +3407,7 @@ impl Pool {
                 .into_iter()
                 .flatten()
                 .filter_map(bound)
-                .find_map(|id| scored.iter().find(|(a, _, s)| a.id == id && (s.session_left.is_none() || s.ample())))
+                .find_map(|id| scored.iter().find(|(a, _, s)| a.id == id && s.has_warm_headroom()))
             {
                 return Some(((*a).clone(), "affinity"));
             }
@@ -3208,11 +3502,13 @@ impl Pool {
             in_flight: self.in_flight.clone(),
             source_host: self.source_host.clone(),
             source_user: self.source_user.clone(),
+            routing_forecast: self.routing_forecast.clone(),
+            weekly_rescue_active: self.weekly_rescue_active.clone(),
             ..Self::default()
         };
         let now = Utc::now();
         let target = if lane == Lane::Google { QuotaTarget::GoogleGemini } else { QuotaTarget::Model("") };
-        copy.pick_with_quota(&AccountFilter::shared(lane, "", None), target, (None, None), &[], now).map(|(a, _)| a.id)
+        copy.pick_with_quota(&AccountFilter::shared(lane, "", None), target, (None, None), &[], now, &mut None).map(|(a, _)| a.id)
     }
 
     pub fn bound(&self, lane: Lane, id: &str) -> Option<&str> {

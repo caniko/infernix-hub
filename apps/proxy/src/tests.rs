@@ -13718,7 +13718,7 @@ fn batch_a_tier_ascending_plan_fallback_spills_and_reverts_after_reset() {
     }
     let model = "gemini-neon";
     let filter = AccountFilter::shared(Lane::Google, model, None);
-    let pick = |pool: &mut Pool, now| pool.pick_for(&filter, (Some("session"), None), &[], now).unwrap().id;
+    let pick = |pool: &mut Pool, now| pool.pick_for(&filter, (Some("session"), None), &[], now).unwrap().0.id;
     assert_eq!(pick(&mut pool, now), "b-pro.json");
     for kind in ["5h", "weekly"] {
         let mut window = capacity_window(&format!("gemini-{kind}"), 0.0, Some(reset), now);
@@ -13795,37 +13795,37 @@ async fn batch_a_live_touch_borrows_ultra_once_without_rebinding() {
         let primary = pool.accounts["google-a.json"].clone();
         let affinity = (Some("fixture-session"), None);
         pool.rolling_starter.mode = RollingTouchMode::Synthetic;
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         pool.rolling_starter.mode = RollingTouchMode::Opportunistic;
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 65_537, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 65_537, now).is_none());
         let pinned = AccountFilter::shared(Lane::Google, model, Some("project"));
-        assert!(pool.pick_live_touch(&pinned, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&pinned, affinity, &primary, "strategy", 10, now).is_none());
         pool.overrides.insert(Lane::Google, primary.id.clone());
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         pool.overrides.clear();
         pool.policy.preferred_account_id = Some(primary.id.clone());
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         pool.policy.preferred_account_id = None;
         let ultra = pool.accounts.get_mut("google-b.json").unwrap();
         ultra.windows[0].resets_at = Some(now + TimeDelta::hours(5));
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         let ultra = pool.accounts.get_mut("google-b.json").unwrap();
         ultra.windows[0].resets_at = None;
         ultra.scoped_cooldowns.insert("gemini".into(), pool::Cooldown::new(now + TimeDelta::minutes(1), true, now));
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         pool.accounts.get_mut("google-b.json").unwrap().scoped_cooldowns.clear();
         pool.accounts.get_mut("google-b.json").unwrap().plan = None;
-        let (untouched, guard, borrowed) = pool.pick_live_touch(&filter, (None, None), &primary, 65_537, now).unwrap();
+        let (untouched, guard, borrowed) = pool.pick_live_touch(&filter, (None, None), &primary, "strategy", 65_537, now).unwrap();
         assert_eq!(untouched.id, "google-b.json");
         assert!(!borrowed);
         drop(guard);
         pool.rolling_touches.forget("google-b.json");
         pool.accounts.get_mut("google-b.json").unwrap().plan = Some("ultra".into());
-        let (_, guard, borrowed) = pool.pick_live_touch(&filter, affinity, &primary, 10, now).unwrap();
+        let (_, guard, borrowed) = pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).unwrap();
         assert!(borrowed);
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         drop(guard);
-        assert!(pool.pick_live_touch(&filter, affinity, &primary, 10, now).is_none());
+        assert!(pool.pick_live_touch(&filter, affinity, &primary, "strategy", 10, now).is_none());
         pool.rolling_touches.forget("google-b.json");
         pool.rolling_starter.mode = RollingTouchMode::LiveOnly;
     }
@@ -17158,4 +17158,667 @@ fn r55_11_legacy_model_scoped_window_does_not_block_unrelated_models() {
         .insert("gemini".into(), pool::Cooldown::new(now + chrono::TimeDelta::minutes(10), true, now));
     let g_cd = g_pool.model_eligibility_summary(Lane::Google, None, now);
     assert_eq!(g_cd["eligible_accounts"], json!(0), "R57.8: shared gemini cooldown must still block both concrete models");
+}
+
+fn weekly_rescue_pool(now: DateTime<Utc>, accounts: &[(&str, f64, f64, i64)]) -> Pool {
+    let mut pool = Pool::default();
+    pool.policy.weekly_forecast_rescue.enabled = true;
+    for &(id, multiplier, remaining, hours) in accounts {
+        let mut credentials =
+            pool::parse_credentials(id, &json!({"type":"google","access_token":id,"tier_multiplier":multiplier}), false).unwrap();
+        credentials[0].windows = vec![capacity_window("gemini-weekly", remaining, Some(now + TimeDelta::hours(hours)), now)];
+        pool.insert(credentials);
+    }
+    pool
+}
+
+fn weekly_rescue_snapshot(now: DateTime<Utc>, bucket: &str, demand: f64) -> contracts::providers::RoutingForecastSnapshot {
+    use contracts::providers::{BucketDemandForecast, RoutingForecastSnapshot, WEEKLY_FORECAST_LOOKBACK_HOURS};
+    RoutingForecastSnapshot {
+        provider_id: "antigravity".into(),
+        lookback_hours: WEEKLY_FORECAST_LOOKBACK_HOURS,
+        computed_at: now,
+        expires_at: now + TimeDelta::minutes(15),
+        buckets: vec![BucketDemandForecast {
+            bucket: bucket.into(),
+            demand_pro_pp_per_hour: demand,
+            elapsed_seconds: 3600,
+            latest_observed_at: Some(now),
+        }],
+    }
+}
+
+#[test]
+fn weekly_rescue_window_applies_unscoped_3p_only_to_third_party() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("google.json", 20.0, 70.0, 19)]);
+    let account = pool.accounts.get_mut("google.json").unwrap();
+    let window = capacity_window("3p-5h", 0.0, Some(now + TimeDelta::hours(5)), now);
+    assert!(window.scope_model.is_none());
+    assert!(pool::window_applies_to_model(&window, "claude-opus-4"));
+    account.windows.push(window);
+    for (model, bucket) in [("gemini-flash", "gemini"), ("gemini-4-argon-pro", "gemini-argon")] {
+        assert!(!pool.accounts["google.json"].touch_cooled_down(bucket, now));
+        assert_eq!(pool.pick(Lane::Google, (None, None), model, None, &[], now).unwrap().id, "google.json");
+    }
+}
+
+#[tokio::test]
+async fn weekly_rescue_management_put_preserves_omission_but_applies_explicit_disable() {
+    use contracts::providers::RoutingPolicy;
+
+    let mock = serve(Router::new()).await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let server = serve(proxy.app()).await;
+    let http = Http::new(&server);
+    let path = "/v8/management/routing/policy";
+    let mut policy = RoutingPolicy::default();
+    policy.weekly_forecast_rescue.enabled = true;
+    policy.weekly_forecast_rescue.min_coverage_secs = 7200;
+    assert_eq!(http.management("PUT", path, Some(json!(policy))).await.status(), StatusCode::OK);
+
+    policy.strategy = FillFirst;
+    let mut legacy = json!(policy);
+    legacy.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+    let saved: RoutingPolicy = http.management("PUT", path, Some(legacy)).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(saved, policy);
+
+    policy.weekly_forecast_rescue.enabled = false;
+    let saved: RoutingPolicy = http.management("PUT", path, Some(json!(policy))).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(saved, policy);
+}
+
+#[tokio::test]
+async fn weekly_rescue_claim_preserves_omission_but_applies_explicit_disable() {
+    use contracts::providers::{ProviderOperation, RoutingPolicy};
+
+    let mock = serve(Router::new()).await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let mut policy = RoutingPolicy::default();
+    policy.weekly_forecast_rescue.enabled = true;
+    policy.weekly_forecast_rescue.min_coverage_secs = 7200;
+    let (router_id, revision) = {
+        let pool = &mut proxy.state.write().await.pool;
+        pool.set_policy(Some(policy.clone())).unwrap();
+        (pool.router_instance_id.clone(), pool.config_revision)
+    };
+    policy.strategy = FillFirst;
+    let mut legacy = json!(policy.writable());
+    legacy.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+    let mut wire = json!({
+        "id": Uuid::new_v4(), "provider_id": "antigravity", "actor": "fixture",
+        "idempotency_key": "test", "command_kind": "routing.set_route_policy",
+        "target_router_id": router_id, "expected_revision": revision,
+        "status": "dispatched", "created_at": Utc::now(), "updated_at": Utc::now(),
+        "command": {"facet":"routing", "payload":{"op":"set_route_policy", "policy":legacy}}
+    });
+    let omitted: ProviderOperation = serde_json::from_value(wire.clone()).unwrap();
+    let wire_omitted = serde_json::to_value(omitted).unwrap();
+    assert!(wire_omitted.pointer("/command/payload/policy/weekly_forecast_rescue").is_none());
+    hub_sync::execute(proxy.clone(), &serde_json::from_value(wire_omitted).unwrap()).await.unwrap();
+    assert_eq!(proxy.state.read().await.pool.policy, policy);
+
+    policy.weekly_forecast_rescue = Default::default();
+    wire["expected_revision"] = json!(proxy.state.read().await.pool.config_revision);
+    wire["command"]["payload"]["policy"] = json!(policy.writable());
+    let explicit: ProviderOperation = serde_json::from_value(wire).unwrap();
+    hub_sync::execute(proxy.clone(), &explicit).await.unwrap();
+    assert_eq!(proxy.state.read().await.pool.policy, policy);
+}
+
+#[test]
+fn weekly_rescue_policy_change_drops_forecast_and_rejects_stale_in_flight_ack() {
+    let now = Utc::now() - TimeDelta::seconds(1);
+    let mut pool = weekly_rescue_pool(now, &[("ultra.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let mut stale = weekly_rescue_snapshot(now, "gemini", 60.0);
+    stale.buckets[0].elapsed_seconds = 7200;
+    pool.set_routing_forecast(stale.clone(), now);
+    assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().1, "weekly_forecast_rescue");
+
+    let mut policy = pool.policy.clone();
+    policy.weekly_forecast_rescue.min_coverage_secs = 7200;
+    pool.set_policy(Some(policy)).unwrap();
+    let fresh_at = Utc::now();
+    assert_eq!(pool.weekly_rescue_status(fresh_at)["gemini"].bucket_demand, None);
+    pool.set_routing_forecast(stale.clone(), fresh_at);
+    assert_eq!(pool.weekly_rescue_status(fresh_at)["gemini"].bucket_demand, None);
+
+    stale.computed_at = fresh_at;
+    let ack = contracts::providers::ObservationAck {
+        provider_id: "antigravity".into(),
+        accounts_upserted: 0,
+        samples_inserted: 0,
+        grants_upserted: 0,
+        recorded_at: fresh_at,
+        routing_forecast: Some(stale),
+    };
+    hub_sync::apply_observation_forecast(&mut pool, now, &mut Ok(Ok(ack.clone())));
+    assert_eq!(pool.weekly_rescue_status(fresh_at)["gemini"].bucket_demand, None);
+    hub_sync::apply_observation_forecast(&mut pool, fresh_at, &mut Ok(Ok(ack.clone())));
+    assert_eq!(pool.weekly_rescue_status(fresh_at)["gemini"].bucket_demand, Some(60.0));
+
+    let mut policy = pool.policy.clone();
+    assert_eq!(policy.strategy, TierAscending);
+    policy.strategy = FillFirst;
+    pool.set_policy(Some(policy.clone())).unwrap();
+    policy.strategy = TierAscending;
+    pool.set_policy(Some(policy)).unwrap();
+    let after_switch = Utc::now();
+    assert_eq!(pool.weekly_rescue_status(after_switch)["gemini"].bucket_demand, None);
+    let mut ack = ack;
+    ack.routing_forecast.as_mut().unwrap().computed_at = after_switch;
+    hub_sync::apply_observation_forecast(&mut pool, fresh_at, &mut Ok(Ok(ack.clone())));
+    assert_eq!(pool.weekly_rescue_status(after_switch)["gemini"].bucket_demand, None);
+    hub_sync::apply_observation_forecast(&mut pool, after_switch, &mut Ok(Ok(ack)));
+    assert_eq!(pool.weekly_rescue_status(after_switch)["gemini"].bucket_demand, Some(60.0));
+}
+
+#[tokio::test]
+async fn weekly_rescue_counts_an_oauth_entitlement_once_but_picks_eligible_alias() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("primary.json", 20.0, 70.0, 20), ("alias.json", 20.0, 90.0, 20)]);
+    for (id, model, priority) in [("primary.json", "gemini-pro", 10), ("alias.json", "gemini-flash", 0)] {
+        let account = pool.accounts.get_mut(id).unwrap();
+        account.refresh = Some("shared-fixture-refresh".into());
+        account.models.push(model.into());
+        account.priority = priority;
+    }
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    let status = &pool.weekly_rescue_status(now)["gemini"];
+    assert!((status.prefix_pressure - 1400.0 / 1200.0).abs() < 1e-12);
+    assert!((status.unavoidable_loss_pro_pp - 200.0).abs() < 1e-12);
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let (picked, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+    assert_eq!((picked.id.as_str(), reason), ("alias.json", "weekly_forecast_rescue"));
+
+    let mock = serve(Router::new()).await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let other =
+        pool::parse_credentials("other.json", &json!({"type":"google","access_token":"access","refresh_token":"other-refresh"}), false)
+            .unwrap();
+    pool.insert(other);
+    for (id, kind, lane) in [("claude.json", "claude", Lane::Claude), ("codex.json", "codex", Lane::Codex)] {
+        let mut credentials = pool::parse_credentials(id, &json!({"type":kind,"access_token":id}), false).unwrap();
+        credentials[0].refresh = Some(format!("fixture-refresh-{id}"));
+        assert_eq!(credentials[0].lane, lane);
+        pool.insert(credentials);
+    }
+    proxy.state.write().await.pool = pool;
+    let observations = || async {
+        hub_sync::observations(&proxy, "fixture-host", "fixture-user")
+            .await
+            .into_iter()
+            .flat_map(|batch| batch.accounts)
+            .map(|account| (account.source_account_id, account.credential_fingerprint))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let first = observations().await;
+    let fingerprint = first["primary.json"].as_ref().unwrap();
+    assert_eq!(fingerprint.len(), 64);
+    assert!(fingerprint.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(first["alias.json"].as_ref().unwrap(), fingerprint);
+    assert_ne!(first["other.json"].as_ref().unwrap(), fingerprint);
+    assert_eq!(first["claude.json"], None);
+    assert_eq!(first["codex.json"], None);
+    assert_eq!(observations().await, first);
+}
+
+#[test]
+fn weekly_rescue_promotes_urgent_ultra_but_not_a_distant_reset() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    for (hours, expected, reason) in [(19, "agam.json", "weekly_forecast_rescue"), (120, "pro.json", "strategy")] {
+        let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, hours), ("pro.json", 1.0, 80.0, 144)]);
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+        let (account, actual_reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+        assert_eq!((account.id.as_str(), actual_reason), (expected, reason));
+        assert_eq!(pool.pick_for(&filter, (None, None), &["agam.json".into()], now).unwrap().0.id, "pro.json");
+    }
+}
+
+#[test]
+fn weekly_rescue_distinguishes_concrete_and_bucket_wide_exhaustion() {
+    let now = Utc::now();
+    let flash = "gemini-4-flash";
+    let pro = "gemini-4-pro";
+    let neon = "gemini-4-neon";
+    for models in [vec![], vec![flash, pro, neon], vec![flash]] {
+        let other_models_eligible = models.len() != 1;
+        let mut pool = weekly_rescue_pool(now, &[("ultra.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+        let reset = Some(now + TimeDelta::hours(5));
+        let mut flash_window = capacity_window("five_hour", 0.0, reset, now);
+        flash_window.scope_model = Some(flash.into());
+        let ultra = pool.accounts.get_mut("ultra.json").unwrap();
+        ultra.models = models.into_iter().map(str::to_owned).collect();
+        ultra.windows.push(flash_window);
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+        assert_eq!(pool.weekly_rescue_status(now)["gemini"].rescue_active, other_models_eligible);
+        let pick = |pool: &mut Pool, model| {
+            let filter = AccountFilter::shared(Lane::Google, model, None);
+            let (account, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+            (account.id == "ultra.json", reason)
+        };
+        assert_eq!(pick(&mut pool, flash), (false, "strategy"));
+        for model in [pro, neon] {
+            let expected = if other_models_eligible { (true, "weekly_forecast_rescue") } else { (false, "strategy") };
+            assert_eq!(pick(&mut pool, model), expected);
+        }
+        pool.accounts.get_mut("ultra.json").unwrap().windows.push(capacity_window("gemini-5h", 0.0, reset, now));
+        assert_eq!(pick(&mut pool, pro), (false, "strategy"));
+        assert!(!pool.weekly_rescue_status(now)["gemini"].rescue_active);
+    }
+}
+
+#[test]
+fn weekly_rescue_uses_cumulative_pressure_and_maximum_deficit() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(
+        now,
+        &[("agam.json", 20.0, 8.0, 20), ("pro-a.json", 1.0, 80.0, 21), ("pro-b.json", 1.0, 80.0, 22), ("pro-c.json", 1.0, 80.0, 24)],
+    );
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 12.0), now);
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let (account, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+    assert_eq!((account.id.as_str(), reason), ("agam.json", "weekly_forecast_rescue"));
+    let status = &pool.weekly_rescue_status(now)["gemini"];
+    assert!((status.prefix_pressure - 400.0 / 288.0).abs() < 1e-12);
+    assert_eq!(status.pressure_hours_to_reset, Some(24.0));
+    assert!((status.unavoidable_loss_pro_pp - 112.0).abs() < 1e-12, "do not add the earlier 56 pp deficit");
+    // The first pressured prefix ends at pro-a. A project narrowed to pro-c
+    // cannot rescue, even though its later prefix has the highest pressure.
+    pool.accounts.get_mut("pro-c.json").unwrap().project = Some("later".into());
+    let narrowed = AccountFilter::shared(Lane::Google, "gemini-flash", Some("later"));
+    let (account, reason) = pool.pick_for(&narrowed, (None, None), &[], now).unwrap();
+    assert_eq!((account.id.as_str(), reason), ("pro-c.json", "strategy"));
+}
+
+#[test]
+fn weekly_rescue_fails_closed_with_bad_inputs_or_hard_ineligibility() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    for case in [
+        "missing",
+        "expired",
+        "missing-evidence",
+        "old-evidence",
+        "future-evidence",
+        "short-history",
+        "wrong-lookback",
+        "zero",
+        "nonfinite",
+        "untouched",
+        "stale-window",
+        "monthly-window",
+        "48h-window",
+        "5h-blocked",
+    ] {
+        let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+        let mut snapshot = weekly_rescue_snapshot(now, "gemini", 60.0);
+        let agam = &mut pool.accounts.get_mut("agam.json").unwrap().windows;
+        match case {
+            "missing" => {}
+            "expired" => snapshot.expires_at = now,
+            "missing-evidence" => snapshot.buckets[0].latest_observed_at = None,
+            "old-evidence" => snapshot.buckets[0].latest_observed_at = Some(now - TimeDelta::minutes(15)),
+            "future-evidence" => snapshot.buckets[0].latest_observed_at = Some(now + TimeDelta::seconds(1)),
+            "short-history" => snapshot.buckets[0].elapsed_seconds = 3599,
+            "wrong-lookback" => snapshot.lookback_hours = 168,
+            "zero" => snapshot.buckets[0].demand_pro_pp_per_hour = 0.0,
+            "nonfinite" => snapshot.buckets[0].demand_pro_pp_per_hour = f64::NAN,
+            "untouched" => agam[0].resets_at = None,
+            "stale-window" => agam[0].stale = true,
+            "monthly-window" => agam[0].window_duration_mins = Some(43200),
+            "48h-window" => agam[0].window_duration_mins = Some(2880),
+            "5h-blocked" => {
+                let mut blocked = capacity_window("gemini-5h", 0.0, Some(now + TimeDelta::hours(5)), now);
+                blocked.scope_model = Some("Gemini".into());
+                agam.push(blocked);
+            }
+            _ => unreachable!(),
+        }
+        if case != "missing" {
+            pool.set_routing_forecast(snapshot, now);
+        }
+        let (account, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+        assert_eq!((account.id.as_str(), reason), ("pro.json", "strategy"), "{case}");
+        assert!(!pool.weekly_rescue_status(now)["gemini"].rescue_active, "{case}");
+    }
+}
+
+#[test]
+fn weekly_rescue_affinity_requires_valid_bucket_evidence() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    for (case, expected) in
+        [("missing", "pro.json"), ("expired", "pro.json"), ("insufficient", "pro.json"), ("active", "agam.json"), ("clear", "agam.json")]
+    {
+        let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+        pool.bind(Lane::Google, "warm", "agam.json");
+        let mut forecast = weekly_rescue_snapshot(now, "gemini", if case == "clear" { 140.0 } else { 60.0 });
+        if case == "expired" {
+            forecast.expires_at = now;
+        } else if case == "insufficient" {
+            forecast.buckets[0].elapsed_seconds = 3599;
+        }
+        if case != "missing" {
+            pool.set_routing_forecast(forecast, now);
+        }
+        let (account, reason) = pool.pick_for(&filter, (Some("warm"), None), &[], now).unwrap();
+        assert_eq!((account.id.as_str(), reason), (expected, if expected == "agam.json" { "affinity" } else { "strategy" }), "{case}");
+    }
+}
+
+#[test]
+fn weekly_rescue_ignores_old_weekly_balance_even_without_stale_flag() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    assert!(pool.weekly_rescue_status(now)["gemini"].rescue_active);
+    let ttl = pool.policy.weekly_forecast_rescue.snapshot_ttl_secs as i64;
+    pool.accounts.get_mut("agam.json").unwrap().windows[0].observed_at = Some(now - TimeDelta::seconds(ttl));
+    let status = &pool.weekly_rescue_status(now)["gemini"];
+    assert!(!status.rescue_active);
+    assert_eq!(status.prefix_pressure, 80.0 / (60.0 * 144.0));
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    assert_eq!(pool.pick_for(&filter, (None, None), &["pro.json".into()], now).unwrap().0.id, "agam.json");
+}
+
+#[test]
+fn weekly_rescue_hysteresis_keeps_warm_affinity_and_preview_is_pure() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+    let pick = |pool: &mut Pool, affinity| {
+        let (account, reason) = pool.pick_for(&filter, affinity, &[], now).unwrap();
+        (account.id, reason)
+    };
+    let rescue = ("agam.json".into(), "weekly_forecast_rescue");
+    let normal = ("pro.json".into(), "strategy");
+
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    assert_eq!(pool.preview(Lane::Google).as_deref(), Some("agam.json"));
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 100.0), now);
+    assert_eq!(pick(&mut pool, (None, None)), normal, "preview must not latch rescue");
+
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    pool.bind(Lane::Google, "warm", "pro.json");
+    assert_eq!(pick(&mut pool, (None, Some("warm"))), ("pro.json".into(), "affinity"));
+    assert_eq!(pick(&mut pool, (None, None)), rescue);
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 100.0), now);
+    assert_eq!(pool.preview(Lane::Google).as_deref(), Some("agam.json"));
+    assert_eq!(pick(&mut pool, (None, None)), rescue, "0.70 pressure stays active after entry");
+    pool.bind(Lane::Google, "ultra", "agam.json");
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 140.0), now);
+    assert_eq!(pick(&mut pool, (None, None)), normal);
+    assert_eq!(pick(&mut pool, (Some("ultra"), None)), ("agam.json".into(), "affinity"));
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 100.0), now);
+    assert_eq!(pick(&mut pool, (None, None)), normal, "0.70 pressure stays inactive after exit");
+}
+
+#[test]
+fn weekly_rescue_narrowed_picks_do_not_clear_the_latch() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    for case in ["retry", "project", "worker", "model"] {
+        let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+        let pro = pool.accounts.get_mut("pro.json").unwrap();
+        pro.project = Some("only-pro".into());
+        pro.refresh = Some("refresh-pro".into());
+        pro.models = vec!["gemini-flash".into(), "gemini-pro".into()];
+        pool.accounts.get_mut("agam.json").unwrap().models = vec!["gemini-flash".into()];
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+        assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().0.id, "agam.json");
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 100.0), now);
+        let (narrow, tried) = match case {
+            "retry" => (AccountFilter::shared(Lane::Google, "gemini-flash", None), vec!["agam.json".into()]),
+            "project" => (AccountFilter::shared(Lane::Google, "gemini-flash", Some("only-pro")), vec![]),
+            "model" => (AccountFilter::shared(Lane::Google, "gemini-pro", None), vec![]),
+            _ => (AccountFilter { subscriptions_only: true, require_account_project: true, ..filter }, vec![]),
+        };
+        let (account, reason) = pool.pick_for(&narrow, (None, None), &tried, now).unwrap();
+        assert_eq!((account.id.as_str(), reason), ("pro.json", "strategy"), "{case}");
+        assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().0.id, "agam.json", "{case}");
+    }
+}
+
+#[test]
+fn weekly_rescue_worker_traffic_enters_and_maintains_shared_hysteresis() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+    for account in pool.accounts.values_mut() {
+        account.project = Some("worker-project".into());
+        account.refresh = Some(format!("refresh-{}", account.id));
+    }
+    let filter = AccountFilter {
+        subscriptions_only: true,
+        require_account_project: true,
+        ..AccountFilter::shared(Lane::Google, "gemini-flash", Some("worker-project"))
+    };
+    for demand in [87.5, 100.0] {
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", demand), now);
+        let (account, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+        assert_eq!((account.id.as_str(), reason), ("agam.json", "weekly_forecast_rescue"), "{demand}");
+        assert!(pool.weekly_rescue_status(now)["gemini"].rescue_active);
+    }
+}
+
+#[test]
+fn weekly_rescue_status_ignores_accounts_without_models_in_the_bucket() {
+    let now = Utc::now();
+    for model in ["claude-opus-4", "gemini-4-argon-pro"] {
+        let mut pool = weekly_rescue_pool(now, &[("restricted.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+        pool.accounts.get_mut("restricted.json").unwrap().models = vec![model.into()];
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+        let status = &pool.weekly_rescue_status(now)["gemini"];
+        assert!(!status.rescue_active, "{model}");
+        assert_eq!(status.prefix_pressure, 80.0 / (60.0 * 144.0), "{model}");
+    }
+}
+
+#[test]
+fn weekly_rescue_keys_first_preserves_shared_key_precedence_but_workers_can_rescue() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+    for account in pool.accounts.values_mut() {
+        account.refresh = Some(format!("refresh-{}", account.id));
+    }
+    pool.policy.api_key_order = contracts::providers::ApiKeyOrder::KeysFirst;
+    pool.insert(pool::parse_credentials("key.json", &json!({"type": "google", "api_key": "test-key"}), false).unwrap());
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+
+    assert!(pool.weekly_rescue_status(now)["gemini"].rescue_active);
+    let (account, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+    assert_eq!((account.id.as_str(), reason), ("key.json", "strategy"));
+
+    let worker = AccountFilter { subscriptions_only: true, ..filter };
+    let (account, reason) = pool.pick_for(&worker, (None, None), &[], now).unwrap();
+    assert_eq!((account.id.as_str(), reason), ("agam.json", "weekly_forecast_rescue"));
+}
+
+#[test]
+fn weekly_rescue_replacement_does_not_carry_latch_across_bucket_evidence_gaps() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    for incoming_missing in [false, true] {
+        let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+        let mut initial = weekly_rescue_snapshot(now, "gemini", 60.0);
+        initial.expires_at = now + TimeDelta::seconds(60);
+        pool.set_routing_forecast(initial, now);
+        assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().1, "weekly_forecast_rescue");
+        let later = now + TimeDelta::seconds(if incoming_missing { 1 } else { 60 });
+        if incoming_missing {
+            pool.set_routing_forecast(weekly_rescue_snapshot(later, "gemini-argon", 100.0), later);
+        }
+        let computed = if incoming_missing { later } else { later - TimeDelta::seconds(1) };
+        pool.set_routing_forecast(weekly_rescue_snapshot(computed, "gemini", 100.0), later);
+        assert!(!pool.weekly_rescue_status(later)["gemini"].rescue_active);
+        let (account, reason) = pool.pick_for(&filter, (None, None), &[], later).unwrap();
+        assert_eq!((account.id.as_str(), reason), ("pro.json", "strategy"));
+    }
+}
+
+#[test]
+fn weekly_rescue_status_updates_at_reset_without_another_pick() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 0), ("pro.json", 1.0, 80.0, 144)]);
+    let reset = now + TimeDelta::seconds(30);
+    pool.accounts.get_mut("agam.json").unwrap().windows[0].resets_at = Some(reset);
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().0.id, "agam.json");
+    let before = &pool.weekly_rescue_status(now)["gemini"];
+    assert!(before.rescue_active);
+    assert_eq!(before.pressure_hours_to_reset, Some(30.0 / 3600.0));
+    assert_eq!(before.prefix_pressure, 2800.0);
+    let after = &pool.weekly_rescue_status(reset)["gemini"];
+    assert!(!after.rescue_active);
+    assert_eq!(after.unavoidable_loss_pro_pp, 0.0);
+}
+
+#[tokio::test]
+async fn weekly_rescue_sync_invalidates_forecast_and_latch_without_an_ack_forecast() {
+    let now = Utc::now();
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 20), ("pro.json", 1.0, 80.0, 144)]);
+    let ack = |routing_forecast| contracts::providers::ObservationAck {
+        provider_id: "antigravity".into(),
+        accounts_upserted: 0,
+        samples_inserted: 0,
+        grants_upserted: 0,
+        recorded_at: now,
+        routing_forecast,
+    };
+    for mut result in [
+        Ok(Ok(ack(None))),
+        Ok(Err(contracts::client::ClientError::Transport("disconnected".into()))),
+        tokio::time::timeout(std::time::Duration::ZERO, std::future::pending()).await,
+    ] {
+        let forecast = weekly_rescue_snapshot(now, "gemini", 60.0);
+        hub_sync::apply_observation_forecast(&mut pool, now, &mut Ok(Ok(ack(Some(forecast)))));
+        assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().0.id, "agam.json");
+        hub_sync::apply_observation_forecast(&mut pool, now, &mut result);
+        assert_eq!(pool.weekly_rescue_status(now)["gemini"].bucket_demand, None);
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 100.0), now);
+        assert_eq!(pool.pick_for(&filter, (None, None), &[], now).unwrap().0.id, "pro.json");
+    }
+}
+
+#[test]
+fn weekly_rescue_isolates_gemini_argon_and_3p() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+    let agam = pool.accounts.get_mut("agam.json").unwrap();
+    let reset = Some(now + TimeDelta::hours(19));
+    agam.windows.extend([capacity_window("gemini-argon-weekly", 70.0, reset, now), capacity_window("3p-weekly", 70.0, reset, now)]);
+    agam.windows[1].scope_model = Some("Weekly quota (shared)".into());
+    for forecast_bucket in ["gemini", "gemini-argon", "3p"] {
+        pool.set_routing_forecast(weekly_rescue_snapshot(now, forecast_bucket, 60.0), now);
+        for (model, bucket) in [("gemini-flash", "gemini"), ("gemini-4-argon-pro", "gemini-argon"), ("claude-opus-4", "3p")] {
+            let filter = AccountFilter::shared(Lane::Google, model, None);
+            let rescue = forecast_bucket == bucket && bucket != "3p";
+            let (account, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+            assert_eq!(account.id, if rescue { "agam.json" } else { "pro.json" }, "{model} with {forecast_bucket}");
+            assert_eq!(reason == "weekly_forecast_rescue", rescue, "{model} with {forecast_bucket}");
+        }
+    }
+}
+
+#[test]
+fn weekly_rescue_argon_respects_exhausted_canonical_window_with_display_scope() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+    for account in pool.accounts.values_mut() {
+        account.windows[0].window_key = "gemini-argon-weekly".into();
+    }
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini-argon", 60.0), now);
+    for (key, active) in [("3p-5h", true), ("gemini-argon-5h", false)] {
+        let mut blocked = capacity_window(key, 0.0, Some(now + TimeDelta::hours(5)), now);
+        blocked.label = "Gemini".into();
+        blocked.scope_model = Some("Gemini".into());
+        pool.accounts.get_mut("agam.json").unwrap().windows.truncate(1);
+        pool.accounts.get_mut("agam.json").unwrap().windows.push(blocked);
+        assert_eq!(pool.weekly_rescue_status(now)["gemini-argon"].rescue_active, active, "{key}");
+    }
+    let ultra = pool.accounts.get_mut("agam.json").unwrap();
+    ultra.windows.truncate(1);
+    ultra.windows[0].scope_model = Some("Gemini".into());
+    assert!(!pool.weekly_rescue_status(now)["gemini-argon"].rescue_active, "contradictory weekly evidence cannot add capacity");
+
+    // Canonical gemini-5h is bucket-wide even when labeled with a concrete Flash scope.
+    let mut gemini_pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+    gemini_pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    let mut canonical_flash_label = capacity_window("gemini-5h", 0.0, Some(now + TimeDelta::hours(5)), now);
+    canonical_flash_label.scope_model = Some("gemini-2.5-flash".into());
+    gemini_pool.accounts.get_mut("agam.json").unwrap().windows.push(canonical_flash_label);
+    assert!(!gemini_pool.weekly_rescue_status(now)["gemini"].rescue_active, "canonical gemini-5h must exclude unrestricted account");
+}
+
+#[test]
+fn weekly_rescue_live_touch_only_reserves_the_primary() {
+    use contracts::providers::{RollingTouchMode, RollingWindowStarterConfig};
+    let now = Utc::now();
+    let mut pool =
+        weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("ultra-alternate.json", 20.0, 20.0, 144), ("pro.json", 1.0, 80.0, 144)]);
+    for account in pool.accounts.values_mut() {
+        account.windows.extend(integrations::providers::antigravity::parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":1.0}]}),
+            now,
+        ));
+    }
+    pool.rolling_starter = RollingWindowStarterConfig { enabled: true, mode: RollingTouchMode::LiveOnly, ..Default::default() };
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    let filter = AccountFilter::shared(Lane::Google, "gemini-flash", None);
+    let (primary, reason) = pool.pick_for(&filter, (None, None), &[], now).unwrap();
+    assert_eq!(primary.id, "agam.json");
+    let (touched, guard, borrowed) = pool.pick_live_touch(&filter, (None, None), &primary, reason, 10, now).unwrap();
+    assert_eq!(touched.id, "agam.json");
+    assert!(!borrowed);
+    assert!(pool.pick_live_touch(&filter, (None, None), &primary, reason, 10, now).is_none());
+    pool.bind(Lane::Google, "warm", "agam.json");
+    let (alternate, _alternate_guard, borrowed) =
+        pool.pick_live_touch(&filter, (Some("warm"), None), &primary, "strategy", 10, now).unwrap();
+    assert_eq!(alternate.id, "ultra-alternate.json");
+    assert!(borrowed);
+    let pro = &pool.accounts["pro.json"];
+    assert!(pool.pick_live_touch(&filter, (None, None), pro, reason, 10, now).is_some(), "Pro was never reserved by rescue");
+    drop(guard);
+}
+
+#[test]
+fn weekly_rescue_noncanonical_model_scoped_window_only_promotes_matching_model() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+    let agam = pool.accounts.get_mut("agam.json").unwrap();
+    agam.windows[0].window_key = "seven_day".into();
+    agam.windows[0].kind = contracts::providers::QuotaWindowKind::ModelScoped;
+    agam.windows[0].scope_model = Some("gemini-2.5-flash".into());
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    let (pro_account, pro_reason) =
+        pool.pick_for(&AccountFilter::shared(Lane::Google, "gemini-2.5-pro", None), (None, None), &[], now).unwrap();
+    assert_eq!(pro_account.id, "pro.json");
+    assert_ne!(pro_reason, "weekly_forecast_rescue");
+    let (flash_account, flash_reason) =
+        pool.pick_for(&AccountFilter::shared(Lane::Google, "gemini-2.5-flash", None), (None, None), &[], now).unwrap();
+    assert_eq!(flash_account.id, "agam.json");
+    assert_eq!(flash_reason, "weekly_forecast_rescue");
+}
+
+#[test]
+fn weekly_rescue_affinity_requires_usable_local_weekly_deadline() {
+    let now = Utc::now();
+    let mut pool = weekly_rescue_pool(now, &[("agam.json", 20.0, 70.0, 19), ("pro.json", 1.0, 80.0, 144)]);
+    for account in pool.accounts.values_mut() {
+        account.windows.clear();
+    }
+    pool.set_routing_forecast(weekly_rescue_snapshot(now, "gemini", 60.0), now);
+    pool.bind(Lane::Google, "warm", "agam.json");
+    let (account, reason) =
+        pool.pick_for(&AccountFilter::shared(Lane::Google, "gemini-2.5-pro", None), (Some("warm"), None), &[], now).unwrap();
+    assert_eq!(account.id, "pro.json");
+    assert_eq!(reason, "strategy");
 }

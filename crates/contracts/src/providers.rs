@@ -750,6 +750,66 @@ pub fn infer_window_duration_mins(window: &QuotaWindow) -> Option<u32> {
     })
 }
 
+/// Whether quota describes a weekly horizon; a positive explicit duration wins.
+pub fn is_weekly_quota_window(weekly_kind: bool, duration_mins: Option<u32>, window_key: &str) -> bool {
+    match duration_mins.filter(|&mins| mins > 0) {
+        Some(mins) => mins == 10080,
+        None => weekly_kind || window_horizon(&window_key.to_ascii_lowercase()).is_some_and(|(_, mins)| mins == 10080),
+    }
+}
+
+/// Classify a Gemini quota window, preferring canonical keys over unrecognized scope labels.
+pub fn gemini_quota_bucket(window_key: &str, scope_model: Option<&str>) -> Option<&'static str> {
+    let key = window_key.trim().to_ascii_lowercase();
+    let key_bucket = if key.starts_with("3p") {
+        Some("3p")
+    } else if key.starts_with("gemini-argon") || key.starts_with("gemini_argon") {
+        Some("gemini-argon")
+    } else if key == "gemini" || key.strip_prefix("gemini").is_some_and(|s| s.starts_with(['-', '_'])) {
+        Some("gemini")
+    } else {
+        None
+    };
+    let scope_bucket = scope_model.and_then(|scope| {
+        let scope = trim_quota_scope(scope).to_ascii_lowercase();
+        let gemini = scope == "gemini" || scope.strip_prefix("gemini").is_some_and(|s| s.starts_with(['-', '_', ' ']));
+        if scope.starts_with("3p")
+            || scope.starts_with("claude")
+            || scope == "gpt"
+            || scope.starts_with("gpt-")
+            || scope.starts_with("gpt ")
+            || ["o1", "o3", "o4", "codex"]
+                .into_iter()
+                .any(|prefix| scope == prefix || scope.strip_prefix(prefix).is_some_and(|suffix| suffix.starts_with('-')))
+            || matches!(scope.as_str(), "opus" | "sonnet" | "haiku")
+        {
+            Some("3p")
+        } else if (gemini && scope.contains("argon")) || scope == "argon" || scope.starts_with("argon ") {
+            Some("gemini-argon")
+        } else {
+            gemini.then_some("gemini")
+        }
+    });
+    match (key_bucket, scope_bucket) {
+        (Some("3p"), _) | (_, Some("3p")) => None,
+        (Some(key), Some(scope)) if key != scope => None,
+        (key, scope) => key.or(scope),
+    }
+}
+
+#[test]
+fn weekly_quota_duration_and_gemini_bucket_follow_canonical_evidence() {
+    assert!(!is_weekly_quota_window(false, Some(2880), "gemini-custom"));
+    assert!(!is_weekly_quota_window(true, Some(2880), "gemini-weekly"));
+    assert!(is_weekly_quota_window(false, Some(0), "GEMINI-WEEKLY"));
+    assert!(is_weekly_quota_window(false, Some(10080), "gemini-custom"));
+    assert_eq!(gemini_quota_bucket("gemini-argon-weekly", Some("Weekly quota (shared)")), Some("gemini-argon"));
+    assert_eq!(gemini_quota_bucket("gemini-argon-weekly", Some("Gemini 4 Argon")), Some("gemini-argon"));
+    assert_eq!(gemini_quota_bucket("gemini-weekly", Some("Gemini 4 Argon")), None);
+    assert_eq!(gemini_quota_bucket("gemini-argon-weekly", Some("Claude & GPT (shared)")), None);
+    assert_eq!(gemini_quota_bucket("3p-weekly", Some("Gemini")), None);
+}
+
 /// Return the scope prefix of a recognized horizon key, if it has one.
 pub fn window_scope_family(window_key: &str) -> Option<String> {
     let key = window_key.to_ascii_lowercase();
@@ -1488,6 +1548,7 @@ pub enum RoutingCommand {
         debug_logs: Option<bool>,
     },
     SetRoutePolicy {
+        #[serde(serialize_with = "serialize_policy_update", deserialize_with = "deserialize_policy_update")]
         policy: RoutingPolicy,
     },
     ResetRoutePolicy,
@@ -1517,6 +1578,22 @@ pub enum RoutingCommand {
     UnlockOutsideTool {
         lockout_id: String,
     },
+}
+
+fn serialize_policy_update<S: serde::Serializer>(policy: &RoutingPolicy, serializer: S) -> Result<S::Ok, S::Error> {
+    if policy.omit_weekly_forecast_rescue {
+        policy.update_body().map_err(serde::ser::Error::custom)?.serialize(serializer)
+    } else {
+        policy.serialize(serializer)
+    }
+}
+
+fn deserialize_policy_update<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<RoutingPolicy, D::Error> {
+    let raw = Value::deserialize(deserializer)?;
+    let omitted = raw.get("weekly_forecast_rescue").is_none();
+    let mut policy: RoutingPolicy = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+    policy.omit_weekly_forecast_rescue = omitted;
+    Ok(policy)
 }
 
 pub fn canonical_routing_lane(lane: &str) -> Option<&'static str> {
@@ -1848,6 +1925,25 @@ pub struct ObservationAck {
     pub samples_inserted: usize,
     pub grants_upserted: usize,
     pub recorded_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_forecast: Option<RoutingForecastSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutingForecastSnapshot {
+    pub provider_id: String,
+    pub lookback_hours: u32,
+    pub computed_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub buckets: Vec<BucketDemandForecast>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketDemandForecast {
+    pub bucket: String,
+    pub demand_pro_pp_per_hour: f64,
+    pub elapsed_seconds: i64,
+    pub latest_observed_at: Option<DateTime<Utc>>,
 }
 
 // ── Routing & Proxy Control Plane ───────────────────────────────────────────
@@ -1952,6 +2048,75 @@ pub enum ApiKeyOrder {
     SubscriptionsOnly,
 }
 
+pub const WEEKLY_FORECAST_LOOKBACK_HOURS: u32 = 24;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeeklyForecastRescuePolicy {
+    pub enabled: bool,
+    pub enter_pressure: f64,
+    pub exit_pressure: f64,
+    pub min_coverage_secs: u64,
+    pub snapshot_ttl_secs: u64,
+}
+
+impl Default for WeeklyForecastRescuePolicy {
+    fn default() -> Self {
+        Self { enabled: false, enter_pressure: 0.75, exit_pressure: 0.55, min_coverage_secs: 3600, snapshot_ttl_secs: 900 }
+    }
+}
+
+impl WeeklyForecastRescuePolicy {
+    pub fn is_valid(&self) -> bool {
+        !self.enabled
+            || (self.enter_pressure.is_finite()
+                && self.exit_pressure.is_finite()
+                && 0.0 < self.exit_pressure
+                && self.exit_pressure < self.enter_pressure
+                && self.min_coverage_secs > 0
+                && self.snapshot_ttl_secs > 0)
+    }
+}
+
+#[test]
+fn weekly_forecast_rescue_policy_defaults_and_validation() {
+    let legacy: RoutingPolicy = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy, RoutingPolicy::default());
+    assert!(!legacy.weekly_forecast_rescue.enabled);
+    let policy: RoutingPolicy = serde_json::from_str(r#"{"weekly_forecast_rescue":{"enabled":true}}"#).unwrap();
+    assert!(policy.weekly_forecast_rescue.is_valid());
+    assert_eq!(policy.writable().weekly_forecast_rescue, policy.weekly_forecast_rescue);
+    let invalid = WeeklyForecastRescuePolicy { exit_pressure: f64::NAN, ..policy.weekly_forecast_rescue };
+    assert!(!invalid.is_valid());
+    let equal = WeeklyForecastRescuePolicy { exit_pressure: 0.75, enter_pressure: 0.75, ..policy.weekly_forecast_rescue };
+    assert!(!equal.is_valid());
+}
+
+#[test]
+fn weekly_rescue_claim_distinguishes_omission_from_explicit_disable() {
+    let mut policy = serde_json::json!(RoutingPolicy::default().writable());
+    let disabled = policy.as_object_mut().unwrap().remove("weekly_forecast_rescue").unwrap();
+    let mut wire = serde_json::json!({
+        "id": Uuid::nil(), "provider_id": "antigravity", "actor": "fixture",
+        "idempotency_key": "test", "command_kind": "routing.set_route_policy",
+        "status": "dispatched", "created_at": "2026-12-07T00:00:00Z", "updated_at": "2026-12-07T00:00:00Z",
+        "command": {"facet":"routing", "payload":{"op":"set_route_policy", "policy":policy}}
+    });
+    let omitted: ProviderOperation = serde_json::from_value(wire.clone()).unwrap();
+    wire["command"]["payload"]["policy"]["weekly_forecast_rescue"] = disabled;
+    let explicit: ProviderOperation = serde_json::from_value(wire).unwrap();
+    assert_ne!(omitted, explicit);
+    for (operation, expected) in [(omitted, None), (explicit, Some(false))] {
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded.pointer("/command/payload/policy/weekly_forecast_rescue").is_some(), expected.is_some());
+        assert_eq!(encoded.pointer("/command/payload/policy/weekly_forecast_rescue/enabled").and_then(Value::as_bool), expected);
+        let submission: SubmitOperationIn =
+            serde_json::from_value(serde_json::json!({"idempotency_key": "test", "command": encoded["command"]})).unwrap();
+        assert_eq!(serde_json::to_value(submission).unwrap()["command"], encoded["command"]);
+        assert_eq!(serde_json::from_value::<ProviderOperation>(encoded).unwrap(), operation);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutingPolicy {
     #[serde(default)]
@@ -1984,6 +2149,11 @@ pub struct RoutingPolicy {
     pub near_reset_wait_secs: u64,
     #[serde(default = "default_first_byte_secs")]
     pub first_byte_timeout_secs: u64,
+    #[serde(default)]
+    pub weekly_forecast_rescue: WeeklyForecastRescuePolicy,
+    /// Set only on route policy commands that leave the router's rescue setting untouched.
+    #[serde(skip)]
+    pub omit_weekly_forecast_rescue: bool,
 }
 
 fn default_affinity_secs() -> u64 {
@@ -2000,6 +2170,17 @@ fn default_near_reset_wait_secs() -> u64 {
 }
 
 impl RoutingPolicy {
+    /// Serialize a policy update, retaining omission only for legacy commands.
+    pub fn update_body(&self) -> serde_json::Result<Value> {
+        let mut body = serde_json::to_value(self)?;
+        if self.omit_weekly_forecast_rescue
+            && let Value::Object(fields) = &mut body
+        {
+            fields.remove("weekly_forecast_rescue");
+        }
+        Ok(body)
+    }
+
     /// Return only the writable routing configuration fields, stripping observed
     /// telemetry and per-lane preference projections.
     pub fn writable(&self) -> Self {
@@ -2034,6 +2215,8 @@ impl Default for RoutingPolicy {
             switch_on_server_error: default_true(),
             near_reset_wait_secs: default_near_reset_wait_secs(),
             first_byte_timeout_secs: default_first_byte_secs(),
+            weekly_forecast_rescue: WeeklyForecastRescuePolicy::default(),
+            omit_weekly_forecast_rescue: false,
         }
     }
 }
@@ -2112,10 +2295,11 @@ pub enum ObservedPolicyField {
     SwitchOnServerError,
     NearResetWaitSecs,
     FirstByteTimeoutSecs,
+    WeeklyForecastRescue,
 }
 
 impl ObservedPolicyField {
-    pub const ALL: [Self; 8] = [
+    pub const LEGACY_WRITABLE: [Self; 8] = [
         Self::Strategy,
         Self::SessionAffinitySecs,
         Self::ApiKeyOrder,
@@ -2124,6 +2308,18 @@ impl ObservedPolicyField {
         Self::SwitchOnServerError,
         Self::NearResetWaitSecs,
         Self::FirstByteTimeoutSecs,
+    ];
+
+    pub const ALL: [Self; 9] = [
+        Self::LEGACY_WRITABLE[0],
+        Self::LEGACY_WRITABLE[1],
+        Self::LEGACY_WRITABLE[2],
+        Self::LEGACY_WRITABLE[3],
+        Self::LEGACY_WRITABLE[4],
+        Self::LEGACY_WRITABLE[5],
+        Self::LEGACY_WRITABLE[6],
+        Self::LEGACY_WRITABLE[7],
+        Self::WeeklyForecastRescue,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -2136,6 +2332,7 @@ impl ObservedPolicyField {
             Self::SwitchOnServerError => "switch_on_server_error",
             Self::NearResetWaitSecs => "near_reset_wait_secs",
             Self::FirstByteTimeoutSecs => "first_byte_timeout_secs",
+            Self::WeeklyForecastRescue => "weekly_forecast_rescue",
         }
     }
 
@@ -2149,6 +2346,7 @@ impl ObservedPolicyField {
             "switch_on_server_error" => Some(Self::SwitchOnServerError),
             "near_reset_wait_secs" => Some(Self::NearResetWaitSecs),
             "first_byte_timeout_secs" => Some(Self::FirstByteTimeoutSecs),
+            "weekly_forecast_rescue" => Some(Self::WeeklyForecastRescue),
             _ => None,
         }
     }
@@ -2178,8 +2376,8 @@ pub struct RoutingView {
     /// rather than an authoritative upstream router revision (A122).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub revision_observed: bool,
-    /// Upstream revision at which a full `policy` snapshot was last verified (`None` if
-    /// only partial fields or legacy unverified data exist) (A120).
+    /// Revision at which the policy snapshot (or all fields in its observation mask)
+    /// was verified. `None` for field evidence that does not verify a snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_revision: Option<i64>,
     /// Upstream revision at which `rolling_starter` was last verified (`None` if unobserved
@@ -2220,8 +2418,13 @@ impl RoutingView {
     /// True when `self.policy` represents a full, verified snapshot at the effective CAS revision
     /// and is safe for read-modify-write replacement (A120, A155, R44.4).
     pub fn policy_verified(&self) -> bool {
+        self.observed_policy_fields.is_none() && self.policy_verified_for(&ObservedPolicyField::ALL)
+    }
+
+    /// True when all fields an editor replaces were verified at the effective CAS revision.
+    pub fn policy_verified_for(&self, required: &[ObservedPolicyField]) -> bool {
         self.provenance_version >= ROUTING_PROVENANCE_VERSION
-            && self.observed_policy_fields.is_none()
+            && self.observed_policy_fields.as_ref().is_none_or(|fields| required.iter().all(|field| fields.contains(field)))
             && self.unresolvable_policy_fields.is_empty()
             && if self.revision_observed { self.policy_revision == Some(self.cas_revision()) } else { self.policy_revision.is_some() }
     }

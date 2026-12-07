@@ -750,9 +750,9 @@ pub(crate) async fn forward_authorized(
     };
     let acquire = |pool: &mut Pool, exchange: &Exchange, tried: &[String], now| {
         let affinity = (exchange.affinity_key.as_deref(), exchange.parent.as_deref());
-        let account = pool.pick_for(&accounts, affinity, tried, now)?;
+        let (account, reason) = pool.pick_for(&accounts, affinity, tried, now)?;
         let (account, touch, borrowed) = (inference && tried.is_empty() && purpose == ActivityPurpose::Ordinary)
-            .then(|| pool.pick_live_touch(&accounts, affinity, &account, body.len(), now))
+            .then(|| pool.pick_live_touch(&accounts, affinity, &account, reason, body.len(), now))
             .flatten()
             .map_or_else(|| (account, None, false), |(account, guard, borrowed)| (account, Some(guard), borrowed));
         let in_flight = pool.acquire_in_flight(&account.id);

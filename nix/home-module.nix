@@ -95,16 +95,26 @@
       pkgs.writeText "fleetix-agent-proxy-routing.json" (builtins.toJSON (
         {version = 1;}
         // lib.optionalAttrs (proxyCfg.routingPolicy != null) {
-          routing_policy = with proxyCfg.routingPolicy; {
-            inherit strategy;
-            api_key_order = apiKeyOrder;
-            session_affinity_secs = sessionAffinitySecs;
-            preferred_account_id = preferredAccountId;
-            failover_cooldown_secs = failoverCooldownSecs;
-            switch_on_server_error = switchOnServerError;
-            near_reset_wait_secs = nearResetWaitSecs;
-            first_byte_timeout_secs = firstByteTimeoutSecs;
-          };
+          routing_policy = with proxyCfg.routingPolicy;
+            {
+              inherit strategy;
+              api_key_order = apiKeyOrder;
+              session_affinity_secs = sessionAffinitySecs;
+              preferred_account_id = preferredAccountId;
+              failover_cooldown_secs = failoverCooldownSecs;
+              switch_on_server_error = switchOnServerError;
+              near_reset_wait_secs = nearResetWaitSecs;
+              first_byte_timeout_secs = firstByteTimeoutSecs;
+            }
+            // lib.optionalAttrs (weeklyForecastRescue != null) {
+              weekly_forecast_rescue = with weeklyForecastRescue; {
+                inherit enabled;
+                enter_pressure = enterPressure;
+                exit_pressure = exitPressure;
+                min_coverage_secs = minCoverageSecs;
+                snapshot_ttl_secs = snapshotTtlSecs;
+              };
+            };
         }
         // lib.optionalAttrs (proxyCfg.rollingStarter != null) {
           rolling_starter = with proxyCfg.rollingStarter; {
@@ -473,6 +483,17 @@ in {
             switchOnServerError = setting types.bool true "Try another account on a pre-output upstream server error.";
             nearResetWaitSecs = setting types.ints.unsigned 15 "Maximum time to wait for an imminent reset; zero disables waiting.";
             firstByteTimeoutSecs = setting (types.ints.between 1 600) 120 "Maximum seconds to wait for the first upstream byte.";
+            weeklyForecastRescue =
+              setting (types.nullOr (types.submodule {
+                options = {
+                  enabled = lib.mkEnableOption "Gemini weekly quota forecast rescue";
+                  enterPressure = setting (types.either types.float types.int) 0.75 "Pressure at which to start rescuing weekly quota.";
+                  exitPressure = setting (types.either types.float types.int) 0.55 "Pressure at or below which to stop rescuing weekly quota.";
+                  minCoverageSecs = setting types.ints.positive 3600 "Minimum measured coverage in seconds.";
+                  snapshotTtlSecs = setting types.ints.positive 900 "Forecast lifetime in seconds.";
+                };
+              }))
+              null "Optional Gemini weekly quota forecast rescue under tier-ascending routing.";
           };
         }))
         null "Startup routing policy. A saved runtime policy takes precedence until reset.";

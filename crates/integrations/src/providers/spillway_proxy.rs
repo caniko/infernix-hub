@@ -1171,8 +1171,12 @@ impl SpillwayProxyProvider {
                     }
                     policy.preferred_account_id = Some(wire_pref);
                 }
-                let mut put_req =
-                    self.http.put(self.url("/routing/policy")).bearer_auth(token).json(&policy).timeout(Duration::from_secs(70));
+                let mut put_req = self.http.put(self.url("/routing/policy")).bearer_auth(token).timeout(Duration::from_secs(70));
+                put_req = if policy.omit_weekly_forecast_rescue {
+                    put_req.json(&policy.update_body().map_err(|error| PortError::Unsupported(error.to_string()))?)
+                } else {
+                    put_req.json(&policy)
+                };
                 if let Some(expected) = intent.expected_revision {
                     put_req = put_req.header(EXPECTED_REVISION_HEADER, expected.to_string());
                 }
@@ -1186,6 +1190,15 @@ impl SpillwayProxyProvider {
                     let rev = routing_revision(&put_response);
                     let (mut applied_policy, observed_fields) =
                         parse_applied_routing_policy(mutation_body(put_response).await?, "proxy routing policy update")?;
+                    let rescue_observed =
+                        observed_fields.as_ref().is_none_or(|fields| fields.contains(&ObservedPolicyField::WeeklyForecastRescue));
+                    if (intent.require_rescue_confirmation && !rescue_observed)
+                        || (rescue_observed
+                            && !policy.omit_weekly_forecast_rescue
+                            && applied_policy.weekly_forecast_rescue != policy.weekly_forecast_rescue)
+                    {
+                        return Err(ambiguous("proxy did not confirm the requested weekly forecast rescue policy"));
+                    }
                     if let Some(raw_preferred) = applied_policy.preferred_account_id.as_deref() {
                         // Always verify the echoed preferred account against fresh, generation-matched
                         // post-write evidence so stale/later snapshots cannot misattribute identity (A108, A123).
@@ -1224,6 +1237,7 @@ impl SpillwayProxyProvider {
                         || policy.failover_cooldown_secs != defaults.failover_cooldown_secs
                         || policy.near_reset_wait_secs != defaults.near_reset_wait_secs
                         || policy.first_byte_timeout_secs != defaults.first_byte_timeout_secs
+                        || intent.require_rescue_confirmation
                     {
                         return Err(PortError::Unsupported("proxy routing policy contains fields not writable by this adapter".into()));
                     }
@@ -1296,6 +1310,7 @@ impl SpillwayProxyProvider {
                     || policy.failover_cooldown_secs != defaults.failover_cooldown_secs
                     || policy.near_reset_wait_secs != defaults.near_reset_wait_secs
                     || policy.first_byte_timeout_secs != defaults.first_byte_timeout_secs
+                    || intent.require_rescue_confirmation
                 {
                     return Err(PortError::Unsupported("proxy routing policy contains fields not writable by this adapter".into()));
                 }
@@ -1921,8 +1936,12 @@ impl ModelProvider for SpillwayProxyProvider {
             rolling_starter: starter.unwrap_or_default(),
             provenance_version: contracts::providers::ROUTING_PROVENANCE_VERSION,
             revision_observed,
-            policy_revision: (observed_policy_fields.is_none() && unresolvable_policy_fields.is_empty() && revision_observed)
-                .then_some(collected_revision),
+            policy_revision: (unresolvable_policy_fields.is_empty()
+                && revision_observed
+                && observed_policy_fields
+                    .as_ref()
+                    .is_none_or(|fields| ObservedPolicyField::LEGACY_WRITABLE.iter().all(|field| fields.contains(field))))
+            .then_some(collected_revision),
             rolling_starter_revision: (rolling_starter_observed && revision_observed).then_some(collected_revision),
             preferences_revision: (preferences_observed && revision_observed).then_some(collected_revision),
             preferences_observed,
@@ -2044,17 +2063,6 @@ fn family_has_multiple_lanes(family: &str) -> bool {
     ["claude", "codex", "antigravity", "opencode-go"].into_iter().filter(|lane| lane_belongs_to_provider(family, lane)).count() > 1
 }
 
-const REQUIRED_FULL_POLICY_KEYS: &[&str] = &[
-    "strategy",
-    "api_key_order",
-    "session_affinity_secs",
-    "preferred_account_id",
-    "failover_cooldown_secs",
-    "switch_on_server_error",
-    "near_reset_wait_secs",
-    "first_byte_timeout_secs",
-];
-
 const REQUIRED_FULL_STARTER_KEYS: &[&str] = &[
     "enabled",
     "provider_id",
@@ -2084,10 +2092,21 @@ fn parse_routing_policy(body: Value) -> Result<(RoutingPolicy, Option<BTreeSet<O
     if present.is_empty() {
         return Err("response did not contain any routing policy fields".into());
     }
-    let is_full = REQUIRED_FULL_POLICY_KEYS.iter().all(|key| obj.contains_key(*key));
+    let is_full = present.len() == ObservedPolicyField::ALL.len();
     let policy: RoutingPolicy = serde_json::from_value(body).map_err(|err| format!("invalid routing policy: {err}"))?;
     // A137: only mark full policy observed when every required field was present on the wire.
     Ok((policy, (!is_full).then_some(present)))
+}
+
+#[test]
+fn parse_routing_policy_treats_legacy_policy_as_partial() {
+    let mut body = json!(RoutingPolicy::default());
+    assert!(parse_routing_policy(body.clone()).unwrap().1.is_none());
+    body.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+    let (_, mask) = parse_routing_policy(body).unwrap();
+    let mask = mask.unwrap();
+    assert!(mask.contains(&ObservedPolicyField::Strategy));
+    assert!(!mask.contains(&ObservedPolicyField::WeeklyForecastRescue));
 }
 
 fn parse_applied_routing_policy(body: Value, context: &str) -> PortResult<(RoutingPolicy, Option<BTreeSet<ObservedPolicyField>>)> {

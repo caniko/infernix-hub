@@ -619,6 +619,8 @@ pub struct ProviderIntent {
     pub target_user: Option<String>,
     pub target_router_id: Option<String>,
     pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub require_rescue_confirmation: bool,
 }
 
 /// Immediate outcome of submitting a typed command to a [`ModelProvider`] facet.

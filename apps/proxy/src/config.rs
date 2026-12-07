@@ -121,6 +121,7 @@ pub(crate) fn validate_policy(policy: &RoutingPolicy) -> Result<()> {
             && policy.failover_cooldown_secs <= 604800,
         "routing timeout outside supported range"
     );
+    ensure!(policy.weekly_forecast_rescue.is_valid(), "invalid weekly forecast rescue policy");
     Ok(())
 }
 

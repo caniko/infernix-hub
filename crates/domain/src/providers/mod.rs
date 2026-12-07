@@ -6,6 +6,7 @@ pub mod activity;
 mod capacity;
 pub mod capture;
 pub mod pricing;
+mod weekly_forecast;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -398,7 +399,7 @@ pub fn decode_pushed_observation_batch(raw: Value) -> DResult<ObservationBatch> 
         match raw_routing.and_then(|obj| obj.get("policy")).and_then(Value::as_object) {
             Some(policy_obj) => {
                 let present: BTreeSet<ObservedPolicyField> = policy_obj.keys().filter_map(|k| ObservedPolicyField::from_key(k)).collect();
-                let is_full = ObservedPolicyField::ALL.iter().all(|f| policy_obj.contains_key(f.key()));
+                let is_full = has_full_routing_policy_keys(policy_obj);
                 if !is_full {
                     routing.observed_policy_fields = Some(match routing.observed_policy_fields.take() {
                         Some(claimed) => claimed.intersection(&present).copied().collect(),
@@ -420,6 +421,23 @@ pub fn decode_pushed_observation_batch(raw: Value) -> DResult<ObservationBatch> 
         }
     }
     Ok(batch)
+}
+
+fn has_full_routing_policy_keys(obj: &serde_json::Map<String, Value>) -> bool {
+    ObservedPolicyField::ALL.iter().all(|f| obj.contains_key(f.key()))
+}
+
+fn policy_field_at_revision(
+    policy: &Value,
+    policy_revision: Option<i64>,
+    field_revisions: &BTreeMap<String, i64>,
+    field: ObservedPolicyField,
+    revision: i64,
+) -> bool {
+    policy.get(field.key()).is_some()
+        && policy_revision.into_iter().chain(field_revisions.get(field.key()).copied()).max() == Some(revision)
+        && (field != ObservedPolicyField::PreferredAccountId
+            || field_revisions.get(PREF_MIN_REV_KEY).is_none_or(|floor| *floor <= revision))
 }
 
 pub async fn ingest_pushed_observations(hub: &Hub, actor: &Actor, provider_id: &str, batch: ObservationBatch) -> DResult<ObservationAck> {
@@ -586,6 +604,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             samples_inserted: 0,
             grants_upserted: 0,
             recorded_at: Utc::now(),
+            routing_forecast: None,
         });
     }
 
@@ -679,6 +698,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             samples_inserted: 0,
             grants_upserted: 0,
             recorded_at: Utc::now(),
+            routing_forecast: None,
         });
     }
     let skip_stale_publisher_telemetry = stale_publisher;
@@ -2193,10 +2213,8 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         }
     }
 
-    if let Some(routing) = &batch.routing_status
-        && !stale_old_router
-        && !ignore_anonymous_routing
-    {
+    let admitted_routing = batch.routing_status.as_ref().filter(|_| !stale_old_router && !ignore_anonymous_routing);
+    if let Some(routing) = admitted_routing {
         let previous: RoutingPolicy = if reset_routing_namespace {
             RoutingPolicy::default()
         } else {
@@ -3558,12 +3576,42 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         tracing::warn!(%provider_id, %error, "provider health notification sync failed");
     }
 
+    let recorded_at = Utc::now();
+    let routing_forecast = if provider_id == "antigravity"
+        && !skip_stale_publisher_telemetry
+        && let Some(view) = admitted_routing
+        && view.observed_policy_fields.as_ref().is_none_or(|fields| {
+            fields.contains(&ObservedPolicyField::Strategy) && fields.contains(&ObservedPolicyField::WeeklyForecastRescue)
+        })
+        && !view.unresolvable_policy_fields.contains(&ObservedPolicyField::Strategy)
+        && !view.unresolvable_policy_fields.contains(&ObservedPolicyField::WeeklyForecastRescue)
+        && view.policy.strategy == RouteStrategy::TierAscending
+        && view.policy.weekly_forecast_rescue.enabled
+        && view.policy.weekly_forecast_rescue.is_valid()
+    {
+        let forecast = weekly_forecast::snapshot(&hub.db, recorded_at, &view.policy.weekly_forecast_rescue, incoming_router_id.as_deref());
+        match tokio::time::timeout(std::time::Duration::from_secs(2), forecast).await {
+            Ok(Ok(snapshot)) => snapshot,
+            Ok(Err(error)) => {
+                tracing::warn!(%provider_id, %error, "weekly routing forecast failed");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(%provider_id, "weekly routing forecast timed out");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     Ok(ObservationAck {
         provider_id: provider_id.to_string(),
         accounts_upserted,
         samples_inserted,
         grants_upserted,
-        recorded_at: Utc::now(),
+        recorded_at,
+        routing_forecast,
     })
 }
 
@@ -3949,16 +3997,32 @@ pub async fn get_routing(hub: &Hub, actor: &Actor, provider_id: &str) -> DResult
         // sibling's local watermark) and withhold snapshot certifications until it observes an
         // upstream revision.
         let unverified_headerless_on_tracked = !row_revision_tracked && effective_revision_tracked;
+        let effective_cas_revision = if effective_revision_tracked { effective_tracked_revision } else { effective_local_revision };
         let (certified_policy_revision, observed_policy_fields) = if unverified_headerless_on_tracked {
             (None, Some(BTreeSet::new()))
         } else if policy_revision.is_some() && !has_unmerged_field_overrides {
-            (policy_revision, None)
+            let present = policy
+                .as_object()
+                .into_iter()
+                .flat_map(|obj| obj.keys())
+                .filter_map(|key| ObservedPolicyField::from_key(key))
+                .collect::<BTreeSet<_>>();
+            (policy_revision, (present.len() != ObservedPolicyField::ALL.len()).then_some(present))
+        } else if row_revision_tracked {
+            let current: BTreeSet<_> = ObservedPolicyField::ALL
+                .into_iter()
+                .filter(|&field| policy_field_at_revision(&policy, policy_revision, &field_revs, field, effective_cas_revision))
+                .collect();
+            if ObservedPolicyField::LEGACY_WRITABLE.iter().all(|field| current.contains(field)) {
+                (Some(effective_cas_revision), Some(current))
+            } else {
+                (None, Some(newer_fields))
+            }
         } else {
             (None, Some(newer_fields))
         };
         let certified_starter_revision = if unverified_headerless_on_tracked { None } else { rolling_starter_revision };
         let certified_preferences_revision = if unverified_headerless_on_tracked { None } else { preferences_revision };
-        let effective_cas_revision = if effective_revision_tracked { effective_tracked_revision } else { effective_local_revision };
         return Ok(RoutingView {
             provider_id,
             router_id,
@@ -5243,6 +5307,25 @@ fn build_forecast(
 
 // ── Capability-Gated Typed Operations ───────────────────────────────────────
 
+fn operation_request_hash(input: &SubmitOperationIn) -> DResult<String> {
+    let cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
+    Ok(hash_operation_command(input, cmd_json))
+}
+
+fn hash_operation_command(input: &SubmitOperationIn, cmd_json: Value) -> String {
+    // A161: preserve the 5-key hash when no target router was specified.
+    let mut hash_obj = serde_json::Map::new();
+    hash_obj.insert("command".into(), cmd_json);
+    hash_obj.insert("target_account_id".into(), json!(input.target_account_id));
+    hash_obj.insert("target_host".into(), json!(input.target_host));
+    hash_obj.insert("target_user".into(), json!(input.target_user));
+    if let Some(target_router_id) = &input.target_router_id {
+        hash_obj.insert("target_router_id".into(), json!(target_router_id));
+    }
+    hash_obj.insert("expected_revision".into(), json!(input.expected_revision));
+    hash::sha256_hex(serde_json::to_vec(&Value::Object(hash_obj)).unwrap_or_default().as_slice())
+}
+
 fn legacy_request_hash(input: &SubmitOperationIn) -> Option<String> {
     // A161: pre-upgrade `ConfigureRollingStarter` serialized only the original 6 fields of
     // `RollingWindowStarterConfig` and omitted `target_router_id`. When an unchanged pre-upgrade
@@ -5280,17 +5363,7 @@ fn legacy_request_hash(input: &SubmitOperationIn) -> Option<String> {
             },
         },
     });
-    Some(hash::sha256_hex(
-        serde_json::to_vec(&json!({
-            "command": legacy_cmd,
-            "target_account_id": input.target_account_id,
-            "target_host": input.target_host,
-            "target_user": input.target_user,
-            "expected_revision": input.expected_revision,
-        }))
-        .unwrap_or_default()
-        .as_slice(),
-    ))
+    Some(hash_operation_command(input, legacy_cmd))
 }
 
 fn is_router_executed_kind(command_kind: &str) -> bool {
@@ -5306,6 +5379,10 @@ fn is_router_executed_kind(command_kind: &str) -> bool {
 }
 
 pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut input: SubmitOperationIn) -> DResult<ProviderOperation> {
+    let preserve_weekly_forecast_rescue = matches!(
+        &input.command,
+        ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) if policy.omit_weekly_forecast_rescue
+    );
     actor.require(OPERATOR)?;
     if input.idempotency_key.trim().is_empty() {
         return Err(invalid("missing_idempotency_key", "idempotency_key is required"));
@@ -5335,25 +5412,14 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
         return Err(invalid("invalid_routing_command", "use clear_lane_override to clear a lane"));
     }
 
-    let cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
-    // A161: preserve the pre-upgrade 5-key idempotency hash when `target_router_id` is omitted so
-    // identical retries across the upgrade match existing rows instead of conflicting.
-    let mut hash_obj = serde_json::Map::new();
-    hash_obj.insert("command".into(), cmd_json);
-    hash_obj.insert("target_account_id".into(), json!(input.target_account_id));
-    hash_obj.insert("target_host".into(), json!(input.target_host));
-    hash_obj.insert("target_user".into(), json!(input.target_user));
-    if let Some(ref target_router_id) = input.target_router_id {
-        hash_obj.insert("target_router_id".into(), json!(target_router_id));
-    }
-    hash_obj.insert("expected_revision".into(), json!(input.expected_revision));
-    let req_hash = hash::sha256_hex(serde_json::to_vec(&Value::Object(hash_obj)).unwrap_or_default().as_slice());
+    let req_hash = operation_request_hash(&input)?;
     let legacy_req_hash = legacy_request_hash(&input);
-    let matches_request_hash = |existing: &str| existing == req_hash || legacy_req_hash.as_deref() == Some(existing);
+    let matches_request_hash = |existing: &str| req_hash == existing || legacy_req_hash.as_deref() == Some(existing);
 
     // Idempotency check: same key + same payload returns existing intent; changed payload conflicts.
     if let Some((existing_id, existing_hash)) = sqlx::query_as::<_, (Uuid, String)>(
-        "select id, request_sha256 from model_operations where provider_id = $1 and idempotency_key = $2",
+        "select id, request_sha256
+         from model_operations where provider_id = $1 and idempotency_key = $2",
     )
     .bind(provider_id)
     .bind(&input.idempotency_key)
@@ -5377,20 +5443,22 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
     // also bind to the authoritative router under the shared topology lock so another proxy serving
     // the same family can never claim or execute them.
     let mut op_router_id: Option<String> = None;
+    let mut require_rescue_confirmation = false;
     if input.expected_revision.is_some() || input.target_router_id.is_some() || is_config_mutation {
         let lock = lock_router_config(&mut tx, provider_id).await?;
         let router_id = lock.router_id.clone();
         let current_rev = lock.shared_cas_rev;
         op_router_id = router_id.clone();
         // Recheck idempotency under the lock so concurrent identical retries return the original operation.
-        if let Some((existing_id, existing_hash)) = sqlx::query_as::<_, (Uuid, String)>(
-            "select id, request_sha256 from model_operations where provider_id = $1 and idempotency_key = $2",
+        let existing = sqlx::query_as::<_, (Uuid, String)>(
+            "select id, request_sha256
+             from model_operations where provider_id = $1 and idempotency_key = $2",
         )
         .bind(provider_id)
         .bind(&input.idempotency_key)
         .fetch_optional(&mut *tx)
-        .await?
-        {
+        .await?;
+        if let Some((existing_id, existing_hash)) = existing {
             tx.commit().await?;
             if !matches_request_hash(&existing_hash) {
                 return Err(conflict("idempotency_conflict", "idempotency_key already used with a different command payload"));
@@ -5421,21 +5489,45 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
             }
             // A120 + A131: guarded full-replacement writes require unmixed, verified provenance
             // for the half being replaced so partial/mixed/empty reads cannot silently write defaults.
-            let (target_policy_rev, target_starter_rev, target_rev_tracked, target_field_revs): (Option<i64>, Option<i64>, bool, Value) =
-                sqlx::query_as(
-                    "select policy_revision, rolling_starter_revision, revision_tracked, policy_field_revisions
+            let (target_policy_rev, target_starter_rev, target_rev_tracked, target_field_revs, target_policy): (
+                Option<i64>,
+                Option<i64>,
+                bool,
+                Value,
+                Value,
+            ) = sqlx::query_as(
+                "select policy_revision, rolling_starter_revision, revision_tracked, policy_field_revisions, policy
                  from provider_routing_state
                  where provider_id = $1",
-                )
-                .bind(provider_id)
-                .fetch_one(&mut *tx)
-                .await?;
+            )
+            .bind(provider_id)
+            .fetch_one(&mut *tx)
+            .await?;
             match &input.command {
-                ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { .. }) => {
+                ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) => {
                     let field_revs: BTreeMap<String, i64> = serde_json::from_value(target_field_revs).unwrap_or_default();
                     let has_unmerged_field_overrides = field_revs.values().any(|&f_rev| target_policy_rev.is_none_or(|pr| f_rev > pr));
-                    let ok = !has_unmerged_field_overrides
-                        && if target_rev_tracked { target_policy_rev == Some(expected) } else { target_policy_rev.is_some() };
+                    let full = !has_unmerged_field_overrides
+                        && (if target_rev_tracked { target_policy_rev == Some(expected) } else { target_policy_rev.is_some() })
+                        && target_policy.as_object().is_some_and(has_full_routing_policy_keys);
+                    let rescue_key = ObservedPolicyField::WeeklyForecastRescue.key();
+                    let unchanged_rescue = preserve_weekly_forecast_rescue
+                        || target_policy.get(rescue_key).map_or_else(
+                            || policy.weekly_forecast_rescue == Default::default(),
+                            |stored| *stored == json!(policy.weekly_forecast_rescue),
+                        );
+                    let legacy_revision = if target_rev_tracked {
+                        Some(expected)
+                    } else {
+                        target_policy_rev.filter(|_| !lock.revision_tracked && !has_unmerged_field_overrides)
+                    };
+                    let ok = full
+                        || (unchanged_rescue
+                            && legacy_revision.is_some_and(|revision| {
+                                ObservedPolicyField::LEGACY_WRITABLE
+                                    .iter()
+                                    .all(|&field| policy_field_at_revision(&target_policy, target_policy_rev, &field_revs, field, revision))
+                            }));
                     if !ok {
                         return Err(conflict(
                             "incomplete_routing_state",
@@ -5454,6 +5546,13 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
                 }
                 _ => {}
             }
+        }
+        if !preserve_weekly_forecast_rescue && let ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) = &input.command {
+            let verified_rescue = match input.expected_revision {
+                Some(expected) => authoritative_router_rescue(&mut tx, provider_id, &lock, expected).await?,
+                None => None,
+            };
+            require_rescue_confirmation = verified_rescue.is_none_or(|stored| stored != json!(policy.weekly_forecast_rescue));
         }
         if is_config_mutation {
             // A151: scope in-flight reservations by the operation's OWN stored `o.router_id` rather
@@ -5591,7 +5690,11 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
     let initial_status = if direct_dispatch { "dispatched" } else { "pending" };
     let initial_claimed_by = direct_dispatch.then_some("hub-direct");
     let initial_claimed_at = direct_dispatch.then(Utc::now);
-    let cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
+    let mut cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
+    if matches!(&input.command, ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { .. })) {
+        // Store submission-time intent separately from the command seen by collectors.
+        cmd_json["_require_rescue_confirmation"] = json!(require_rescue_confirmation);
+    }
     sqlx::query(
         "insert into model_operations
             (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command,
@@ -5603,7 +5706,7 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
     .bind(provider_id)
     .bind(actor.name())
     .bind(&input.idempotency_key)
-    .bind(&req_hash)
+    .bind(req_hash)
     .bind(command_kind)
     .bind(&cmd_json)
     .bind(&input.target_account_id)
@@ -5648,6 +5751,7 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
             target_user: input.target_user.clone(),
             target_router_id: op_router_id.clone(),
             expected_revision: input.expected_revision,
+            require_rescue_confirmation,
         };
         let facets = provider.facets();
         let dispatch_result = match &input.command {
@@ -6629,6 +6733,37 @@ async fn record_requested_override(
     Ok(())
 }
 
+async fn authoritative_router_rescue(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: &str,
+    lock: &RouterLockInfo,
+    expected: i64,
+) -> DResult<Option<Value>> {
+    let key = ObservedPolicyField::WeeklyForecastRescue.key();
+    let invalidations = load_router_policy_invalidations(tx, provider_id, lock.router_id.as_deref()).await?;
+    Ok(sqlx::query_scalar(
+        "select policy -> $3::text
+         from provider_routing_state
+         cross join lateral (select greatest(policy_revision, (policy_field_revisions ->> $3::text)::bigint) as revision) evidence
+         where (provider_id = $1 or ($2::text is not null and router_id = $2))
+           and policy ? $3
+           and (not $4 or (revision_tracked and evidence.revision is not null))
+           and evidence.revision = $6
+           and (greatest(policy_invalidated_revision, $5::bigint) is null
+                or evidence.revision > greatest(policy_invalidated_revision, $5))
+         order by evidence.revision desc nulls last, updated_at desc, provider_id
+         limit 1",
+    )
+    .bind(provider_id)
+    .bind(lock.router_id.as_deref())
+    .bind(key)
+    .bind(lock.revision_tracked)
+    .bind(invalidations.get(key).copied())
+    .bind(expected)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 struct AuthoritativeRouterSnapshot {
     policy: Value,
     starter: Value,
@@ -6661,6 +6796,7 @@ async fn authoritative_router_snapshot(
          from provider_routing_state
          where (provider_id = $1 or ($2::text is not null and router_id = $2))
            and policy_revision is not null
+           and policy ?& $5::text[]
            and ($4::bigint is null or policy_revision > $4)
            and not exists (
                select 1 from jsonb_each_text(policy_field_revisions) kv
@@ -6673,6 +6809,7 @@ async fn authoritative_router_snapshot(
     .bind(router_id)
     .bind(shared_rev)
     .bind(max_inv)
+    .bind(ObservedPolicyField::ALL.map(ObservedPolicyField::key).as_slice())
     .fetch_optional(&mut **tx)
     .await?;
     let starter_row: Option<(Value, i64)> = sqlx::query_as(
@@ -6697,6 +6834,51 @@ async fn authoritative_router_snapshot(
         None => (json!(RollingWindowStarterConfig::default()), false),
     };
     Ok(AuthoritativeRouterSnapshot { policy, starter, policy_at_shared_rev, starter_at_shared_rev })
+}
+
+async fn carry_legacy_policy_after_starter(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    provider_id: &str,
+    lock: &RouterLockInfo,
+    new_rev: i64,
+) -> DResult<()> {
+    let rows: Vec<(Value, Option<i64>, Value)> = sqlx::query_as(
+        "select policy, policy_revision, policy_field_revisions
+         from provider_routing_state
+         where (provider_id = $1 or ($2::text is not null and router_id = $2))
+           and revision_tracked and (policy_invalidated_revision is null or policy_invalidated_revision < $3)
+           and policy ?& $4::text[]
+         order by updated_at desc, provider_id",
+    )
+    .bind(provider_id)
+    .bind(lock.router_id.as_deref())
+    .bind(lock.shared_rev)
+    .bind(ObservedPolicyField::LEGACY_WRITABLE.map(ObservedPolicyField::key).as_slice())
+    .fetch_all(&mut **tx)
+    .await?;
+    let invalidations = load_router_policy_invalidations(tx, provider_id, lock.router_id.as_deref()).await?;
+    let fields = BTreeSet::from(ObservedPolicyField::LEGACY_WRITABLE);
+    for (policy, revision, field_revisions) in rows {
+        let field_revisions = serde_json::from_value(field_revisions).unwrap_or_default();
+        if fields.iter().all(|&field| {
+            invalidations.get(field.key()).is_none_or(|&floor| floor < lock.shared_rev)
+                && policy_field_at_revision(&policy, revision, &field_revisions, field, lock.shared_rev)
+        }) {
+            return apply_partial_policy_fields(
+                tx,
+                provider_id,
+                lock.router_id.as_deref(),
+                true,
+                Some(new_rev),
+                None,
+                true,
+                &fields,
+                &policy,
+            )
+            .await;
+        }
+    }
+    Ok(())
 }
 
 enum ReceiptHalf {
@@ -6801,7 +6983,7 @@ fn receipt_observed_policy_fields(receipt: Option<&Value>) -> ReceiptPolicyMask 
 /// - Invalid `observed_policy_fields` mask -> `Invalid` (blocks all writable-policy mutations).
 /// - Present `"policy"` object -> requires raw wire key presence BEFORE defaulting:
 ///   - With valid mask: every named field must exist in raw JSON; returns `Partial(mask, decoded)`.
-///   - Without mask: all 8 writable keys -> `Full(decoded)`, subset -> `Partial(present, decoded)`.
+///   - Without mask: all writable keys -> `Full(decoded)`, subset -> `Partial(present, decoded)`.
 /// - Absent `"policy"` with valid mask -> command fallback ONLY on `SetRoutePolicy` when
 ///   `applied: true` AND opposite starter half is absent.
 fn parse_receipt_policy_evidence(receipt: Option<&Value>, command: &ProviderCommand, rec_starter_is_absent: bool) -> ReceiptPolicyEvidence {
@@ -6831,7 +7013,7 @@ fn parse_receipt_policy_evidence(receipt: Option<&Value>, command: &ProviderComm
                 }
             }
             ReceiptPolicyMask::Absent => {
-                if ObservedPolicyField::ALL.iter().all(|f| obj.contains_key(f.key())) {
+                if has_full_routing_policy_keys(obj) {
                     ReceiptPolicyEvidence::Full(decoded)
                 } else {
                     ReceiptPolicyEvidence::Partial(present, decoded)
@@ -6847,12 +7029,24 @@ fn parse_receipt_policy_evidence(receipt: Option<&Value>, command: &ProviderComm
         ReceiptPolicyMask::Valid(fields) => match command {
             // A136: command fallback requires BOTH documented legacy ack AND absence of opposite half.
             ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) if legacy_ack && rec_starter_is_absent => {
+                let mut fields = fields;
+                if policy.omit_weekly_forecast_rescue {
+                    fields.remove(&ObservedPolicyField::WeeklyForecastRescue);
+                }
                 ReceiptPolicyEvidence::Partial(fields, json!(policy.writable()))
             }
             _ => ReceiptPolicyEvidence::Invalid,
         },
         ReceiptPolicyMask::Invalid => ReceiptPolicyEvidence::Invalid,
     }
+}
+
+fn legacy_policy_ack(policy: &RoutingPolicy) -> Value {
+    let mut policy = json!(policy.writable());
+    if let Some(obj) = policy.as_object_mut() {
+        obj.remove(ObservedPolicyField::WeeklyForecastRescue.key());
+    }
+    policy
 }
 
 // R52.3 + R53.2 + R53.3: enforce prune floors and router-wide prune tombstones identically on
@@ -6980,6 +7174,12 @@ fn merge_full_policy_preserving_runtime_and_newer_fields(
 ) -> (Value, BTreeMap<String, i64>) {
     let existing_obj = existing_policy.as_object();
     let mut merged = incoming_policy.as_object().cloned().unwrap_or_default();
+    let rescue_key = ObservedPolicyField::WeeklyForecastRescue.key();
+    if !merged.contains_key(rescue_key)
+        && let Some(previous) = existing_policy.get(rescue_key)
+    {
+        merged.insert(rescue_key.into(), previous.clone());
+    }
     for k in [
         "requested_preferred_account_id",
         "requested_preferred_by_lane",
@@ -7008,9 +7208,20 @@ fn merge_full_policy_preserving_runtime_and_newer_fields(
                 merged.insert(key.into(), v);
             }
         }
+        let rescue_unobserved = incoming_policy.get(rescue_key).is_none();
         next_field_revs.retain(|k, f_rev| {
-            *f_rev > rev || (preserve_pref_from_floor && (k == PREF_MIN_REV_KEY || k == ObservedPolicyField::PreferredAccountId.key()))
+            *f_rev > rev
+                || (preserve_pref_from_floor && (k == PREF_MIN_REV_KEY || k == ObservedPolicyField::PreferredAccountId.key()))
+                || (rescue_unobserved && k == rescue_key)
         });
+        if rescue_unobserved {
+            for field in ObservedPolicyField::LEGACY_WRITABLE {
+                if field != ObservedPolicyField::PreferredAccountId || !preserve_pref_from_floor {
+                    let entry = next_field_revs.entry(field.key().into()).or_insert(rev);
+                    *entry = (*entry).max(rev);
+                }
+            }
+        }
     } else if preserve_pref_from_floor {
         let key = ObservedPolicyField::PreferredAccountId.key();
         let v = existing_obj.and_then(|o| o.get(key)).cloned().unwrap_or(Value::Null);
@@ -7044,9 +7255,9 @@ async fn store_target_policy_half(
     let pref_min_rev_blocks = receipt_pref_blocked_by_prune_floor(tx, provider_id, router_id, &field_revs, policy, Some(new_rev)).await?;
     let (merged, mut next_field_revs) =
         merge_full_policy_preserving_runtime_and_newer_fields(&existing_policy, &field_revs, policy, Some(new_rev), pref_min_rev_blocks);
-    let stored_policy_rev = if pref_min_rev_blocks {
+    let stored_policy_rev = if pref_min_rev_blocks || !policy.as_object().is_some_and(has_full_routing_policy_keys) {
         for field in ObservedPolicyField::ALL {
-            if field != ObservedPolicyField::PreferredAccountId {
+            if field != ObservedPolicyField::PreferredAccountId && policy.get(field.key()).is_some() {
                 let key = field.key();
                 let entry = next_field_revs.entry(key.into()).or_insert(new_rev);
                 *entry = (*entry).max(new_rev);
@@ -7257,10 +7468,11 @@ async fn apply_complete_router_snapshot(
         } else {
             (existing_policy, field_revs)
         };
-        let certify_policy = need_policy && !pref_min_rev_blocks;
+        let certify_policy =
+            need_policy && !pref_min_rev_blocks && snapshot_policy.is_some_and(|p| p.as_object().is_some_and(has_full_routing_policy_keys));
         if need_policy && pref_min_rev_blocks {
             for field in ObservedPolicyField::ALL {
-                if field != ObservedPolicyField::PreferredAccountId {
+                if field != ObservedPolicyField::PreferredAccountId && snapshot_policy.is_some_and(|p| p.get(field.key()).is_some()) {
                     let key = field.key();
                     let entry = next_field_revs.entry(key.into()).or_insert(new_rev);
                     *entry = (*entry).max(new_rev);
@@ -7721,7 +7933,7 @@ async fn apply_unified_config_receipt(
                             .fetch_one(&mut **tx)
                             .await?;
                     let field_revs: BTreeMap<String, i64> = serde_json::from_value(field_revs_val).unwrap_or_default();
-                    let writable_json = json!(policy.writable());
+                    let writable_json = legacy_policy_ack(policy);
                     let pref_blocked =
                         receipt_pref_blocked_by_prune_floor(tx, provider_id, lock.router_id.as_deref(), &field_revs, &writable_json, None)
                             .await?;
@@ -8101,6 +8313,16 @@ async fn apply_unified_config_receipt(
                 store_target_starter_half(tx, provider_id, new_rev, starter).await?;
             }
             if expected_revision == Some(lock.shared_rev) && lock.shared_rev.checked_add(1) == Some(new_rev) {
+                if is_policy_cmd
+                    && rec_starter.is_absent()
+                    && fields.len() == ObservedPolicyField::LEGACY_WRITABLE.len()
+                    && ObservedPolicyField::LEGACY_WRITABLE.iter().all(|field| fields.contains(field))
+                {
+                    let auth = authoritative_router_snapshot(tx, provider_id, lock.router_id.as_deref(), lock.shared_rev).await?;
+                    if auth.starter_at_shared_rev {
+                        store_target_starter_half(tx, provider_id, new_rev, &auth.starter).await?;
+                    }
+                }
                 sqlx::query(
                     "update provider_routing_state
                      set revision = greatest(revision, $2), revision_tracked = true, updated_at = now()
@@ -8125,7 +8347,7 @@ async fn apply_unified_config_receipt(
         (ReceiptPolicyEvidence::Absent, ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }))
             if legacy_ack && rec_starter.is_absent() =>
         {
-            Some(json!(policy.writable()))
+            Some(legacy_policy_ack(policy))
         }
         _ => None,
     };
@@ -8238,6 +8460,14 @@ async fn apply_unified_config_receipt(
         // `shared_rev`) must persist that proven policy across the router without manufacturing a starter.
         apply_complete_router_snapshot(tx, provider_id, lock.router_id.as_deref(), new_rev, Some(policy), direct_starter.as_ref()).await?;
     } else {
+        if is_starter_cmd
+            && rec_policy.is_absent()
+            && effective_policy.is_none()
+            && expected_revision == Some(lock.shared_rev)
+            && lock.shared_rev.checked_add(1) == Some(new_rev)
+        {
+            carry_legacy_policy_after_starter(tx, provider_id, lock, new_rev).await?;
+        }
         // Store each directly supplied verified half independently on target at its actual revision.
         if let Some(policy) = direct_policy.as_ref() {
             store_target_policy_half(tx, provider_id, lock.router_id.as_deref(), new_rev, policy).await?;
@@ -9895,15 +10125,36 @@ pub async fn report_operation_receipt(hub: &Hub, actor: &Actor, op_id: Uuid, inp
         tx.commit().await?;
         return get_operation(hub, actor, op_id).await;
     }
+    let rescue_confirmation = command_json.get("_require_rescue_confirmation").and_then(Value::as_bool);
     let command: ProviderCommand = crate::decode_one(command_json)?;
     let safe_receipt = input.receipt.map(|r| capture::redact_json(&r).0);
-    let safe_err = input.error.map(|e| capture::redact_text(&e).0);
+    let mut safe_err = input.error.map(|e| capture::redact_text(&e).0);
     // A169 + A311: for router-executed operations, ONLY apply current-router hub projections when
     // the operation's stored execution binding matches the provider's current authoritative router.
     // Late old-router receipts (after a router move) still undergo historical receipt validation
     // (A311) before recording their historical outcome without mutating the current router.
     let apply_projections = !is_router_executed_kind(command.kind_name()) || current_router_id.as_deref() == op_router_id.as_deref();
-    if input.status == OperationStatus::Succeeded {
+    let mut status = input.status;
+    if status == OperationStatus::Succeeded
+        && let ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }) = &command
+        && rescue_confirmation.unwrap_or_else(|| !policy.omit_weekly_forecast_rescue && policy.weekly_forecast_rescue != Default::default())
+    {
+        // Only a resolvable wire echo can confirm rescue, not the legacy applied-command fallback.
+        let field = ObservedPolicyField::WeeklyForecastRescue;
+        let echoed = !receipt_unresolvable_policy_fields(safe_receipt.as_ref()).contains(&field)
+            && match parse_receipt_policy_evidence(safe_receipt.as_ref(), &command, false) {
+                ReceiptPolicyEvidence::Full(body) => body.get(field.key()) == Some(&json!(policy.weekly_forecast_rescue)),
+                ReceiptPolicyEvidence::Partial(fields, body) if fields.contains(&field) => {
+                    body.get(field.key()) == Some(&json!(policy.weekly_forecast_rescue))
+                }
+                _ => false,
+            };
+        if !echoed {
+            status = OperationStatus::Ambiguous;
+            safe_err = Some("receipt did not confirm the requested weekly forecast rescue policy".into());
+        }
+    }
+    if status == OperationStatus::Succeeded {
         if apply_projections {
             apply_hub_side_effects(
                 &mut tx,
@@ -9938,7 +10189,7 @@ pub async fn report_operation_receipt(hub: &Hub, actor: &Actor, op_id: Uuid, inp
             }
         }
     }
-    update_operation_state(&mut *tx, op_id, input.status, safe_receipt, safe_err).await?;
+    update_operation_state(&mut *tx, op_id, status, safe_receipt, safe_err).await?;
     tx.commit().await?;
     get_operation(hub, actor, op_id).await
 }
@@ -10330,6 +10581,371 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rescue_policy_batch() -> ObservationBatch {
+        let mut policy = RoutingPolicy { strategy: RouteStrategy::TierAscending, ..RoutingPolicy::default() };
+        policy.weekly_forecast_rescue.enabled = true;
+        serde_json::from_value(json!({
+            "provider_id": "antigravity", "provider_label": "Forecast test proxy", "provider_family": "antigravity",
+            "source_host": "fixture-proxy", "source_user": "fixture-user", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": Utc::now(), "account_inventory_complete": true, "accounts": [],
+            "capabilities": ["set_route_policy", "configure_rolling_starter"],
+            "routing_status": {
+                "provider_id": "antigravity", "router_id": "forecast-router", "revision": 1, "provenance_version": 1,
+                "clients": [], "lockouts": [], "recent_logs": [], "rolling_starter": RollingWindowStarterConfig::default(), "policy": policy,
+            },
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn weekly_forecast_skips_invalidated_policy_and_router_handoff() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let hub = &test_hub(db, Default::default());
+        let actor = internal_operator("weekly-forecast-test");
+        let provider = "antigravity";
+        let mut batch = rescue_policy_batch();
+        assert!(ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap().routing_forecast.is_some());
+        for field in [ObservedPolicyField::Strategy, ObservedPolicyField::WeeklyForecastRescue] {
+            batch.collected_at += chrono::Duration::milliseconds(1);
+            let routing = batch.routing_status.as_mut().unwrap();
+            routing.revision += 1;
+            routing.unresolvable_policy_fields = BTreeSet::from([field]);
+            assert!(
+                ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap().routing_forecast.is_none(),
+                "{field:?}"
+            );
+        }
+
+        batch.collected_at += chrono::Duration::milliseconds(1);
+        batch.replace_router_owner = true;
+        let routing = batch.routing_status.as_mut().unwrap();
+        routing.router_id = Some("new-router".into());
+        routing.unresolvable_policy_fields.clear();
+        assert!(ingest_pushed_observations(hub, &actor, provider, batch).await.unwrap().routing_forecast.is_some());
+        let policy = get_routing(hub, &actor, provider).await.unwrap().policy.weekly_forecast_rescue;
+        assert!(weekly_forecast::snapshot(&hub.db, Utc::now(), &policy, Some("forecast-router")).await.unwrap().is_none());
+        assert!(weekly_forecast::snapshot(&hub.db, Utc::now(), &policy, Some("new-router")).await.unwrap().is_some());
+
+        hub.db.close().await;
+        sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn weekly_rescue_omission_replays_pre_upgrade_hash_without_backfilling() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let hub = &test_hub(db, Default::default());
+        let actor = internal_operator("legacy-routing-test");
+        let sibling = "lagging-sibling";
+        let mut batch = rescue_policy_batch();
+        let mut legacy_batch = batch.clone();
+        legacy_batch.provider_id = sibling.into();
+        let routing = legacy_batch.routing_status.as_mut().unwrap();
+        routing.provider_id = sibling.into();
+        routing.observed_policy_fields = Some(BTreeSet::from(ObservedPolicyField::LEGACY_WRITABLE));
+        ingest_pushed_observations(hub, &actor, sibling, legacy_batch).await.unwrap();
+
+        let mut policy = json!(RoutingPolicy::default().writable());
+        let explicit = policy.clone();
+        policy.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+        let command = |policy| json!({"facet": "routing", "payload": {"op": "set_route_policy", "policy": policy}});
+        let request = |key, policy| json!({"idempotency_key": key, "command": command(policy)});
+        let submit = |key, policy| submit_operation(hub, &actor, sibling, serde_json::from_value(request(key, policy)).unwrap());
+
+        let historical = submit("historical", explicit.clone()).await.unwrap();
+        let old_command = command(policy.clone());
+        let historical_hash = hash::sha256_hex(
+            &serde_json::to_vec(&json!({
+                "command": old_command, "target_account_id": null, "target_host": null, "target_user": null, "expected_revision": null,
+            }))
+            .unwrap(),
+        );
+        sqlx::query("update model_operations set command = $2, request_sha256 = $3, status = 'succeeded' where id = $1")
+            .bind(historical.id)
+            .bind(old_command)
+            .bind(historical_hash)
+            .execute(&hub.db)
+            .await
+            .unwrap();
+
+        batch.collected_at += chrono::Duration::milliseconds(1);
+        batch.routing_status.as_mut().unwrap().revision = 2;
+        ingest_pushed_observations(hub, &actor, "antigravity", batch).await.unwrap();
+        assert_eq!(submit("historical", policy.clone()).await.unwrap().id, historical.id);
+        assert!(matches!(submit("historical", explicit.clone()).await, Err(DomainError::Conflict { code: "idempotency_conflict", .. })));
+        let mut changed = explicit;
+        changed["weekly_forecast_rescue"]["enabled"] = json!(true);
+        assert!(matches!(submit("historical", changed).await, Err(DomainError::Conflict { code: "idempotency_conflict", .. })));
+
+        let preserved = submit("legacy", policy).await.unwrap();
+        assert!(json!(preserved.command).pointer("/payload/policy/weekly_forecast_rescue").is_none());
+
+        hub.db.close().await;
+        sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unguarded_routing_policy_disable_requires_rescue_confirmation() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+        use crate::ports::{ModelProvider, PortError, PortResult, ProviderDispatch, ProviderFacets, ProviderIntent, ProviderOps};
+
+        struct LegacyPolicyProxy(ProviderDescriptor);
+        #[async_trait::async_trait]
+        impl ProviderOps<RoutingCommand> for LegacyPolicyProxy {
+            fn supported(&self) -> BTreeSet<ProviderCapability> {
+                self.0.capabilities.clone()
+            }
+
+            async fn submit(&self, intent: &ProviderIntent, command: &RoutingCommand) -> PortResult<ProviderDispatch> {
+                if intent.require_rescue_confirmation {
+                    return Err(PortError::Ambiguous("legacy proxy did not confirm rescue".into()));
+                }
+                let RoutingCommand::SetRoutePolicy { policy } = command else { unreachable!() };
+                Ok(ProviderDispatch::Completed { receipt: json!({"revision": 2, "policy": legacy_policy_ack(policy)}) })
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for LegacyPolicyProxy {
+            fn descriptor(&self) -> ProviderDescriptor {
+                self.0.clone()
+            }
+
+            fn facets(&self) -> ProviderFacets<'_> {
+                ProviderFacets { routing: Some(self), ..ProviderFacets::observation_only(self.0.evidence_kinds.clone()) }
+            }
+        }
+
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let mut hub = test_hub(db, Default::default());
+        let actor = internal_operator("legacy-routing-test");
+        let provider = "antigravity";
+        ingest_pushed_observations(&hub, &actor, provider, rescue_policy_batch()).await.unwrap();
+        let descriptor = load_descriptor(&hub, provider).await.unwrap();
+        hub.providers = std::sync::Arc::new(BTreeMap::from([(
+            provider.to_owned(),
+            std::sync::Arc::new(LegacyPolicyProxy(descriptor)) as std::sync::Arc<dyn ModelProvider>,
+        )]));
+        let input = SubmitOperationIn {
+            idempotency_key: "disable".into(),
+            expected_revision: None,
+            target_account_id: None,
+            target_host: None,
+            target_user: None,
+            target_router_id: None,
+            command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy: RoutingPolicy::default().writable() }),
+        };
+        let op = submit_operation(&hub, &actor, provider, input).await.unwrap();
+        assert_eq!(op.status, OperationStatus::Ambiguous);
+        assert!(get_routing(&hub, &actor, provider).await.unwrap().policy.weekly_forecast_rescue.enabled);
+
+        hub.db.close().await;
+        sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_disabled_rescue_requires_confirmation_on_guarded_disable() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let hub = &test_hub(db, Default::default());
+        let actor = internal_operator("legacy-routing-test");
+        let provider = "antigravity";
+        let mut batch = rescue_policy_batch();
+        let routing = batch.routing_status.as_mut().unwrap();
+        routing.revision = 7;
+        routing.policy.weekly_forecast_rescue = Default::default();
+        ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+
+        batch.collected_at += chrono::Duration::milliseconds(1);
+        let routing = batch.routing_status.as_mut().unwrap();
+        routing.revision = 8;
+        routing.policy.weekly_forecast_rescue.enabled = true;
+        let fields = ObservedPolicyField::LEGACY_WRITABLE;
+        routing.observed_policy_fields = Some(BTreeSet::from(fields));
+        let mut policy = routing.policy.writable();
+        policy.weekly_forecast_rescue = Default::default();
+        ingest_pushed_observations(hub, &actor, provider, batch).await.unwrap();
+        let legacy = get_routing(hub, &actor, provider).await.unwrap();
+        assert_eq!(legacy.revision, 8);
+        assert!(!legacy.policy.weekly_forecast_rescue.enabled, "Hub only knows the revision 7 value");
+        assert!(!legacy.policy_verified_for(&[ObservedPolicyField::WeeklyForecastRescue]));
+
+        let echoed_policy = legacy_policy_ack(&policy);
+        let op = submit_operation(
+            hub,
+            &actor,
+            provider,
+            SubmitOperationIn {
+                idempotency_key: "disable".into(),
+                expected_revision: Some(8),
+                target_account_id: None,
+                target_host: None,
+                target_user: None,
+                target_router_id: Some("forecast-router".into()),
+                command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }),
+            },
+        )
+        .await
+        .unwrap();
+        let required: bool =
+            sqlx::query_scalar("select (command->>'_require_rescue_confirmation')::boolean from model_operations where id = $1")
+                .bind(op.id)
+                .fetch_one(&hub.db)
+                .await
+                .unwrap();
+        assert!(required);
+        let settled = report_operation_receipt(
+            hub,
+            &actor,
+            op.id,
+            OperationReceiptIn {
+                status: OperationStatus::Succeeded,
+                receipt: Some(json!({"applied": true, "revision": 9, "policy": echoed_policy, "observed_policy_fields": fields})),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.status, OperationStatus::Ambiguous);
+        assert!(settled.error.unwrap().contains("did not confirm the requested weekly forecast rescue policy"));
+        assert_eq!(get_routing(hub, &actor, provider).await.unwrap().revision, 8);
+
+        hub.db.close().await;
+        sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_routing_policy_is_editable_without_certifying_or_erasing_rescue() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+        let Some((db, admin, database)) = test_database().await else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let hub = &test_hub(db, Default::default());
+        let actor = internal_operator("legacy-routing-test");
+        let provider = "antigravity";
+        let router = "forecast-router";
+        let mut batch = rescue_policy_batch();
+        ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+        sqlx::query("update provider_routing_state set policy = policy - 'weekly_forecast_rescue' where provider_id = $1")
+            .bind(provider)
+            .execute(&hub.db)
+            .await
+            .unwrap();
+        let legacy_fields = BTreeSet::from(ObservedPolicyField::LEGACY_WRITABLE);
+        let pre_upgrade = get_routing(hub, &actor, provider).await.unwrap();
+        assert_eq!(pre_upgrade.observed_policy_fields.as_ref(), Some(&legacy_fields));
+        assert!(!pre_upgrade.policy_verified());
+        assert!(pre_upgrade.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE));
+        let mut tx = hub.db.begin().await.unwrap();
+        assert!(!authoritative_router_snapshot(&mut tx, provider, Some(router), 1).await.unwrap().policy_at_shared_rev);
+        tx.rollback().await.unwrap();
+
+        batch.collected_at += chrono::Duration::milliseconds(1);
+        batch.routing_status.as_mut().unwrap().revision = 2;
+        ingest_pushed_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+        batch.collected_at += chrono::Duration::milliseconds(1);
+        let routing = batch.routing_status.as_mut().unwrap();
+        routing.revision = 3;
+        routing.policy.weekly_forecast_rescue = Default::default();
+        routing.observed_policy_fields = Some(legacy_fields.clone());
+        ingest_pushed_observations(hub, &actor, provider, batch).await.unwrap();
+        let legacy = get_routing(hub, &actor, provider).await.unwrap();
+        assert_eq!(legacy.observed_policy_fields.as_ref(), Some(&legacy_fields));
+        assert!(!legacy.policy_verified());
+        assert!(legacy.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE));
+        assert!(legacy.policy.weekly_forecast_rescue.enabled);
+
+        let mut policy = legacy.policy.writable();
+        policy.strategy = RouteStrategy::FillFirst;
+        let input = |policy| SubmitOperationIn {
+            idempotency_key: Uuid::new_v4().to_string(),
+            expected_revision: Some(3),
+            target_account_id: None,
+            target_host: None,
+            target_user: None,
+            target_router_id: Some(router.into()),
+            command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy { policy }),
+        };
+        let mut unsafe_edit = policy.clone();
+        unsafe_edit.weekly_forecast_rescue.enabled = false;
+        assert!(matches!(
+            submit_operation(hub, &actor, provider, input(unsafe_edit)).await,
+            Err(DomainError::Conflict { code: "incomplete_routing_state", .. })
+        ));
+        policy.omit_weekly_forecast_rescue = true;
+        let op = submit_operation(hub, &actor, provider, input(policy.clone())).await.unwrap();
+        let mut echoed_policy = json!(policy);
+        echoed_policy.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+        report_operation_receipt(
+            hub,
+            &actor,
+            op.id,
+            OperationReceiptIn {
+                status: OperationStatus::Succeeded,
+                receipt: Some(json!({"applied": true, "revision": 4, "policy": echoed_policy, "observed_policy_fields": legacy_fields})),
+                error: None,
+            },
+        )
+        .await
+        .unwrap();
+        let saved = get_routing(hub, &actor, provider).await.unwrap();
+        assert_eq!(saved.policy.strategy, RouteStrategy::FillFirst);
+        assert!(saved.policy.weekly_forecast_rescue.enabled);
+        assert_eq!(saved.observed_policy_fields.as_ref(), Some(&legacy_fields));
+        assert!(!saved.policy_verified());
+        assert!(saved.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE));
+        assert!(saved.rolling_starter_verified());
+        assert_eq!(saved.rolling_starter_revision, Some(4));
+
+        let config = RollingWindowStarterConfig::default();
+        let mut revision = 4;
+        for command in [QuotaCommand::ConfigureRollingStarter { config: config.clone() }, QuotaCommand::ResetRollingStarter] {
+            let starter = submit_operation(
+                hub,
+                &actor,
+                provider,
+                SubmitOperationIn {
+                    command: ProviderCommand::Quota(command),
+                    ..SubmitOperationIn { expected_revision: Some(revision), ..input(policy.clone()) }
+                },
+            )
+            .await
+            .unwrap();
+            revision += 1;
+            report_operation_receipt(
+                hub,
+                &actor,
+                starter.id,
+                OperationReceiptIn {
+                    status: OperationStatus::Succeeded,
+                    receipt: Some(json!({"applied": true, "revision": revision, "rolling_starter": config})),
+                    error: None,
+                },
+            )
+            .await
+            .unwrap();
+            let saved = get_routing(hub, &actor, provider).await.unwrap();
+            assert_eq!(saved.policy_revision, Some(revision));
+            assert_eq!(saved.observed_policy_fields.as_ref(), Some(&legacy_fields));
+            assert!(saved.policy.weekly_forecast_rescue.enabled);
+        }
+
+        hub.db.close().await;
+        sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
+    }
 
     #[tokio::test]
     async fn routing_last_use_survives_inventory_pruning_until_a_newer_request() {

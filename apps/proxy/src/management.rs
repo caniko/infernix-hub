@@ -286,6 +286,9 @@ pub(crate) fn update_policy(pool: &mut Pool, policy: RoutingPolicy) -> Result<()
     if let Some(id) = policy.preferred_account_id.as_deref() {
         pool.find(id).filter(|a| !a.disabled).ok_or_else(missing)?;
     }
+    if !policy.weekly_forecast_rescue.is_valid() {
+        return Err(bad("invalid weekly forecast rescue policy"));
+    }
     crate::config::validate_policy(&policy).map_err(|_| bad("routing timeout outside supported range"))?;
     pool.set_policy(Some(policy)).map_err(|_| disk())?;
     Ok(())
@@ -301,12 +304,16 @@ async fn set_policy(State(proxy): State<Arc<Proxy>>, headers: HeaderMap, Json(mu
     if let Some(value) = raw.get_mut("strategy") {
         *value = json!(parse_strategy(value)?);
     }
-    let value = serde_json::from_value(raw).map_err(|_| bad("invalid routing policy"))?;
+    let preserve_rescue = raw.get("weekly_forecast_rescue").is_none();
+    let mut value: RoutingPolicy = serde_json::from_value(raw).map_err(|_| bad("invalid routing policy"))?;
     let mut state = proxy.state.write().await;
     if let Some(expected) = expected
         && state.pool.config_revision != expected
     {
         return Err(Failure(StatusCode::CONFLICT, "stale routing configuration revision"));
+    }
+    if preserve_rescue {
+        value.weekly_forecast_rescue = state.pool.policy.weekly_forecast_rescue.clone();
     }
     update_policy(&mut state.pool, value)?;
     proxy.notify_hub_sync();
@@ -325,6 +332,7 @@ async fn routing_snapshot(State(proxy): State<Arc<Proxy>>) -> Result<Response, F
             "revision": rev,
             "policy": state.pool.policy,
             "rolling_starter": state.pool.rolling_starter,
+            "weekly_forecast_rescue": state.pool.weekly_rescue_status(Utc::now()),
         }),
         rev,
     )

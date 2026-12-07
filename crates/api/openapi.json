@@ -921,7 +921,8 @@
           "accounts_upserted": {"type": "integer", "minimum": 0},
           "samples_inserted": {"type": "integer", "minimum": 0},
           "grants_upserted": {"type": "integer", "minimum": 0},
-          "recorded_at": {"type": "string", "format": "date-time"}
+          "recorded_at": {"type": "string", "format": "date-time"},
+          "routing_forecast": {"$ref": "#/components/schemas/RoutingForecastSnapshot"}
         }
       },
       "ObservationBatch": {
@@ -951,7 +952,7 @@
           "proxy_logs": {"type": "array", "items": {"$ref": "#/components/schemas/ProxyLogEntry"}}
         }
       },
-      "ObservedPolicyField": {"type": "string", "enum": ["strategy", "session_affinity_secs", "api_key_order", "preferred_account_id", "failover_cooldown_secs", "switch_on_server_error", "near_reset_wait_secs", "first_byte_timeout_secs"]},
+      "ObservedPolicyField": {"type": "string", "enum": ["strategy", "session_affinity_secs", "api_key_order", "preferred_account_id", "failover_cooldown_secs", "switch_on_server_error", "near_reset_wait_secs", "first_byte_timeout_secs", "weekly_forecast_rescue"]},
       "OperationReceiptIn": {
         "type": "object",
         "required": ["status"],
@@ -1420,6 +1421,37 @@
         }
       },
       "RouteStrategy": {"type": "string", "enum": ["tier_ascending", "capacity_balanced", "soonest_reset", "fill_first", "round_robin", "weighted_round_robin"]},
+      "BucketDemandForecast": {
+        "type": "object",
+        "required": ["bucket", "demand_pro_pp_per_hour", "elapsed_seconds", "latest_observed_at"],
+        "properties": {
+          "bucket": {"type": "string"},
+          "demand_pro_pp_per_hour": {"type": "number"},
+          "elapsed_seconds": {"type": "integer"},
+          "latest_observed_at": {"type": ["string", "null"], "format": "date-time"}
+        }
+      },
+      "RoutingForecastSnapshot": {
+        "type": "object",
+        "required": ["provider_id", "lookback_hours", "computed_at", "expires_at", "buckets"],
+        "properties": {
+          "provider_id": {"type": "string"},
+          "lookback_hours": {"type": "integer", "enum": [24]},
+          "computed_at": {"type": "string", "format": "date-time"},
+          "expires_at": {"type": "string", "format": "date-time"},
+          "buckets": {"type": "array", "items": {"$ref": "#/components/schemas/BucketDemandForecast"}}
+        }
+      },
+      "WeeklyForecastRescuePolicy": {
+        "type": "object",
+        "properties": {
+          "enabled": {"type": "boolean", "default": false},
+          "enter_pressure": {"type": "number", "default": 0.75},
+          "exit_pressure": {"type": "number", "default": 0.55},
+          "min_coverage_secs": {"type": "integer", "minimum": 0, "default": 3600},
+          "snapshot_ttl_secs": {"type": "integer", "minimum": 0, "default": 900}
+        }
+      },
       "RoutingPolicy": {
         "type": "object",
         "properties": {
@@ -1437,7 +1469,8 @@
           "failover_cooldown_secs": {"type": "integer", "minimum": 0},
           "switch_on_server_error": {"type": "boolean"},
           "near_reset_wait_secs": {"type": "integer", "minimum": 0},
-          "first_byte_timeout_secs": {"type": "integer", "minimum": 0}
+          "first_byte_timeout_secs": {"type": "integer", "minimum": 0},
+          "weekly_forecast_rescue": {"$ref": "#/components/schemas/WeeklyForecastRescuePolicy"}
         }
       },
       "RoutingView": {

@@ -22,6 +22,21 @@ use crate::{
 const FAMILIES: [&str; 3] = ["claude", "antigravity", "opencode"];
 const DEADLINE: Duration = Duration::from_secs(10);
 
+pub(crate) fn apply_observation_forecast(
+    pool: &mut Pool,
+    collected_at: chrono::DateTime<Utc>,
+    result: &mut Result<Result<ObservationAck, ClientError>, tokio::time::error::Elapsed>,
+) {
+    // Hub may compute a forecast after a policy change using a batch captured before it.
+    if !pool.forecast_policy_is_current(collected_at) {
+        return;
+    }
+    match result.as_mut().ok().and_then(|result| result.as_mut().ok()).and_then(|ack| ack.routing_forecast.take()) {
+        Some(snapshot) => pool.set_routing_forecast(snapshot, Utc::now()),
+        None => pool.clear_routing_forecast(),
+    }
+}
+
 pub async fn poll_quota(proxy: Arc<Proxy>) {
     let mut ticks = interval(Duration::from_secs(300));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -112,7 +127,10 @@ async fn run(proxy: Arc<Proxy>, url: Arc<String>, token: String, mut activity_bo
             )
             .await;
             observation_due = false;
-            for (batch, result) in batches.iter().zip(results) {
+            for (batch, mut result) in batches.iter().zip(results) {
+                if batch.provider_id == "antigravity" {
+                    apply_observation_forecast(&mut proxy.state.write().await.pool, batch.collected_at, &mut result);
+                }
                 let failure = match result {
                     Ok(Ok(_)) => continue,
                     Ok(Err(_)) => "request_failed",
@@ -314,7 +332,7 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                         enrollment_state: if a.observed.is_some() { EnrollmentState::Verified } else { EnrollmentState::Deployed },
                         host: Some(host.into()),
                         unix_user: Some(user.into()),
-                        credential_fingerprint: None,
+                        credential_fingerprint: if a.lane == Lane::Google { a.credential_fingerprint() } else { None },
                         last_used_at: a.last_used,
                         last_observed_at: a.observed,
                         capabilities: account_caps,
@@ -573,7 +591,11 @@ pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result
                     {
                         scope(pool, family, id)?;
                     }
-                    management::update_policy(pool, policy.clone())?;
+                    let mut policy = policy.clone();
+                    if std::mem::take(&mut policy.omit_weekly_forecast_rescue) {
+                        policy.weekly_forecast_rescue = pool.policy.weekly_forecast_rescue.clone();
+                    }
+                    management::update_policy(pool, policy)?;
                     let mut receipt = json!({
                         "applied": true,
                         "rolling_starter": pool.rolling_starter,

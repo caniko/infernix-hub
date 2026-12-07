@@ -321,6 +321,7 @@ fn intent(provider_id: &str) -> ProviderIntent {
         target_user: None,
         target_router_id: None,
         expected_revision: None,
+        require_rescue_confirmation: false,
     }
 }
 
@@ -1806,6 +1807,10 @@ async fn astra_a72_a73_a74_a76_a77_family_scoped_preferred_v0_unobserved_reverse
             }
             "GET /v0/management/auth-files" => (200, String::new(), json!({"files": [{"id": "v0.json", "provider": "claude"}]})),
             "GET /v0/management/routing/strategy" => (200, String::new(), json!("tier_ascending")),
+            "PUT /v0/management/routing/strategy" => {
+                put_bodies_srv.lock().unwrap().push(payload);
+                (200, String::new(), Value::Null)
+            }
             _ => (404, String::new(), Value::Null),
         }
     })
@@ -1862,6 +1867,24 @@ async fn astra_a72_a73_a74_a76_a77_family_scoped_preferred_v0_unobserved_reverse
     let v0_routing = v0_batch.routing_status.as_ref().unwrap();
     assert_eq!(v0_routing.policy.strategy, RouteStrategy::TierAscending);
     assert!(!v0_routing.preferences_observed, "A73: explicit v0 collect must mark preferences_observed = false");
+    let legacy_intent = intent("legacy-v0");
+    let changing = ProviderIntent { require_rescue_confirmation: true, ..legacy_intent.clone() };
+    let legacy_routing = v0.facets().routing.unwrap();
+    let mut policy = RoutingPolicy { strategy: RouteStrategy::FillFirst, ..Default::default() };
+    put_bodies.lock().unwrap().clear();
+    assert!(matches!(
+        legacy_routing.submit(&changing, &RoutingCommand::SetRoutePolicy { policy: policy.clone() }).await,
+        Err(PortError::Unsupported(_))
+    ));
+    assert!(put_bodies.lock().unwrap().is_empty());
+    policy.weekly_forecast_rescue.enabled = true;
+    let ProviderDispatch::Completed { receipt } =
+        legacy_routing.submit(&legacy_intent, &RoutingCommand::SetRoutePolicy { policy }).await.unwrap()
+    else {
+        panic!("expected v0 strategy update");
+    };
+    assert_eq!(put_bodies.lock().unwrap().as_slice(), [json!({"value": "fill-first"})]);
+    assert_eq!(receipt["observed_policy_fields"], json!(["strategy"]));
 
     task.abort();
     let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -2216,6 +2239,50 @@ async fn astra_a84_a85_a86_a87_a88_cross_endpoint_contradiction_shared_filename_
     };
     assert_eq!(policy_puts.lock().unwrap()[0]["preferred_account_id"], "k2");
     assert_eq!(receipt["policy"]["preferred_account_id"], "my-proxy:keys.json#2");
+
+    let mut legacy_policy = json!(RoutingPolicy::default());
+    legacy_policy.as_object_mut().unwrap().remove("weekly_forecast_rescue");
+    *policy_get.lock().unwrap() = legacy_policy.clone();
+    usage_rev.store(5, std::sync::atomic::Ordering::SeqCst);
+    let view = claude.collect().await.unwrap().unwrap().routing_status.unwrap();
+    assert!(!view.policy_verified());
+    assert!(view.policy_verified_for(&ObservedPolicyField::LEGACY_WRITABLE));
+    legacy_policy["strategy"] = json!("fill_first");
+    *policy_reply.lock().unwrap() = legacy_policy;
+    let mut policy = view.policy;
+    policy.strategy = RouteStrategy::FillFirst;
+    let mut enabled = policy.clone();
+    enabled.weekly_forecast_rescue.enabled = true;
+    let changing = ProviderIntent { require_rescue_confirmation: true, ..guarded.clone() };
+    for policy in [enabled.clone(), policy] {
+        assert!(matches!(routing.submit(&changing, &RoutingCommand::SetRoutePolicy { policy }).await, Err(PortError::Ambiguous(_))));
+    }
+    let command = RoutingCommand::SetRoutePolicy { policy: enabled };
+    let ProviderDispatch::Completed { receipt } = routing.submit(&guarded, &command).await.unwrap() else {
+        panic!("expected completed legacy policy edit");
+    };
+    assert_eq!(receipt["policy"]["strategy"], json!("fill_first"));
+    assert!(receipt["policy"].get("weekly_forecast_rescue").is_none());
+    assert_eq!(
+        receipt["observed_policy_fields"],
+        json!(ObservedPolicyField::LEGACY_WRITABLE.into_iter().collect::<std::collections::BTreeSet<_>>())
+    );
+    let live_policy = RoutingPolicy {
+        strategy: RouteStrategy::FillFirst,
+        weekly_forecast_rescue: contracts::providers::WeeklyForecastRescuePolicy { enabled: true, ..Default::default() },
+        ..Default::default()
+    };
+    *policy_reply.lock().unwrap() = json!(live_policy);
+    let omitted = RoutingCommand::SetRoutePolicy {
+        policy: RoutingPolicy { strategy: RouteStrategy::FillFirst, omit_weekly_forecast_rescue: true, ..Default::default() },
+    };
+    let ProviderDispatch::Completed { receipt } = routing.submit(&guarded, &omitted).await.unwrap() else {
+        panic!("expected completed policy edit with live rescue preserved");
+    };
+    assert!(policy_puts.lock().unwrap().last().unwrap().get("weekly_forecast_rescue").is_none());
+    assert_eq!(receipt["policy"]["weekly_forecast_rescue"], json!(live_policy.weekly_forecast_rescue));
+    *policy_reply.lock().unwrap() = json!(RoutingPolicy::default());
+    assert!(matches!(routing.submit(&guarded, &command).await, Err(PortError::Ambiguous(_))));
 
     // A86 + A155 (part 1): collection with complete inventory and unresolvable `preferred_account_id`
     // never fabricates a Hub ID AND emits `unresolvable_policy_fields: {PreferredAccountId}` with
