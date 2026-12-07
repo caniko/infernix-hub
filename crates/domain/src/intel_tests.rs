@@ -124,8 +124,9 @@ async fn failed_and_partial_intel_contacts_do_not_refresh_source_success() {
                 .unwrap();
         }
     }
+    drop(hub);
     db.close().await;
-    sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
 }
 
 #[tokio::test]
@@ -174,7 +175,7 @@ async fn intel_success_migration_uses_producer_audit_history_not_mail_promotions
         [("fallback".into(), Some("2026-01-03".into())), ("history".into(), Some("2026-01-02".into())), ("mail-only".into(), None),]
     );
     db.close().await;
-    sqlx::query(&format!("drop database {database}")).execute(&admin).await.unwrap();
+    sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();
 }
 
 #[tokio::test]
