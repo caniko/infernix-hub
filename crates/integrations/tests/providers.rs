@@ -3990,7 +3990,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
             "GET /v8/management/credentials" => {
                 let files = match mode {
                     // mode 0/1/2/3: clean inventory (mode 1 adds contradictory dup-dis; mode 2 reverses dup-dis; mode 3 delays logs)
-                    0 | 1 | 2 | 3 => vec![
+                    0..=3 => vec![
                         json!({"id": "clean-a", "auth_index": "idx-clean-a", "provider": "codex"}),
                         json!({"id": "cl-no-idx", "auth_index": "idx-from-creds", "provider": "claude"}),
                         json!({"id": "cl-grants", "auth_index": "idx-cl-grants", "provider": "claude"}),

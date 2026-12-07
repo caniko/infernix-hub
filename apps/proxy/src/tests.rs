@@ -1851,10 +1851,12 @@ fn quota_matching_uses_bucket_keys_before_display_names() {
     win_label_o3.scope_model = None;
     win_label_o3.label = "o3-mini".into();
     assert_eq!(google_quota_scope(&win_label_o3).as_deref(), Some("3p"));
-    let mut cfg_roll61 = contracts::providers::RollingWindowStarterConfig::default();
-    cfg_roll61.enabled = true;
-    cfg_roll61.mode = contracts::providers::RollingTouchMode::Synthetic;
-    cfg_roll61.scopes = vec!["3p".into()];
+    let mut cfg_roll61 = contracts::providers::RollingWindowStarterConfig {
+        enabled: true,
+        mode: contracts::providers::RollingTouchMode::Synthetic,
+        scopes: vec!["3p".into()],
+        ..Default::default()
+    };
     cfg_roll61.scope_models.insert("3p".into(), "o3-mini".into());
     g61.windows = vec![win_label_o3];
     let roll_pool61 = Pool::default();
@@ -15667,7 +15669,7 @@ async fn astra_a13_a14_a17_a18_a20_worker_isolation_ambiguous_mutation_scoped_re
     let shorter_burst = pool::Cooldown::burst(now + TimeDelta::seconds(15), now);
     let provisional = google.quota_limited_until(now, "gemini-flash");
     assert_eq!(provisional, Some(now + TimeDelta::hours(1)));
-    assert_eq!(verified_cd.with_verified_reset(false).merge(shorter_burst).verified_reset, false);
+    assert!(!verified_cd.with_verified_reset(false).merge(shorter_burst).verified_reset);
 }
 
 #[tokio::test]

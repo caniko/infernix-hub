@@ -774,6 +774,7 @@ impl Proxy {
         true
     }
 
+    #[cfg(test)]
     async fn token(&self, a: &Account, force: bool) -> Result<String, Box<AccountError>> {
         self.token_account(a, force).await.map(|a| a.access)
     }

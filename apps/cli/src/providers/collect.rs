@@ -668,16 +668,14 @@ impl Collector {
                         label: quota_scope_field(&w["label"])
                             .unwrap_or(if is_model_scoped && scope_model.is_none() { "" } else { key })
                             .into(),
-                        kind: explicit_kind.unwrap_or_else(|| {
-                            if is_model_scoped {
-                                QuotaWindowKind::ModelScoped
-                            } else {
-                                match minutes {
-                                    Some(300) => QuotaWindowKind::Session,
-                                    Some(1440) => QuotaWindowKind::Daily,
-                                    Some(10080) => QuotaWindowKind::Weekly,
-                                    _ => QuotaWindowKind::Custom,
-                                }
+                        kind: explicit_kind.unwrap_or(if is_model_scoped {
+                            QuotaWindowKind::ModelScoped
+                        } else {
+                            match minutes {
+                                Some(300) => QuotaWindowKind::Session,
+                                Some(1440) => QuotaWindowKind::Daily,
+                                Some(10080) => QuotaWindowKind::Weekly,
+                                _ => QuotaWindowKind::Custom,
                             }
                         }),
                         unit: explicit_unit.unwrap_or(QuotaUnit::Percent),

@@ -1053,7 +1053,9 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             }
             let canon_incoming_lane: Option<String> = acct.lane.as_deref().map(|l| canonical_routing_lane(l).unwrap_or(l).to_owned());
             let clear_lane = acct.lane_observed && canon_incoming_lane.is_none();
-            let existing_acct: Option<(Option<String>, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            type ExistingAccountRow = (Option<String>, String, Option<String>, Option<String>, Option<String>);
+            type SourceOwnerRow = (String, Option<String>, Option<String>, Option<String>);
+            let existing_acct: Option<ExistingAccountRow> = sqlx::query_as(
                 "select lane, source_account_id, publisher_host, publisher_user, source_publisher
                  from model_accounts
                  where provider_id = $1 and id = $2",
@@ -1062,7 +1064,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             .bind(&acct.id)
             .fetch_optional(&mut *tx)
             .await?;
-            let prev_source_owner: Option<(String, Option<String>, Option<String>, Option<String>)> = existing_acct
+            let prev_source_owner: Option<SourceOwnerRow> = existing_acct
                 .as_ref()
                 .filter(|(_, src, ..)| src != &acct.source_account_id)
                 .map(|(_, src, ph, pu, sp)| (src.clone(), ph.clone(), pu.clone(), sp.clone()));
@@ -1541,18 +1543,16 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             let mut next_cleared = canonicalize_lane_rev_map(&raw_cleared);
             let contradicted_lanes: Vec<String> = next_applied
                 .iter()
-                .filter_map(|(map_lane, acct_id)| {
-                    accepted_lane_transitions
-                        .iter()
-                        .any(|(id, prev_lane, new_lane, _)| {
-                            id == acct_id
-                                && match new_lane.as_deref() {
-                                    Some(nl) => nl != map_lane,
-                                    None => prev_lane.as_deref() == Some(map_lane.as_str()),
-                                }
-                        })
-                        .then(|| map_lane.clone())
+                .filter(|&(map_lane, acct_id)| {
+                    accepted_lane_transitions.iter().any(|(id, prev_lane, new_lane, _)| {
+                        id == acct_id
+                            && match new_lane.as_deref() {
+                                Some(nl) => nl != map_lane,
+                                None => prev_lane.as_deref() == Some(map_lane.as_str()),
+                            }
+                    })
                 })
+                .map(|(map_lane, _)| map_lane.clone())
                 .collect();
             let unscoped_contradicted = next_unscoped
                 .as_deref()
@@ -1936,8 +1936,9 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             // (never reinstated over a replacement or clear!), invalidate full `policy_revision`
             // while preserving unaffected field revision floors when locally clearing
             // `preferred_account_id`, and record lane transition floors for subsequent delayed polls.
-            if !reset_routing_namespace && !pruned_ids.is_empty() {
-                if let Some((
+            if !reset_routing_namespace
+                && !pruned_ids.is_empty()
+                && let Some((
                     policy_val,
                     lane_revs_val,
                     pref_rev,
@@ -1954,109 +1955,102 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                 .bind(provider_id)
                 .fetch_optional(&mut *tx)
                 .await?
-                {
-                    let mut policy_obj = policy_val.as_object().cloned().unwrap_or_default();
-                    let raw_applied: BTreeMap<String, String> = policy_obj
-                        .get("applied_preferred_by_lane")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    let mut next_applied = canonicalize_applied_lane_map(&raw_applied);
-                    let raw_revs: BTreeMap<String, i64> = serde_json::from_value(lane_revs_val).unwrap_or_default();
-                    let mut next_revs = canonicalize_lane_rev_map(&raw_revs);
-                    let raw_cleared: BTreeMap<String, i64> = serde_json::from_value(lane_cleared_val).unwrap_or_default();
-                    let mut next_cleared = canonicalize_lane_rev_map(&raw_cleared);
-                    let mut next_field_revs: BTreeMap<String, i64> = serde_json::from_value(field_revs_val).unwrap_or_default();
-                    let pruned_lanes: Vec<String> = next_applied
-                        .iter()
-                        .filter_map(|(map_lane, acct_id)| pruned_ids.iter().any(|p| p == acct_id).then(|| map_lane.clone()))
-                        .collect();
-                    let pruned_unscoped = next_unscoped.as_deref().is_some_and(|uid| pruned_ids.iter().any(|p| p == uid));
-                    let pruned_pref_id = policy_obj
-                        .get("preferred_account_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|pid| pruned_ids.iter().any(|p| p == pid));
-                    if !pruned_lanes.is_empty() || pruned_unscoped || pruned_pref_id {
-                        if pre_reconcile_lane_cleared_at.is_none() {
-                            pre_reconcile_lane_cleared_at = Some(next_cleared.clone());
+            {
+                let mut policy_obj = policy_val.as_object().cloned().unwrap_or_default();
+                let raw_applied: BTreeMap<String, String> =
+                    policy_obj.get("applied_preferred_by_lane").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let mut next_applied = canonicalize_applied_lane_map(&raw_applied);
+                let raw_revs: BTreeMap<String, i64> = serde_json::from_value(lane_revs_val).unwrap_or_default();
+                let mut next_revs = canonicalize_lane_rev_map(&raw_revs);
+                let raw_cleared: BTreeMap<String, i64> = serde_json::from_value(lane_cleared_val).unwrap_or_default();
+                let mut next_cleared = canonicalize_lane_rev_map(&raw_cleared);
+                let mut next_field_revs: BTreeMap<String, i64> = serde_json::from_value(field_revs_val).unwrap_or_default();
+                let pruned_lanes: Vec<String> = next_applied
+                    .iter()
+                    .filter(|&(_, acct_id)| pruned_ids.iter().any(|p| p == acct_id))
+                    .map(|(map_lane, _)| map_lane.clone())
+                    .collect();
+                let pruned_unscoped = next_unscoped.as_deref().is_some_and(|uid| pruned_ids.iter().any(|p| p == uid));
+                let pruned_pref_id =
+                    policy_obj.get("preferred_account_id").and_then(Value::as_str).is_some_and(|pid| pruned_ids.iter().any(|p| p == pid));
+                if !pruned_lanes.is_empty() || pruned_unscoped || pruned_pref_id {
+                    if pre_reconcile_lane_cleared_at.is_none() {
+                        pre_reconcile_lane_cleared_at = Some(next_cleared.clone());
+                    }
+                    let clear_ts_us = batch.collected_at.timestamp_micros();
+                    let batch_versioned_rev = if ignore_anonymous_routing {
+                        None
+                    } else {
+                        batch
+                            .routing_status
+                            .as_ref()
+                            .filter(|r| r.provenance_version >= contracts::providers::ROUTING_PROVENANCE_VERSION && r.revision_observed)
+                            .map(|r| r.revision)
+                    };
+                    let seed_rev = [pref_rev, (row_rev > 0).then_some(row_rev), batch_versioned_rev].into_iter().flatten().max();
+                    for l in &pruned_lanes {
+                        next_applied.remove(l);
+                        if let Some(sr) = seed_rev {
+                            next_revs.entry(l.clone()).and_modify(|r| *r = (*r).max(sr)).or_insert(sr);
                         }
-                        let clear_ts_us = batch.collected_at.timestamp_micros();
-                        let batch_versioned_rev = if ignore_anonymous_routing {
-                            None
-                        } else {
-                            batch
-                                .routing_status
-                                .as_ref()
-                                .filter(|r| r.provenance_version >= contracts::providers::ROUTING_PROVENANCE_VERSION && r.revision_observed)
-                                .map(|r| r.revision)
-                        };
-                        let seed_rev = [pref_rev, (row_rev > 0).then_some(row_rev), batch_versioned_rev].into_iter().flatten().max();
-                        for l in &pruned_lanes {
-                            next_applied.remove(l);
-                            if let Some(sr) = seed_rev {
-                                next_revs.entry(l.clone()).and_modify(|r| *r = (*r).max(sr)).or_insert(sr);
-                            }
-                            next_cleared.entry(l.clone()).and_modify(|t| *t = (*t).max(clear_ts_us)).or_insert(clear_ts_us);
+                        next_cleared.entry(l.clone()).and_modify(|t| *t = (*t).max(clear_ts_us)).or_insert(clear_ts_us);
+                    }
+                    if pruned_unscoped {
+                        next_unscoped = None;
+                        if let Some(sr) = seed_rev {
+                            next_revs.entry(UNSCOPED_PREF_KEY.to_owned()).and_modify(|r| *r = (*r).max(sr)).or_insert(sr);
                         }
-                        if pruned_unscoped {
-                            next_unscoped = None;
-                            if let Some(sr) = seed_rev {
-                                next_revs.entry(UNSCOPED_PREF_KEY.to_owned()).and_modify(|r| *r = (*r).max(sr)).or_insert(sr);
-                            }
-                            next_cleared
-                                .entry(UNSCOPED_PREF_KEY.to_owned())
-                                .and_modify(|t| *t = (*t).max(clear_ts_us))
-                                .or_insert(clear_ts_us);
-                        }
-                        if pruned_pref_id {
-                            policy_obj.insert("preferred_account_id".into(), Value::Null);
-                            let prev_pr_opt = next_policy_rev_reconcile.take();
-                            if let Some(prev_pr) = prev_pr_opt {
-                                for field in ObservedPolicyField::ALL {
-                                    if field != ObservedPolicyField::PreferredAccountId {
-                                        let key = field.key();
-                                        let entry = next_field_revs.entry(key.into()).or_insert(prev_pr);
-                                        *entry = (*entry).max(prev_pr);
-                                    }
+                        next_cleared.entry(UNSCOPED_PREF_KEY.to_owned()).and_modify(|t| *t = (*t).max(clear_ts_us)).or_insert(clear_ts_us);
+                    }
+                    if pruned_pref_id {
+                        policy_obj.insert("preferred_account_id".into(), Value::Null);
+                        let prev_pr_opt = next_policy_rev_reconcile.take();
+                        if let Some(prev_pr) = prev_pr_opt {
+                            for field in ObservedPolicyField::ALL {
+                                if field != ObservedPolicyField::PreferredAccountId {
+                                    let key = field.key();
+                                    let entry = next_field_revs.entry(key.into()).or_insert(prev_pr);
+                                    *entry = (*entry).max(prev_pr);
                                 }
                             }
-                            let removed_pref_rev = next_field_revs.remove(ObservedPolicyField::PreferredAccountId.key());
-                            // R50.3: retain the minimum acceptable revision for `preferred_account_id`
-                            // separately from observed-field evidence so `policy_verified()` drops
-                            // to false while older-revision partial/full polls cannot resurrect stale values.
-                            if let Some(min_pref_rev) =
-                                [prev_pr_opt, removed_pref_rev, next_field_revs.get(PREF_MIN_REV_KEY).copied()].into_iter().flatten().max()
-                            {
-                                next_field_revs.insert(PREF_MIN_REV_KEY.to_owned(), min_pref_rev);
-                            }
                         }
-                        policy_obj.insert("applied_preferred_by_lane".into(), json!(&next_applied));
-                        sqlx::query(
-                            "update provider_routing_state
+                        let removed_pref_rev = next_field_revs.remove(ObservedPolicyField::PreferredAccountId.key());
+                        // R50.3: retain the minimum acceptable revision for `preferred_account_id`
+                        // separately from observed-field evidence so `policy_verified()` drops
+                        // to false while older-revision partial/full polls cannot resurrect stale values.
+                        if let Some(min_pref_rev) =
+                            [prev_pr_opt, removed_pref_rev, next_field_revs.get(PREF_MIN_REV_KEY).copied()].into_iter().flatten().max()
+                        {
+                            next_field_revs.insert(PREF_MIN_REV_KEY.to_owned(), min_pref_rev);
+                        }
+                    }
+                    policy_obj.insert("applied_preferred_by_lane".into(), json!(&next_applied));
+                    sqlx::query(
+                        "update provider_routing_state
                              set policy = $2, lane_preference_revisions = $3, unscoped_preferred_account_id = $4,
                                  lane_transition_cleared_at = $5, policy_revision = $6, policy_field_revisions = $7,
                                  updated_at = now()
                              where provider_id = $1",
-                        )
-                        .bind(provider_id)
-                        .bind(Value::Object(policy_obj))
-                        .bind(serde_json::to_value(&next_revs).unwrap_or_else(|_| json!({})))
-                        .bind(&next_unscoped)
-                        .bind(serde_json::to_value(&next_cleared).unwrap_or_else(|_| json!({})))
-                        .bind(next_policy_rev_reconcile)
-                        .bind(serde_json::to_value(&next_field_revs).unwrap_or_else(|_| json!({})))
-                        .execute(&mut *tx)
-                        .await?;
-                        existing_routing = sqlx::query_as(
-                            "select router_id, router_observed_at, revision, local_revision, revision_tracked,
+                    )
+                    .bind(provider_id)
+                    .bind(Value::Object(policy_obj))
+                    .bind(serde_json::to_value(&next_revs).unwrap_or_else(|_| json!({})))
+                    .bind(&next_unscoped)
+                    .bind(serde_json::to_value(&next_cleared).unwrap_or_else(|_| json!({})))
+                    .bind(next_policy_rev_reconcile)
+                    .bind(serde_json::to_value(&next_field_revs).unwrap_or_else(|_| json!({})))
+                    .execute(&mut *tx)
+                    .await?;
+                    existing_routing = sqlx::query_as(
+                        "select router_id, router_observed_at, revision, local_revision, revision_tracked,
                                     policy_revision, policy_invalidated_revision, rolling_starter_revision, preferences_revision,
                                     policy_field_revisions, lane_preference_revisions, policy, rolling_starter,
                                     router_watermark_initialized, unscoped_preferred_account_id, lane_transition_cleared_at
                              from provider_routing_state where provider_id = $1",
-                        )
-                        .bind(provider_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                    }
+                    )
+                    .bind(provider_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
                 }
             }
         }
@@ -2071,13 +2065,15 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             if account_pruned_at_or_after_with_source(&mut tx, provider_id, &sample.account_id, incoming_src, telemetry_at).await?
                 || account_telemetry_blocked_by_live_row(
                     &mut tx,
-                    provider_id,
-                    &sample.account_id,
-                    incoming_src,
-                    publisher,
-                    source_publisher,
-                    telemetry_at,
-                    true,
+                    TelemetryLiveRowCheck {
+                        provider_id,
+                        acct_id: &sample.account_id,
+                        incoming_source: incoming_src,
+                        publisher,
+                        incoming_source_publisher: source_publisher,
+                        telemetry_at,
+                        out_of_band: true,
+                    },
                 )
                 .await?
             {
@@ -2106,13 +2102,15 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             if account_pruned_at_or_after_with_source(&mut tx, provider_id, acct_id, incoming_src, prune_check_at).await?
                 || account_telemetry_blocked_by_live_row(
                     &mut tx,
-                    provider_id,
-                    acct_id,
-                    incoming_src,
-                    publisher,
-                    source_publisher,
-                    telemetry_at,
-                    out_of_band,
+                    TelemetryLiveRowCheck {
+                        provider_id,
+                        acct_id,
+                        incoming_source: incoming_src,
+                        publisher,
+                        incoming_source_publisher: source_publisher,
+                        telemetry_at,
+                        out_of_band,
+                    },
                 )
                 .await?
             {
@@ -5880,17 +5878,25 @@ async fn account_pruned_at_or_after(
     account_pruned_at_or_after_with_source(tx, provider_id, acct_id, None, collected_at).await
 }
 
-async fn account_telemetry_blocked_by_live_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    provider_id: &str,
-    acct_id: &str,
-    incoming_source: Option<&str>,
-    publisher: Option<(&str, &str)>,
-    incoming_source_publisher: Option<&str>,
+struct TelemetryLiveRowCheck<'a> {
+    provider_id: &'a str,
+    acct_id: &'a str,
+    incoming_source: Option<&'a str>,
+    publisher: Option<(&'a str, &'a str)>,
+    incoming_source_publisher: Option<&'a str>,
     telemetry_at: DateTime<Utc>,
     out_of_band: bool,
+}
+
+type LiveAccountRow = (String, Option<String>, Option<String>, Option<String>, Option<DateTime<Utc>>);
+
+async fn account_telemetry_blocked_by_live_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    check: TelemetryLiveRowCheck<'_>,
 ) -> DResult<bool> {
-    let live: Option<(String, Option<String>, Option<String>, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let TelemetryLiveRowCheck { provider_id, acct_id, incoming_source, publisher, incoming_source_publisher, telemetry_at, out_of_band } =
+        check;
+    let live: Option<LiveAccountRow> = sqlx::query_as(
         "select source_account_id, publisher_host, publisher_user, source_publisher, created_batch_at
          from model_accounts
          where provider_id = $1 and id = $2",
@@ -5922,10 +5928,7 @@ async fn account_telemetry_blocked_by_live_row(
     // R62.4 + R63.3: out-of-band telemetry carries no per-record `source_account_id`, so anything
     // observed before the current live row's creation/replacement boundary (`created_batch_at`)
     // cannot repopulate purged state even if another row in the same batch refreshed the live ID.
-    if out_of_band && created_batch_at.is_some_and(|created| telemetry_at < created) {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(out_of_band && created_batch_at.is_some_and(|created| telemetry_at < created))
 }
 
 async fn account_pruned_at_or_after_with_source(
@@ -7587,6 +7590,8 @@ async fn invalidate_router_policy_preserving_unaffected(
     Ok(())
 }
 
+type OverrideClearMerged<'a> = (OverrideClearScope<'a>, &'a BTreeMap<String, String>, Option<&'a str>, Option<ClearPrefDisposition>);
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_unified_config_receipt(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -7597,7 +7602,7 @@ async fn apply_unified_config_receipt(
     receipt: Option<&Value>,
     rec_policy: &ReceiptPolicyEvidence,
     rec_starter: &ReceiptHalf,
-    override_clear_merged: Option<(OverrideClearScope<'_>, &BTreeMap<String, String>, Option<&str>, Option<ClearPrefDisposition>)>,
+    override_clear_merged: Option<OverrideClearMerged<'_>>,
     pre_captured_auth: Option<AuthoritativeRouterSnapshot>,
 ) -> DResult<()> {
     let applied_rev = parse_receipt_revision(receipt)?;
@@ -8638,7 +8643,8 @@ async fn apply_pool_override(
     // the sole certified provider does not disqualify its own pre-clear snapshot from propagating.
     let pre_clear_auth = authoritative_router_snapshot(tx, provider_id, lock.router_id.as_deref(), lock.shared_rev).await?;
 
-    let mut cleared_merged_applied: Option<(BTreeMap<String, String>, Option<String>, Option<ClearPrefDisposition>)> = None;
+    type ClearedMergedApplied = (BTreeMap<String, String>, Option<String>, Option<ClearPrefDisposition>);
+    let mut cleared_merged_applied: Option<ClearedMergedApplied> = None;
     let clear_scope =
         override_clear_scope(lane.as_deref(), submitted_family.as_deref(), Some(family.as_str()), persisted_op, hist_has_excluded_lane);
     let target_pref_observed = target_pref_field_rev.is_some();
@@ -9871,7 +9877,8 @@ pub async fn report_operation_receipt(hub: &Hub, actor: &Actor, op_id: Uuid, inp
     } else {
         None
     };
-    let locked: Option<(String, String, Value, Option<String>, Option<i64>, Option<String>)> = sqlx::query_as(
+    type LockedOperationRow = (String, String, Value, Option<String>, Option<i64>, Option<String>);
+    let locked: Option<LockedOperationRow> = sqlx::query_as(
         "select provider_id, status, command, claimed_by, expected_revision, router_id from model_operations where id = $1 for update",
     )
     .bind(op_id)
@@ -17263,9 +17270,7 @@ mod tests {
         .await
         .unwrap();
         let before_188 = get_routing(hub, &actor, "hdr188").await.unwrap();
-        let mut starter_cfg = RollingWindowStarterConfig::default();
-        starter_cfg.enabled = true;
-        starter_cfg.stagger_mins = 17;
+        let starter_cfg = RollingWindowStarterConfig { enabled: true, stagger_mins: 17, ..Default::default() };
         let op188 = submit_operation(
             hub,
             &actor,
@@ -17605,8 +17610,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut s_cfg = RollingWindowStarterConfig::default();
-        s_cfg.enabled = true;
+        let s_cfg = RollingWindowStarterConfig { enabled: true, ..Default::default() };
         let op_a = submit_operation(
             hub,
             &actor,

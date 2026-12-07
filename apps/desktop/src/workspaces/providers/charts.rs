@@ -1562,6 +1562,7 @@ pub(super) fn build_unified_pool_series(report: &ProviderQuotaReport) -> Vec<Uni
     series_out
 }
 
+#[cfg(test)]
 pub(super) fn build_tier_split_series(report: &ProviderQuotaReport, window_key: &str, scope_model: Option<&str>) -> Option<TierSplitData> {
     let scope_key = quota_scope_key(scope_model, QuotaWindowKind::Custom, "");
     build_tier_split_series_by_key(report, window_key, &scope_key)

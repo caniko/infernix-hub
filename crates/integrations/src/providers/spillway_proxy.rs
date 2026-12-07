@@ -531,15 +531,14 @@ impl SpillwayProxyProvider {
                         } else {
                             canonical_routing_lane(&declared_lower).map(str::to_owned).unwrap_or(declared_lower)
                         }
-                    } else if let Some(lane) = wire_lane(row) {
+                    } else {
+                        let lane = wire_lane(row)?;
                         // R44.10: valid lane-only rows (e.g. `{id:"X", lane:"codex"}` owned by
                         // OpenCode) belong to a foreign family when `lane` does not belong to us.
                         if lane_belongs_to_provider(&self.descriptor.family, lane) || row_lane_conflicts_with_family(lane, row) {
                             return None;
                         }
                         lane.to_owned()
-                    } else {
-                        return None;
                     };
                     providers.insert(foreign_key);
                 }
@@ -1705,7 +1704,7 @@ impl ModelProvider for SpillwayProxyProvider {
                 entry
                     .entry(grant.grant_id.clone())
                     .and_modify(|(existing_explicit, existing)| {
-                        if is_explicit > *existing_explicit
+                        if (is_explicit && !*existing_explicit)
                             || (is_explicit == *existing_explicit && reset_grant_ranks_higher(&grant, existing))
                         {
                             *existing_explicit = is_explicit;

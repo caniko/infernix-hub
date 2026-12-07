@@ -261,7 +261,9 @@ fn quoted_body(value: &str) -> Result<(Cow<'_, [u8]>, &str), ImapSyncError> {
     Err(fail)
 }
 
-fn fetch_body<'a>(line: &'a str, literal: Option<&'a [u8]>) -> Result<Option<(u32, bool, Cow<'a, [u8]>)>, ImapSyncError> {
+type ParsedFetchItem<'a> = (u32, bool, Cow<'a, [u8]>);
+
+fn fetch_body<'a>(line: &'a str, literal: Option<&'a [u8]>) -> Result<Option<ParsedFetchItem<'a>>, ImapSyncError> {
     let Some((head, attributes)) = line.split_once('(') else { return Ok(None) };
     let mut head = head.split_ascii_whitespace();
     if head.next() != Some("*")
@@ -285,13 +287,13 @@ fn fetch_body<'a>(line: &'a str, literal: Option<&'a [u8]>) -> Result<Option<(u3
             rest = tail.trim_start();
             continue;
         }
-        if key.eq_ignore_ascii_case("BODY[]") {
-            if let Some(value) = rest.strip_prefix('"') {
-                let (raw, tail) = quoted_body(value)?;
-                body = Some(raw);
-                rest = tail;
-                continue;
-            }
+        if key.eq_ignore_ascii_case("BODY[]")
+            && let Some(value) = rest.strip_prefix('"')
+        {
+            let (raw, tail) = quoted_body(value)?;
+            body = Some(raw);
+            rest = tail;
+            continue;
         }
         let end = rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len());
         let (value, tail) = rest.split_at(end);

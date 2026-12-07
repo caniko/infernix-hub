@@ -3353,8 +3353,8 @@ fn add_local_accounts_with_provenance(pool: &mut Pool, found: Vec<Account>, inco
                         for fingerprint in
                             a.source_fingerprint.into_iter().chain(stale.as_ref().and_then(|old| old.source_fingerprint.clone()))
                         {
-                            if !pool.suppressed_credentials.contains_key(&fingerprint) {
-                                pool.suppressed_credentials.insert(fingerprint, matched.id.clone());
+                            if let std::collections::btree_map::Entry::Vacant(e) = pool.suppressed_credentials.entry(fingerprint) {
+                                e.insert(matched.id.clone());
                                 changed = true;
                             }
                         }
@@ -3374,13 +3374,13 @@ fn add_local_accounts_with_provenance(pool: &mut Pool, found: Vec<Account>, inco
                         pool.accounts.remove(&a.id);
                         pool.revision += 1;
                     }
-                    if was_disabled && inherit_disabled_for_provenance(pool, state_dir.as_deref(), &mut matched) {
-                        if let Some(existing) = pool.accounts.get_mut(&matched.id)
-                            && !existing.disabled
-                        {
-                            existing.disabled = true;
-                            pool.revision += 1;
-                        }
+                    if was_disabled
+                        && inherit_disabled_for_provenance(pool, state_dir.as_deref(), &mut matched)
+                        && let Some(existing) = pool.accounts.get_mut(&matched.id)
+                        && !existing.disabled
+                    {
+                        existing.disabled = true;
+                        pool.revision += 1;
                     }
                     return None;
                 }
