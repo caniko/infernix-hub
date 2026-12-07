@@ -362,7 +362,15 @@ impl HubClient {
         self.post("/mail/sync", &()).await
     }
     pub async fn list_mail_messages(&self, query: &MailSearchQuery) -> Result<Vec<MailMessageSummary>, ClientError> {
-        self.send(self.http.get(self.url("/mail/messages")).query(query)).await
+        self.list_mail_messages_page(query).await.map(|page| page.items)
+    }
+    pub async fn list_mail_messages_page(&self, query: &MailSearchQuery) -> Result<ListPage<MailMessageSummary>, ClientError> {
+        let (items, next_cursor) = self
+            .send_with(self.http.get(self.url("/mail/messages")).query(query), |headers| {
+                headers.get(NEXT_CURSOR_HEADER).and_then(|cursor| cursor.to_str().ok()).map(str::to_owned)
+            })
+            .await?;
+        Ok(ListPage { items, next_cursor })
     }
     pub async fn get_mail_message(&self, id: Uuid) -> Result<MailMessageDetail, ClientError> {
         self.get(&format!("/mail/messages/{id}")).await

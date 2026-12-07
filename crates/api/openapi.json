@@ -2700,10 +2700,15 @@
           {"name": "include_junk", "in": "query", "required": false, "description": "Include messages classified as junk.", "schema": {"type": "boolean", "default": false}},
           {"name": "q", "in": "query", "description": "Search terms.", "schema": {"type": "string", "maxLength": 1024}},
           {"name": "limit", "in": "query", "description": "Number of matching rows to return, clamped to 1–100.", "schema": {"type": "integer", "minimum": 0, "default": 50}},
-          {"name": "offset", "in": "query", "description": "Number of matching rows to skip.", "schema": {"type": "integer", "minimum": 0, "default": 0}}
+          {"name": "offset", "in": "query", "description": "Number of matching rows to skip (cannot be combined with cursor).", "schema": {"type": "integer", "minimum": 0, "default": 0}},
+          {"name": "cursor", "in": "query", "description": "Use this list's x-next-cursor value to continue without offset drift.", "schema": {"type": "string"}}
         ],
         "responses": {
-          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/MailMessageSummary"}}}}},
+          "200": {
+            "description": "Success",
+            "headers": {"x-next-cursor": {"description": "Present only when another page exists. Pass it as cursor in the next request.", "schema": {"type": "string"}}},
+            "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/MailMessageSummary"}}}}
+          },
           "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
         },
         "security": [{"bearer": []}]

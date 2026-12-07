@@ -2539,6 +2539,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
+ "futures-util",
  "hex",
  "hub-contracts",
  "serde",

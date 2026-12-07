@@ -23,12 +23,34 @@ fn mail_selection_revoked(id: Uuid, result: &Result<Vec<MailMessageSummary>, UiE
     }
 }
 
+fn reset_mail_cursors(stack: &mut Vec<Option<String>>, query: &mut MailSearchQuery) {
+    stack.clear();
+    stack.push(None);
+    query.cursor = None;
+    query.offset = None;
+}
+
+fn advance_mail_cursor(stack: &mut Vec<Option<String>>, query: &mut MailSearchQuery, next: String) {
+    stack.push(Some(next.clone()));
+    query.cursor = Some(next);
+    query.offset = None;
+}
+
+fn rewind_mail_cursor(stack: &mut Vec<Option<String>>, query: &mut MailSearchQuery) {
+    if stack.len() > 1 {
+        stack.pop();
+    }
+    query.cursor = stack.last().cloned().flatten();
+    query.offset = None;
+}
+
 #[component]
 pub fn MailView() -> Element {
     let client = use_context::<HubClient>();
     let store = use_context::<Store>();
     let mut search_input = use_signal(String::new);
-    let mut query = use_signal(|| MailSearchQuery { limit: Some(PAGE_SIZE + 1), ..Default::default() });
+    let mut query = use_signal(|| MailSearchQuery { limit: Some(PAGE_SIZE), ..Default::default() });
+    let mut cursor_stack = use_signal(|| vec![None::<String>]);
     let mut selected = use_signal(|| None::<Uuid>);
     let mut insights = use_signal(|| false);
     let mut syncing = use_signal(|| false);
@@ -48,25 +70,24 @@ pub fn MailView() -> Element {
         let client = messages_client.clone();
         let requested = query.cloned();
         async move {
-            let mut result = api::timed(client.list_mail_messages(&requested)).await;
-            let has_more = result.as_mut().is_ok_and(|items| {
-                let has_more = items.len() > PAGE_SIZE as usize;
-                items.truncate(PAGE_SIZE as usize);
-                has_more
-            });
+            let page_result = api::timed(client.list_mail_messages_page(&requested)).await;
+            let (result, next_cursor) = match page_result {
+                Ok(page) => (Ok(page.items), page.next_cursor),
+                Err(error) => (Err(error), None),
+            };
             if *query.peek() == requested {
                 let current = *selected.peek();
                 if current.is_some_and(|id| mail_selection_revoked(id, &result)) {
                     selected.set(None);
                 }
             }
-            (requested, result, has_more)
+            (requested, result, next_cursor)
         }
     });
     let current = query.cloned();
-    let offset = current.offset.unwrap_or_default();
+    let page_number = cursor_stack.read().len();
     let page = messages.cloned().filter(|(requested, ..)| *requested == current);
-    let has_more = page.as_ref().is_some_and(|(_, _, has_more)| *has_more);
+    let next_cursor = page.as_ref().and_then(|(_, _, next)| next.clone());
     let mail_accounts = accounts.cloned().and_then(Result::ok).unwrap_or_default();
     let providers: std::collections::BTreeSet<_> = mail_accounts.iter().map(|account| &account.provider).collect();
 
@@ -81,7 +102,7 @@ pub fn MailView() -> Element {
                         let q = search_input().trim().to_string();
                         let mut query = query.write();
                         query.q = (!q.is_empty()).then_some(q);
-                        query.offset = None;
+                        reset_mail_cursors(&mut cursor_stack.write(), &mut query);
                     },
                 input {
                     class: "input", r#type: "search", aria_label: "Search mail", placeholder: "Search mail", value: search_input(),
@@ -91,7 +112,7 @@ pub fn MailView() -> Element {
                     onchange: move |event| {
                         let mut query = query.write();
                         query.account_id = event.value().parse().ok();
-                        query.offset = None;
+                        reset_mail_cursors(&mut cursor_stack.write(), &mut query);
                     },
                     option { value: "", "All accounts" }
                     for account in &mail_accounts {
@@ -103,7 +124,7 @@ pub fn MailView() -> Element {
                         let provider = event.value();
                         let mut query = query.write();
                         query.provider = (!provider.is_empty()).then_some(provider);
-                        query.offset = None;
+                        reset_mail_cursors(&mut cursor_stack.write(), &mut query);
                     },
                     option { value: "", "All providers" }
                     for provider in providers {
@@ -117,7 +138,7 @@ pub fn MailView() -> Element {
                             onchange: move |event| {
                                 let mut query = query.write();
                                 query.include_junk = event.checked();
-                                query.offset = None;
+                                reset_mail_cursors(&mut cursor_stack.write(), &mut query);
                             },
                         }
                         "Include junk"
@@ -142,13 +163,17 @@ pub fn MailView() -> Element {
                     },
                 }
             }
-            if offset > 0 || has_more {
+            if page_number > 1 || next_cursor.is_some() {
                 nav { class: "row", aria_label: "Mail pages",
-                    button { class: "btn secondary btn-xs", disabled: offset == 0,
-                        onclick: move |_| query.write().offset = Some(offset.saturating_sub(PAGE_SIZE)), "Previous" }
-                    span { "Page {offset / PAGE_SIZE + 1}" }
-                    button { class: "btn secondary btn-xs", disabled: !has_more,
-                        onclick: move |_| query.write().offset = offset.checked_add(PAGE_SIZE), "Next" }
+                    button { class: "btn secondary btn-xs", disabled: page_number <= 1,
+                        onclick: move |_| rewind_mail_cursor(&mut cursor_stack.write(), &mut query.write()), "Previous" }
+                    span { "Page {page_number}" }
+                    button { class: "btn secondary btn-xs", disabled: next_cursor.is_none(),
+                        onclick: move |_| {
+                            if let Some(next) = next_cursor.clone() {
+                                advance_mail_cursor(&mut cursor_stack.write(), &mut query.write(), next);
+                            }
+                        }, "Next" }
                 }
             }
         }
@@ -427,5 +452,37 @@ mod tests {
             denied.status = Some(status);
             assert!(mail_selection_revoked(id, &Err(denied)));
         }
+    }
+
+    #[test]
+    fn mail_cursor_stack_advances_rewinds_and_resets_cleanly() {
+        let mut stack = vec![None];
+        let mut query = MailSearchQuery { limit: Some(PAGE_SIZE), offset: Some(10), ..Default::default() };
+        advance_mail_cursor(&mut stack, &mut query, "mail/t1/id1".into());
+        assert_eq!(stack, vec![None, Some("mail/t1/id1".into())]);
+        assert_eq!(query.cursor.as_deref(), Some("mail/t1/id1"));
+        assert_eq!(query.offset, None);
+
+        advance_mail_cursor(&mut stack, &mut query, "mail/t2/id2".into());
+        assert_eq!(stack.len(), 3);
+        assert_eq!(query.cursor.as_deref(), Some("mail/t2/id2"));
+
+        rewind_mail_cursor(&mut stack, &mut query);
+        assert_eq!(stack, vec![None, Some("mail/t1/id1".into())]);
+        assert_eq!(query.cursor.as_deref(), Some("mail/t1/id1"));
+
+        rewind_mail_cursor(&mut stack, &mut query);
+        assert_eq!(stack, vec![None]);
+        assert_eq!(query.cursor, None);
+
+        // Rewinding past page 1 stays on page 1.
+        rewind_mail_cursor(&mut stack, &mut query);
+        assert_eq!(stack, vec![None]);
+        assert_eq!(query.cursor, None);
+
+        advance_mail_cursor(&mut stack, &mut query, "mail/t3/id3".into());
+        reset_mail_cursors(&mut stack, &mut query);
+        assert_eq!(stack, vec![None]);
+        assert_eq!(query.cursor, None);
     }
 }

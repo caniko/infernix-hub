@@ -13,6 +13,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
+    response::Response,
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
@@ -778,12 +779,8 @@ async fn mail_sync(State(state): State<AppState>, Caller(actor): Caller) -> R<Ve
     call!(actor, state.hub.list_mail_accounts(&actor))
 }
 
-async fn messages(
-    State(state): State<AppState>,
-    Caller(actor): Caller,
-    Query(query): Query<MailSearchQuery>,
-) -> R<Vec<MailMessageSummary>> {
-    call!(actor, state.hub.list_mail_messages(&actor, &query))
+async fn messages(State(state): State<AppState>, Caller(actor): Caller, Query(query): Query<MailSearchQuery>) -> Result<Response, ApiErr> {
+    state.hub.list_mail_messages_page(&actor, &query).await.map(crate::list_response).map_err(err(&actor))
 }
 
 async fn message(State(state): State<AppState>, Caller(actor): Caller, Path(id): Path<Uuid>) -> R<MailMessageDetail> {

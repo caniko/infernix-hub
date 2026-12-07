@@ -157,6 +157,16 @@ async fn imports_are_idempotent_and_mail_isolated_by_principal() {
     assert_eq!(dejana_messages[0].subject, "private-dejana");
     assert!(matches!(can.get_mail_message(dejana_messages[0].id).await, Err(ClientError::Api { status: 404, .. })));
 
+    // Verify HTTP x-next-cursor keyset pagination across Can's 2 ingested messages.
+    let first_page = can.list_mail_messages_page(&MailSearchQuery { limit: Some(1), ..Default::default() }).await.unwrap();
+    assert_eq!(first_page.items.len(), 1);
+    let next_cursor = first_page.next_cursor.expect("page 1 must expose x-next-cursor");
+    let second_page =
+        can.list_mail_messages_page(&MailSearchQuery { limit: Some(1), cursor: Some(next_cursor), ..Default::default() }).await.unwrap();
+    assert_eq!(second_page.items.len(), 1);
+    assert_ne!(first_page.items[0].id, second_page.items[0].id);
+    assert_eq!(second_page.next_cursor, None);
+
     server.abort();
     let _ = server.await;
     sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();

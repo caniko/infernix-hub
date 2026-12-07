@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeDelta, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 use contracts::{CalendarAgendaResponse, CalendarEvent, CalendarEventIn, CalendarSource, CalendarSourceUpsert, CalendarSyncResult};
+use futures_util::TryStreamExt;
 use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
@@ -10,6 +11,8 @@ use crate::{Actor, DResult, DomainError, Hub, conflict, decode, decode_one, inva
 
 /// Bump when an existing on-disk snapshot must be fetched and parsed again.
 pub const CALENDAR_SYNC_SCHEMA_VERSION: i32 = 4;
+const CALENDAR_MAX_EVENTS: usize = 5000;
+const CALENDAR_PAYLOAD_BUDGET: usize = 32 * 1024 * 1024;
 
 pub fn calendar_feed_digest(identity: &[&str]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -280,9 +283,8 @@ impl Hub {
         if from >= to || to - from > TimeDelta::days(366) {
             return Err(invalid("calendar_window", "provide a positive calendar window of at most 366 days"));
         }
-        let rows: Vec<CalendarEvent> = decode(
-            sqlx::query_scalar(
-                "select to_jsonb(e) || jsonb_build_object('attendees',attendees_json,'visibility',s.visibility) from calendar_events e
+        let mut stream = sqlx::query_scalar::<_, serde_json::Value>(
+            "select to_jsonb(e) || jsonb_build_object('attendees',attendees_json,'visibility',s.visibility) from calendar_events e
              join calendar_sources s on (s.owner,s.id)=(e.owner,e.source_id) and s.enabled
              where (e.owner=$1 or s.visibility='shared') and (
                  (e.starts_at<$3 and (e.ends_at>$2 or (e.ends_at=e.starts_at and e.starts_at>=$2)))
@@ -296,15 +298,20 @@ impl Hub {
                                  and (base.rdates<>'[]'::jsonb or (base.starts_at<$3 and base.rrule is not null))))
                  ))
              ) limit 5001",
-            )
-            .bind(owner)
-            .bind(from)
-            .bind(to)
-            .fetch_all(&self.db)
-            .await?,
-        )?;
-        if rows.len() > 5000 {
-            return Err(too_many_events());
+        )
+        .bind(owner)
+        .bind(from)
+        .bind(to)
+        .fetch(&self.db);
+        let mut rows = Vec::new();
+        let mut raw_budget = CALENDAR_PAYLOAD_BUDGET;
+        while let Some(raw) = stream.try_next().await? {
+            if rows.len() >= CALENDAR_MAX_EVENTS {
+                return Err(too_many_events());
+            }
+            let event: CalendarEvent = decode_one(raw)?;
+            consume(&mut raw_budget, event_text_bytes(&event.event))?;
+            rows.push(event);
         }
         expand_events(rows, from, to)
     }
@@ -489,7 +496,7 @@ fn expand_events(rows: Vec<CalendarEvent>, from: DateTime<Utc>, to: DateTime<Utc
         }
     }
     let mut budget = 2_000_000;
-    let mut payload_budget = 32 * 1024 * 1024;
+    let mut payload_budget = CALENDAR_PAYLOAD_BUDGET;
     let mut result = Vec::new();
     for mut row in rows {
         let event = &mut row.event;
@@ -556,12 +563,12 @@ fn expand_events(rows: Vec<CalendarEvent>, from: DateTime<Utc>, to: DateTime<Utc
                     occurrence.event.recurrence_id = if all_day { start.date_naive().to_string() } else { start.to_rfc3339() };
                 }
                 result.push(occurrence);
-                if result.len() > 5000 {
+                if result.len() > CALENDAR_MAX_EVENTS {
                     return Err(too_many_events());
                 }
             }
         }
-        if result.len() > 5000 {
+        if result.len() > CALENDAR_MAX_EVENTS {
             return Err(too_many_events());
         }
     }

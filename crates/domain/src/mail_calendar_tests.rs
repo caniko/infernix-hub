@@ -510,6 +510,71 @@ async fn mail_search_matches_websearch_and_literal_substrings_with_filters() {
     assert_eq!(hub.list_mail_messages(&alice, &query).await.unwrap()[0].id, list[2].id);
     query.provider = Some("gmail".into());
     assert!(hub.list_mail_messages(&alice, &query).await.unwrap().is_empty());
+
+    // Keyset pagination: stable tie-breaking on identical received_at, zero drift on concurrent inserts,
+    // and rejection of malformed/cross-collection/offset-combined cursors.
+    let same_ts = now - TimeDelta::minutes(10);
+    let tied_messages: Vec<_> = (0..3)
+        .map(|i| MailMessageIn {
+            message_id_header: Some(format!("<tied-{i}@example.test>")),
+            subject: format!("tied-{i}"),
+            body_text: format!("tied body {i}"),
+            received_at: Some(same_ts),
+            ..Default::default()
+        })
+        .collect();
+    assert_eq!(
+        hub.ingest_mail_messages(&alice, &MailIngestRequest { account_id: main.id, messages: tied_messages }).await.unwrap().inserted,
+        3
+    );
+    let base_query = MailSearchQuery { account_id: Some(main.id), include_junk: true, limit: Some(2), ..Default::default() };
+    let expected_ids: Vec<Uuid> = hub
+        .list_mail_messages(
+            &alice,
+            &MailSearchQuery { account_id: Some(main.id), include_junk: true, limit: Some(20), ..Default::default() },
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(expected_ids.len(), 6);
+
+    let p1 = hub.list_mail_messages_page(&alice, &base_query).await.unwrap();
+    assert_eq!(p1.items.iter().map(|m| m.id).collect::<Vec<_>>(), expected_ids[0..2]);
+    let c1 = p1.next_cursor.clone().expect("page 1 cursor");
+
+    // Ingest a brand-new message newer than page 1 while paginating.
+    let newest = MailMessageIn {
+        message_id_header: Some("<newest-mid-scroll@example.test>".into()),
+        subject: "newest-mid-scroll".into(),
+        body_text: "fresh body".into(),
+        received_at: Some(now + TimeDelta::minutes(5)),
+        ..Default::default()
+    };
+    assert_eq!(
+        hub.ingest_mail_messages(&alice, &MailIngestRequest { account_id: main.id, messages: vec![newest] }).await.unwrap().inserted,
+        1
+    );
+
+    let mut seen = p1.items.iter().map(|m| m.id).collect::<Vec<_>>();
+    let mut cursor = Some(c1.clone());
+    while let Some(next) = cursor {
+        let page = hub.list_mail_messages_page(&alice, &MailSearchQuery { cursor: Some(next), ..base_query.clone() }).await.unwrap();
+        seen.extend(page.items.iter().map(|m| m.id));
+        cursor = page.next_cursor;
+    }
+    assert_eq!(seen, expected_ids, "keyset pagination must neither duplicate nor skip across tied timestamps or concurrent inserts");
+
+    // Reject invalid cursor, wrong collection cursor, and cursor + non-zero offset.
+    for bad in [
+        MailSearchQuery { cursor: Some("not-a-cursor".into()), ..base_query.clone() },
+        MailSearchQuery { cursor: Some(c1.replacen("mail/", "content/", 1)), ..base_query.clone() },
+        MailSearchQuery { cursor: Some(c1), offset: Some(1), ..base_query.clone() },
+    ] {
+        assert!(matches!(hub.list_mail_messages_page(&alice, &bad).await, Err(DomainError::Invalid { .. })));
+    }
+
     drop(hub);
     db.close().await;
     sqlx::query(&format!("drop database {database} with (force)")).execute(&admin).await.unwrap();

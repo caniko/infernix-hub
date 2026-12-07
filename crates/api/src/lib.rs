@@ -1075,7 +1075,7 @@ async fn content_list(State(s): State<AppState>, Caller(a): Caller, Query(query)
     domain::content::list(&s.hub, &a, query).await.map(list_response).map_err(err(&a))
 }
 
-fn list_response<T: serde::Serialize>(page: ListPage<T>) -> Response {
+pub(crate) fn list_response<T: serde::Serialize>(page: ListPage<T>) -> Response {
     let mut response = Json(page.items).into_response();
     if let Some(cursor) = page.next_cursor {
         response.headers_mut().insert(NEXT_CURSOR_HEADER, HeaderValue::try_from(cursor).expect("list cursor is ASCII"));

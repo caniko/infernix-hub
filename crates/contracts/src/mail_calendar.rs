@@ -230,6 +230,8 @@ pub struct MailSearchQuery {
     pub q: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -51,6 +51,9 @@ pub enum Command {
         include_junk: bool,
         #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: u32,
+        /// Continue from a previous paginated search's next_cursor.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     Bi {
         #[arg(long)]
@@ -109,12 +112,14 @@ pub async fn run(client: &HubClient, command: Command) -> Result<()> {
             super::print(transfer.summary);
         }
         Command::Sync => super::print(client.sync_mail().await?),
-        Command::Search { query, include_junk, limit } => {
-            super::print(
-                client
-                    .list_mail_messages(&MailSearchQuery { q: Some(query), include_junk, limit: Some(limit), ..Default::default() })
-                    .await?,
-            );
+        Command::Search { query, include_junk, limit, cursor } => {
+            let search = MailSearchQuery { q: Some(query), include_junk, limit: Some(limit), cursor, ..Default::default() };
+            if search.cursor.is_some() {
+                let page = client.list_mail_messages_page(&search).await?;
+                super::print(json!({ "items": page.items, "next_cursor": page.next_cursor }));
+            } else {
+                super::print(client.list_mail_messages(&search).await?);
+            }
         }
         Command::Bi { digest: true } => super::print(client.post::<_, contracts::MailBiDigest>("/mail/bi/digests", &json!({})).await?),
         Command::Bi { digest: false } => super::print(client.mail_bi_overview().await?),

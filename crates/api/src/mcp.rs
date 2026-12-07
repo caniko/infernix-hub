@@ -189,18 +189,27 @@ fn mail_calendar_tools(hub: HubClient) -> Vec<(Effect, ToolRoute<()>)> {
                 hub.clone(),
                 Tool::new(
                     "hub_mail_search",
-                    "Search your mail. Junk is excluded by default.",
+                    "Search your mail. Junk is excluded by default. Pass cursor for a paginated result with next_cursor.",
                     schema(
                         json!({
                             "q": {"type":"string"}, "account_id": uuid, "provider":{"type":"string"}, "classification":{"type":"string"},
-                            "include_junk":{"type":"boolean"}, "limit":{"type":"integer","minimum":1,"maximum":100}, "offset":{"type":"integer","minimum":0}
+                            "include_junk":{"type":"boolean"}, "limit":{"type":"integer","minimum":1,"maximum":100}, "offset":{"type":"integer","minimum":0},
+                            "cursor":{"type":"string","description":"Opaque continuation cursor from a prior paginated result."}
                         }),
                         &[],
                     ),
                 ),
                 |hub, args| async move {
+                    let paged = args.get("cursor").is_some();
                     let query: contracts::MailSearchQuery = serde_json::from_value(args).map_err(|_| "invalid search parameters")?;
-                    hub.list_mail_messages(&query).await.map(|value| json_text!(value)).map_err(|e| e.to_string())
+                    if paged {
+                        hub.list_mail_messages_page(&query)
+                            .await
+                            .map(|page| json_text!(json!({ "items": page.items, "next_cursor": page.next_cursor })))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        hub.list_mail_messages(&query).await.map(|value| json_text!(value)).map_err(|e| e.to_string())
+                    }
                 },
             ),
         ),

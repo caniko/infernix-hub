@@ -393,8 +393,21 @@ impl Hub {
     }
 
     pub async fn list_mail_messages(&self, actor: &Actor, query: &MailSearchQuery) -> DResult<Vec<MailMessageSummary>> {
+        self.list_mail_messages_page(actor, query).await.map(|page| page.items)
+    }
+
+    pub async fn list_mail_messages_page(
+        &self,
+        actor: &Actor,
+        query: &MailSearchQuery,
+    ) -> DResult<contracts::ListPage<MailMessageSummary>> {
         let owner = self.resolve_owner(actor)?;
         let shared = human_mail_access(actor);
+        let cursor = crate::ListCursor::parse(query.cursor.as_deref(), "mail", false)?;
+        let offset = query.offset.unwrap_or_default();
+        if cursor.is_some() && offset > 0 {
+            return Err(invalid("mail_cursor", "cannot combine cursor with a non-zero offset"));
+        }
         if let Some(id) = query.account_id {
             sqlx::query_scalar::<_, Uuid>("select id from mail_accounts where (owner=$1 or ($3 and visibility='shared')) and id=$2")
                 .bind(&owner)
@@ -411,11 +424,12 @@ impl Hub {
         if q.is_some_and(|q| q.len() > 1024) {
             return Err(invalid("mail_search", "mail search query is too long"));
         }
+        let limit = query.limit.unwrap_or(50).clamp(1, 100) as usize;
         let text_filter = if q.is_some() {
             "and (to_tsvector('simple',coalesce(m.subject,'') || ' ' || coalesce(m.from_addr,'') || ' ' ||
-                  coalesce(m.from_name,'') || ' ' || coalesce(m.body_text,'')) @@ websearch_to_tsquery('simple',$9)
-                  or m.subject ilike $10 escape '!' or m.from_addr ilike $10 escape '!'
-                  or m.from_name ilike $10 escape '!' or m.body_text ilike $10 escape '!')"
+                  coalesce(m.from_name,'') || ' ' || coalesce(m.body_text,'')) @@ websearch_to_tsquery('simple',$11)
+                  or m.subject ilike $12 escape '!' or m.from_addr ilike $12 escape '!'
+                  or m.from_name ilike $12 escape '!' or m.body_text ilike $12 escape '!')"
         } else {
             ""
         };
@@ -424,8 +438,9 @@ impl Hub {
              and ($2::uuid is null or m.account_id=$2) and ($4::text is null or a.provider=$4)
              and ($5::text is null or coalesce(n.user_override_classification,n.classification)=$5)
              and ($6 or not coalesce(n.user_override_junk,n.is_junk))
+             and ($10::uuid is null or m.received_at < $9 or (m.received_at = $9 and m.id > $10))
              {text_filter}
-             order by m.received_at desc,m.id limit $7 offset $8) t",
+             order by m.received_at desc,m.id asc limit $7 offset $8) t",
         );
         let mut statement = sqlx::query_scalar(&sql)
             .bind(owner)
@@ -434,13 +449,15 @@ impl Hub {
             .bind(&query.provider)
             .bind(&query.classification)
             .bind(query.include_junk)
-            .bind(i64::from(query.limit.unwrap_or(50).clamp(1, 100)))
-            .bind(i64::from(query.offset.unwrap_or_default()));
+            .bind((limit + 1) as i64)
+            .bind(i64::from(offset))
+            .bind(cursor.as_ref().and_then(|c| c.at))
+            .bind(cursor.map(|c| c.id));
         if let Some(q) = q {
             statement = statement.bind(q).bind(format!("%{}%", q.replace('!', "!!").replace('%', "!%").replace('_', "!_")));
         }
         let rows = statement.fetch_all(&self.db).await?;
-        decode(rows)
+        Ok(crate::ListCursor::page(decode(rows)?, limit, "mail", |item: &MailMessageSummary| (Some(item.received_at), item.id)))
     }
 
     pub async fn get_mail_message(&self, actor: &Actor, id: Uuid) -> DResult<MailMessageDetail> {
