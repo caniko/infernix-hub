@@ -4,7 +4,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
 use contracts::CalendarEventIn;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
@@ -112,25 +112,48 @@ fn ical_datetime(
         tracing::warn!("unrecognized calendar TZID; using the event timezone or UTC");
         timezone_id(default_zone).unwrap_or(chrono_tz::UTC)
     });
-    let time = timezone
-        .from_local_datetime(&naive)
-        .earliest()
-        .map(|time| time.to_utc())
-        .or_else(|| {
-            // Explicit wall times in a forward gap use the old offset (RFC 5545 §3.3.5).
-            let (_, before) = GapInfo::new(&naive, &timezone)?.begin?;
-            naive.checked_sub_offset(before.fix()).map(|utc| utc.and_utc())
-        })
-        .ok_or_else(malformed)?;
+    let time = resolve_local_datetime(naive, timezone).ok_or_else(malformed)?;
     Ok((time, timezone.name().into(), false, tzid.map(|_| naive)))
 }
 
-fn ical_duration(value: &str) -> io::Result<Duration> {
+fn resolve_local_datetime(naive: NaiveDateTime, timezone: Tz) -> Option<DateTime<Utc>> {
+    timezone.from_local_datetime(&naive).earliest().map(|time| time.to_utc()).or_else(|| {
+        // Explicit wall times in a forward gap use the old offset (RFC 5545 §3.3.5).
+        let (_, before) = GapInfo::new(&naive, &timezone)?.begin?;
+        naive.checked_sub_offset(before.fix()).map(|utc| utc.and_utc())
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct IcalDuration {
+    days: u64,
+    time_secs: i64,
+}
+
+impl IcalDuration {
+    fn add_to(self, start: DateTime<Utc>, local: Option<NaiveDateTime>, zone: Tz) -> Option<DateTime<Utc>> {
+        // RFC 5545 §3.3.6: nominal days/weeks advance wall-clock calendar dates in the event's
+        // local timezone across DST transitions; hour/minute/second units add exact elapsed time.
+        if self.days > 0
+            && zone != chrono_tz::UTC
+            && let Some(local) = local
+        {
+            let target_local = local.checked_add_days(Days::new(self.days))?;
+            let day_end = resolve_local_datetime(target_local, zone)?;
+            return day_end.checked_add_signed(Duration::try_seconds(self.time_secs)?);
+        }
+        let total_secs = i64::try_from(self.days).ok()?.checked_mul(86400)?.checked_add(self.time_secs)?;
+        start.checked_add_signed(Duration::try_seconds(total_secs)?)
+    }
+}
+
+fn ical_duration(value: &str) -> io::Result<IcalDuration> {
     let fail = || invalid("invalid calendar duration");
     let value = value.strip_prefix('+').unwrap_or(value).strip_prefix('P').ok_or_else(fail)?;
     let mut time = false;
     let mut number = String::new();
-    let mut seconds = 0i64;
+    let mut days = 0u64;
+    let mut time_secs = 0i64;
     let mut last = i64::MAX;
     for ch in value.chars() {
         if ch.is_ascii_digit() {
@@ -142,7 +165,7 @@ fn ical_duration(value: &str) -> io::Result<Duration> {
             continue;
         }
         let unit = match (time, ch) {
-            (false, 'W') if seconds == 0 => 604800,
+            (false, 'W') if days == 0 && time_secs == 0 => 604800,
             (false, 'D') if last != 604800 => 86400,
             (true, 'H') if last != 604800 => 3600,
             (true, 'M') => 60,
@@ -153,13 +176,29 @@ fn ical_duration(value: &str) -> io::Result<Duration> {
             return Err(fail());
         }
         last = unit;
-        seconds = number.parse::<i64>().ok().and_then(|n| n.checked_mul(unit)).and_then(|n| n.checked_add(seconds)).ok_or_else(fail)?;
+        match ch {
+            'W' => {
+                let n: u64 = number.parse().map_err(|_| fail())?;
+                days = n.checked_mul(7).and_then(|d| d.checked_add(days)).ok_or_else(fail)?;
+            }
+            'D' => {
+                let n: u64 = number.parse().map_err(|_| fail())?;
+                days = n.checked_add(days).ok_or_else(fail)?;
+            }
+            _ => {
+                time_secs =
+                    number.parse::<i64>().ok().and_then(|n| n.checked_mul(unit)).and_then(|n| n.checked_add(time_secs)).ok_or_else(fail)?;
+            }
+        }
         number.clear();
     }
     if !number.is_empty() || last == i64::MAX || value.ends_with('T') {
         return Err(fail());
     }
-    Duration::try_seconds(seconds).ok_or_else(fail)
+    // Validate total elapsed seconds still fit in chrono::Duration.
+    let total_secs = i64::try_from(days).ok().and_then(|d| d.checked_mul(86400)).and_then(|s| s.checked_add(time_secs)).ok_or_else(fail)?;
+    Duration::try_seconds(total_secs).ok_or_else(fail)?;
+    Ok(IcalDuration { days, time_secs })
 }
 
 fn occurrence_key(value: &str, parameters: &str, timezone: &str, aliases: &BTreeMap<String, Tz>) -> io::Result<String> {
@@ -181,9 +220,10 @@ fn recurrence_dates<'a>(
             }
             if let Some((start, end)) = value.split_once('/').filter(|_| allow_periods) {
                 let fail = || invalid("invalid calendar recurrence period");
-                let (start, zone, all_day, _) = ical_datetime(start, parameters, timezone, aliases)?;
+                let (start, zone, all_day, start_local) = ical_datetime(start, parameters, timezone, aliases)?;
                 let end = if end.starts_with(['P', '+']) {
-                    start.checked_add_signed(ical_duration(end)?).ok_or_else(fail)?
+                    let tz = timezone_id(&zone).unwrap_or(chrono_tz::UTC);
+                    ical_duration(end)?.add_to(start, start_local, tz).ok_or_else(fail)?
                 } else {
                     ical_datetime(end, parameters, &zone, aliases)?.0
                 };
@@ -215,8 +255,12 @@ fn event(properties: &[(String, String, String)], aliases: &BTreeMap<String, Tz>
     let ends_at = if let Some((par, val)) = field("DTEND") {
         ical_datetime(val, par, &timezone, aliases)?.0
     } else {
-        let duration = field("DURATION").map(|(_, value)| ical_duration(value)).transpose()?.unwrap_or(Duration::days(i64::from(all_day)));
-        starts_at.checked_add_signed(duration).ok_or_else(|| invalid("calendar end date out of range"))?
+        let duration = field("DURATION")
+            .map(|(_, value)| ical_duration(value))
+            .transpose()?
+            .unwrap_or(IcalDuration { days: u64::from(all_day), time_secs: 0 });
+        let tz = timezone_id(&timezone).unwrap_or(chrono_tz::UTC);
+        duration.add_to(starts_at, dtstart_local, tz).ok_or_else(|| invalid("calendar end date out of range"))?
     };
     let dates = |key| {
         recurrence_dates(
@@ -709,5 +753,51 @@ mod tests {
         assert_eq!((events[1].uid.as_str(), events[1].recurrence_id.as_str()), ("ical-time", "2026-04-02T09:00:00+02:00"));
         assert_eq!(events[1].starts_at.to_rfc3339(), "2026-04-02T07:00:00+00:00");
         assert_eq!(events[2].exdates, ["2026-04-04"]);
+    }
+
+    #[test]
+    fn timed_nominal_day_durations_preserve_wall_clock_across_dst_while_hours_stay_exact() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:spring-day\r\n\
+SUMMARY:Spring P1D\r\n\
+DTSTART;TZID=Europe/Berlin:20260328T100000\r\n\
+DURATION:P1D\r\n\
+RDATE;VALUE=PERIOD;TZID=Europe/Berlin:20260328T100000/P1DT2H\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:spring-hours\r\n\
+SUMMARY:Spring PT24H\r\n\
+DTSTART;TZID=Europe/Berlin:20260328T100000\r\n\
+DURATION:PT24H\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:fall-day\r\n\
+SUMMARY:Fall P1D\r\n\
+DTSTART;TZID=Europe/Berlin:20261024T100000\r\n\
+DURATION:P1D\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:fall-hours\r\n\
+SUMMARY:Fall PT24H\r\n\
+DTSTART;TZID=Europe/Berlin:20261024T100000\r\n\
+DURATION:PT24H\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let events = parse_ics(ics).unwrap();
+        assert_eq!(events.len(), 4);
+        // Spring forward (2026-03-29): 10:00 CET (+01) -> 10:00 CEST (+02) = 08:00Z (23h elapsed).
+        assert_eq!(events[0].starts_at.to_rfc3339(), "2026-03-28T09:00:00+00:00");
+        assert_eq!(events[0].ends_at.to_rfc3339(), "2026-03-29T08:00:00+00:00");
+        assert_eq!(events[0].rdates, ["2026-03-28T09:00:00+00:00/2026-03-29T10:00:00+00:00"]);
+        // Exact 24h across spring forward -> 11:00 CEST = 09:00Z.
+        assert_eq!(events[1].ends_at.to_rfc3339(), "2026-03-29T09:00:00+00:00");
+        // Fall back (2026-10-25): 10:00 CEST (+02) -> 10:00 CET (+01) = 09:00Z (25h elapsed).
+        assert_eq!(events[2].starts_at.to_rfc3339(), "2026-10-24T08:00:00+00:00");
+        assert_eq!(events[2].ends_at.to_rfc3339(), "2026-10-25T09:00:00+00:00");
+        // Exact 24h across fall back -> 09:00 CET = 08:00Z.
+        assert_eq!(events[3].ends_at.to_rfc3339(), "2026-10-25T08:00:00+00:00");
     }
 }
