@@ -209,42 +209,58 @@ struct View {
     operation_statuses: Vec<String>,
 }
 
-/// Fold one page into the state and return the popups it announces.
-///
-/// A feed only carries rows whose `seq` moved, so every `open` row in it is new
-/// or reopened. The startup snapshot is the same call: the caller drops these
-/// popups and announces the backlog as one line instead.
-fn apply(state: &mut State, page: NotificationPage) -> Vec<Popup> {
+fn toast_worthy(item: &Notification) -> bool {
+    item.open && matches!(item.severity, Severity::Warning | Severity::Critical)
+}
+
+/// An incremental feed announces new or reopened rows. Startup announces the
+/// entire alert backlog, including rows beyond the snapshot page.
+fn apply_feed(state: &mut State, page: NotificationPage, snapshot: bool) -> (usize, Vec<Popup>) {
+    let alerts = || page.items.iter().filter(|item| toast_worthy(item));
+    let count = alerts().count();
+    let (count, popups) = if snapshot {
+        let startup_alerts = usize::try_from(page.warning.saturating_add(page.critical)).unwrap_or(usize::MAX).max(count);
+        let summary = (startup_alerts > 0)
+            .then(|| Popup {
+                title: "Fleetix Hub".into(),
+                body: format!("{startup_alerts} recent open hub alerts"),
+                critical: page.critical > 0 || alerts().any(|item| item.severity == Severity::Critical),
+            })
+            .into_iter()
+            .collect();
+        (startup_alerts, summary)
+    } else if count > POPUP_LIMIT {
+        (
+            count,
+            vec![Popup {
+                title: "Fleetix Hub".into(),
+                body: format!("{count} new hub notifications"),
+                critical: alerts().any(|item| item.severity == Severity::Critical),
+            }],
+        )
+    } else {
+        let popups = alerts()
+            .map(|item| Popup { title: item.title.clone(), body: item.body.clone(), critical: item.severity == Severity::Critical })
+            .collect();
+        (count, popups)
+    };
+
     state.cursor = Some(page.cursor);
     state.open = page.open;
     state.critical = page.critical;
-    for item in &page.items {
+    for item in page.items {
         match state.items.iter().position(|known| known.id == item.id) {
-            Some(at) if item.open => state.items[at] = item.clone(),
+            Some(at) if item.open => state.items[at] = item,
             Some(at) => {
                 state.items.remove(at);
             }
-            None if item.open => state.items.push(item.clone()),
+            None if item.open => state.items.push(item),
             None => {}
         }
     }
     state.items.sort_by_key(|item| std::cmp::Reverse(item.seq));
     state.items.truncate(MENU_ROWS);
-
-    let popups: Vec<Popup> = page
-        .items
-        .iter()
-        .filter(|item| item.open)
-        .map(|item| Popup { title: item.title.clone(), body: item.body.clone(), critical: item.severity == Severity::Critical })
-        .collect();
-    if popups.len() > POPUP_LIMIT {
-        return vec![Popup {
-            title: "Fleetix Hub".into(),
-            body: format!("{} new hub notifications", popups.len()),
-            critical: popups.iter().any(|popup| popup.critical),
-        }];
-    }
-    popups
+    (count, popups)
 }
 
 fn provider_menu_entries(state: &State) -> Vec<ProviderMenuEntry> {
@@ -937,8 +953,7 @@ async fn main() -> Result<()> {
             set_feed_offline(&mut state, false);
             let _ = worker.refresh.try_send(());
         }
-        let count = if snapshot { page.open.max(0) as usize } else { page.items.iter().filter(|item| item.open).count() };
-        let popups = apply(&mut state, page);
+        let (count, popups) = apply_feed(&mut state, page, snapshot);
         let _ = handle.update(|tray| tray.view = view(&state)).await;
         let active = quiet && (count > 0 || held > 0) && gaming().await;
         if quiet {
@@ -947,19 +962,9 @@ async fn main() -> Result<()> {
         if let Some(notifier) = &notifier {
             if active {
                 continue;
-            } else if snapshot {
-                if state.open > 0 {
-                    let summary = Popup {
-                        title: "Fleetix Hub".into(),
-                        body: format!("{} open hub notifications", state.open),
-                        critical: state.critical > 0,
-                    };
-                    notifier.popup(&summary).await;
-                }
-            } else {
-                for popup in &popups {
-                    notifier.popup(popup).await;
-                }
+            }
+            for popup in &popups {
+                notifier.popup(popup).await;
             }
         }
     }
@@ -1059,7 +1064,24 @@ mod tests {
     }
 
     fn page(cursor: i64, open: i64, critical: i64, items: Vec<Notification>) -> NotificationPage {
-        NotificationPage { items, cursor, open, critical }
+        NotificationPage { items, cursor, open, warning: 0, critical }
+    }
+
+    fn apply(state: &mut State, page: NotificationPage) -> Vec<Popup> {
+        apply_feed(state, page, false).1
+    }
+
+    #[test]
+    fn startup_alerts_include_open_alerts_outside_the_snapshot_page() {
+        for (warning, critical) in [(1, 0), (0, 1)] {
+            let items = (2..=201).map(|seq| note(seq as u128, seq, "Info", Severity::Info, true)).collect();
+            let page = NotificationPage { warning, ..page(201, 201, critical, items) };
+            let (count, popups) = apply_feed(&mut State::default(), page, true);
+            assert_eq!(count, 1);
+            assert_eq!(popups.len(), 1);
+            assert_eq!(popups[0].body, "1 recent open hub alerts");
+            assert_eq!(popups[0].critical, critical > 0);
+        }
     }
 
     #[test]
@@ -1125,12 +1147,26 @@ mod tests {
     #[test]
     fn apply_summarises_more_than_three_new_rows() {
         let mut state = State::default();
-        let items = (0..4).map(|i| note(i, i as i64 + 1, &format!("row {i}"), Severity::Info, true)).collect();
+        let items = (0..4).map(|i| note(i, i as i64 + 1, &format!("row {i}"), Severity::Warning, true)).collect();
         let popups = apply(&mut state, page(4, 4, 0, items));
         assert_eq!(popups.len(), 1);
         assert_eq!(popups[0].body, "4 new hub notifications");
         assert!(!popups[0].critical);
         assert_eq!(view(&state).menu.len(), 4);
+    }
+
+    #[test]
+    fn info_stays_in_the_menu_without_counting_towards_toasts() {
+        let mut state = State::default();
+        let mut items: Vec<_> = (0..4).map(|i| note(i, i as i64 + 1, &format!("info {i}"), Severity::Info, true)).collect();
+        assert!(apply(&mut state, page(4, 4, 0, items.clone())).is_empty());
+        assert_eq!(view(&state).menu.len(), 4);
+        items.push(note(4, 5, "Warning", Severity::Warning, true));
+        items.push(note(5, 6, "Critical", Severity::Critical, true));
+        let popups = apply(&mut state, page(6, 6, 1, items));
+        assert_eq!(popups.iter().map(|p| (p.title.as_str(), p.critical)).collect::<Vec<_>>(), [("Warning", false), ("Critical", true)]);
+        assert_eq!(state.open, 6);
+        assert_eq!(view(&state).menu.len(), 5);
     }
 
     #[test]

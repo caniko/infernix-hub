@@ -1123,9 +1123,9 @@ pub struct ObserveRenewalIn {
 
 wire_enum!(Severity { Info = "info", Warning = "warning", Critical = "critical" });
 
-/// One condition the operator should see. `seq` is the long-poll cursor and
-/// moves on every change; `open` is derived server-side from the three
-/// timestamps (unresolved, unacknowledged, not snoozed into the future).
+/// One condition the operator should see. `seq` is the long-poll cursor;
+/// background evidence updates can leave it unchanged. `open` means unresolved,
+/// unacknowledged, and not snoozed into the future.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Notification {
     pub id: Uuid,
@@ -1165,12 +1165,14 @@ pub struct RaiseNotificationIn {
 }
 
 /// Rows newer than the caller's cursor, newest first, plus the cursor to send
-/// back. `open` and `critical` always count *all* open rows.
+/// back. `open`, `warning`, and `critical` count across all open rows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NotificationPage {
     pub items: Vec<Notification>,
     pub cursor: i64,
     pub open: i64,
+    #[serde(default)]
+    pub warning: i64,
     pub critical: i64,
 }
 

@@ -76,6 +76,33 @@ pub struct IssueUpdateRequest {
     pub reopen: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PaperclipIssueView {
+    pub status: String,
+    pub interruption: Option<PaperclipInterruption>,
+    pub execution_blocker: Option<PaperclipExecutionBlocker>,
+    pub blocker_attention: Option<PaperclipAttention>,
+    pub review_attention: Option<PaperclipAttention>,
+    pub successful_run_handoff: Option<PaperclipAttention>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PaperclipInterruption {
+    pub state: Option<String>,
+    pub responsibility: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaperclipExecutionBlocker {}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PaperclipAttention {
+    pub state: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub company_id: String,
@@ -115,6 +142,9 @@ pub struct ApprovalView {
 #[async_trait]
 pub trait Paperclip: Send + Sync {
     async fn create_issue(&self, req: &IssueRequest) -> PortResult<ForeignRef>;
+    async fn get_issue(&self, _id: &str) -> PortResult<PaperclipIssueView> {
+        Err(PortError::Unsupported("Paperclip issue reads are unavailable".into()))
+    }
     async fn comment_issue(&self, _req: &IssueCommentRequest) -> PortResult<ForeignRef> {
         Err(PortError::Unsupported("Paperclip issue comments are unavailable".into()))
     }

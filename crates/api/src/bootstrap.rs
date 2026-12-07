@@ -133,11 +133,21 @@ impl Settings {
                 Some(v) => Some(v.parse().with_context(|| format!("HUB_SUMMARY_STALE_HOURS must be a number of hours, got {v}"))?),
             },
             company_id: env("HUB_COMPANY_ID"),
-            fleet_issues: env("HUB_FLEET_ISSUE_COMPANY_ID").map(|company_id| domain::FleetIssues {
-                company_id,
-                project_id: env("HUB_FLEET_ISSUE_PROJECT_ID"),
-                assignee_agent_id: env("HUB_FLEET_ISSUE_AGENT_ID"),
-            }),
+            fleet_issues: env("HUB_FLEET_ISSUE_COMPANY_ID")
+                .map(|company_id| -> anyhow::Result<_> {
+                    let mut route = domain::FleetIssues {
+                        company_id,
+                        project_id: env("HUB_FLEET_ISSUE_PROJECT_ID"),
+                        assignee_agent_id: env("HUB_FLEET_ISSUE_AGENT_ID"),
+                        ..Default::default()
+                    };
+                    if let Some(value) = env("HUB_FLEET_ESCALATION_TIMEOUT_SECS") {
+                        route.escalation_timeout_secs =
+                            value.parse().context("HUB_FLEET_ESCALATION_TIMEOUT_SECS must be a nonnegative integer")?;
+                    }
+                    Ok(route)
+                })
+                .transpose()?,
             paperclip: mode("HUB_PAPERCLIP")?,
             windmill: mode("HUB_WINDMILL")?,
             comfy: mode("HUB_COMFY")?,
@@ -561,7 +571,6 @@ async fn build_with_config_policy(
         topics: Arc::new(BTreeMap::new()),
         providers: Arc::new(providers),
         notified: Arc::new(tokio::sync::Notify::new()),
-        expected_offline_hosts: Default::default(),
         feeds: Default::default(),
         worker_enabled: Default::default(),
         worker_started_at: Default::default(),

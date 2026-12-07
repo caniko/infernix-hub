@@ -1,11 +1,9 @@
 //! Notifications: one row per condition, level-triggered by a producer and
 //! owned by the operator afterwards.
 //!
-//! A producer's only write is the upsert: a condition that is still true and
-//! unchanged touches nothing (no popup, and an acknowledgement survives), while
-//! a changed or returning one reopens and bumps `seq`. `sync` closes the set by
-//! resolving the rows a source no longer reports. `seq` is the long-poll cursor,
-//! so every change here wakes the waiters after its transaction commits.
+//! Unchanged conditions touch nothing. Automated alerts update quietly unless
+//! they escalate or return after resolution. `sync` resolves rows a producer
+//! no longer reports. `seq` is the long-poll cursor.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +19,7 @@ use uuid::Uuid;
 use crate::{Actor, DResult, DomainError, Hub, audit, decode, decode_one, invalid};
 
 mod fleet_issues;
-pub use fleet_issues::{rearm_permanent_dead_fleet_creates, record_fleet_episode_issue};
+pub use fleet_issues::{rearm_permanent_dead_fleet_creates, reconcile_fleet_episode_escalations, record_fleet_episode_issue};
 
 #[cfg(test)]
 #[test]
@@ -185,7 +183,7 @@ async fn upsert(
     config: &crate::HubConfig,
     owner: Option<&str>,
     raise: &Raise,
-    hide_foreign_owner: bool,
+    manual: bool,
 ) -> DResult<usize> {
     let company_id = &config.company_id;
     // All callers hold the writer lock through commit.
@@ -200,7 +198,7 @@ async fn upsert(
     .fetch_optional(&mut **tx)
     .await?;
     if let Some(foreign_owner) = collision {
-        if foreign_owner && hide_foreign_owner {
+        if foreign_owner && manual {
             return Err(DomainError::NotFound("notification"));
         }
         return Err(invalid("invalid_dedupe_key", "key belongs to another notification owner or source"));
@@ -222,7 +220,7 @@ async fn upsert(
         (false, Vec::new())
     };
 
-    let mut changed = upsert_rows(tx, company_id, owner, &raise.source, std::slice::from_ref(raise), historical).await?;
+    let mut changed = upsert_rows(tx, company_id, owner, &raise.source, std::slice::from_ref(raise), historical, manual).await?;
     if day.is_some() {
         // Supersession announces the resolution without making an old summary fresh.
         if !older_keys.is_empty() {
@@ -253,6 +251,7 @@ async fn upsert_rows(
     source: &str,
     rows: &[Raise],
     historical: bool,
+    manual: bool,
 ) -> DResult<usize> {
     if rows.is_empty() {
         return Ok(0);
@@ -265,21 +264,24 @@ async fn upsert_rows(
          on conflict (company_id, dedupe_key) do update set
            severity = excluded.severity, title = excluded.title, body = excluded.body,
            subject_type = excluded.subject_type, subject_id = excluded.subject_id,
-           url = case when excluded.source = 'fleet' and notifications.resolved_at is null
-                      then coalesce(excluded.url, notifications.url) else excluded.url end,
+           url = excluded.url,
            (read_at, seq) = (
                select case when preserve_ack then notifications.read_at end,
                       case when preserve_ack then notifications.seq else nextval('notifications_seq') end
                from (select notifications.resolved_at is null
-                            and starts_with(excluded.source, 'providers-health:')
-                            and notifications.severity = excluded.severity
+                            and not $13 and excluded.source not in ('summary', 'canon')
+                            and not (starts_with(excluded.source, 'providers:')
+                                     and notifications.subject_id is null and excluded.subject_id is not null)
+                            and array_position(array['info', 'warning', 'critical'], excluded.severity)
+                                <= array_position(array['info', 'warning', 'critical'], notifications.severity)
                      as preserve_ack) incident
            ),
            resolved_at = case when $4 then coalesce(notifications.resolved_at, now()) end, updated_at = now()
          where notifications.owner is not distinct from excluded.owner and notifications.source = excluded.source and
            ((not $4 and notifications.resolved_at is not null)
             or (notifications.severity, notifications.title, notifications.body)
-                is distinct from (excluded.severity, excluded.title, excluded.body))",
+                is distinct from (excluded.severity, excluded.title, excluded.body)
+            or (excluded.source = 'fleet' and notifications.url is distinct from excluded.url))",
     )
     .bind(company_id)
     .bind(source)
@@ -293,6 +295,7 @@ async fn upsert_rows(
     .bind(rows.iter().map(|r| r.subject_type.as_deref()).collect::<Vec<_>>())
     .bind(rows.iter().map(|r| r.subject_id.as_deref()).collect::<Vec<_>>())
     .bind(rows.iter().map(|r| r.url.as_deref()).collect::<Vec<_>>())
+    .bind(manual)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected() as usize)
@@ -301,16 +304,43 @@ async fn upsert_rows(
 /// One producer pass: upsert the current set for `source`, then resolve every
 /// row of that source the pass did not mention. Returns how many rows changed.
 pub async fn sync(hub: &Hub, source: &str, current: Vec<Raise>) -> DResult<usize> {
-    sync_owned(hub, None, source, current, &[]).await
+    sync_keeping(hub, source, current, &[]).await
 }
 
 /// `sync`, except for unmentioned keys in `keep`. Entries ending in `:` are
 /// prefixes, all others are exact keys.
 pub async fn sync_keeping(hub: &Hub, source: &str, current: Vec<Raise>, keep: &[String]) -> DResult<usize> {
-    sync_owned(hub, None, source, current, keep).await
+    sync_owned(hub, None, source, current, keep, false, &BTreeMap::new()).await
 }
 
-async fn sync_owned(hub: &Hub, owner: Option<&str>, source: &str, current: Vec<Raise>, keep: &[String]) -> DResult<usize> {
+/// Publish a fleet snapshot and retain its observation times for routed episodes.
+pub async fn sync_fleet(hub: &Hub, snapshot: Result<&FleetStatus, String>, now: DateTime<Utc>) -> DResult<usize> {
+    let mut observed = BTreeMap::<String, DateTime<Utc>>::new();
+    let (current, keep) = match snapshot {
+        Ok(status) => {
+            let current = fleet_snapshot_raises(status, now, |key, at| {
+                observed.entry(key_safe(key)).and_modify(|previous| *previous = (*previous).max(at)).or_insert(at);
+            });
+            (current, fleet_keep_keys(status))
+        }
+        Err(error) => {
+            let raise = fleet_unreadable(&error);
+            observed.insert(raise.dedupe_key.clone(), now);
+            (vec![raise], fleet_unreadable_keep_prefixes())
+        }
+    };
+    sync_owned(hub, None, "fleet", current, &keep, false, &observed).await
+}
+
+async fn sync_owned(
+    hub: &Hub,
+    owner: Option<&str>,
+    source: &str,
+    current: Vec<Raise>,
+    keep: &[String],
+    manual: bool,
+    observed: &BTreeMap<String, DateTime<Utc>>,
+) -> DResult<usize> {
     if current.iter().any(|raise| raise.source != source) {
         return Err(invalid("invalid_source", "notification must belong to the syncing source"));
     }
@@ -318,6 +348,11 @@ async fn sync_owned(hub: &Hub, owner: Option<&str>, source: &str, current: Vec<R
     let route = hub.config.fleet_issues.as_ref().filter(|_| source == "fleet");
     let mut tx = hub.db.begin().await?;
     lock_writers(&mut tx).await?;
+    let current = if let Some(route) = route {
+        fleet_issues::sync_episodes(&mut tx, &hub.config.company_id, route, current, keep, observed).await?
+    } else {
+        current
+    };
     let keys: Vec<&str> = current.iter().map(|r| r.dedupe_key.as_str()).collect();
     if !keys.is_empty()
         && sqlx::query_scalar(
@@ -339,37 +374,37 @@ async fn sync_owned(hub: &Hub, owner: Option<&str>, source: &str, current: Vec<R
             changed += upsert(&mut tx, &hub.config, owner, raise, false).await?;
         }
     } else {
-        changed = upsert_rows(&mut tx, &hub.config.company_id, owner, source, &current, false).await?;
+        changed = upsert_rows(&mut tx, &hub.config.company_id, owner, source, &current, false, manual).await?;
     }
-    if let Some(route) = route {
-        // When several failed nightly runs arrive in one pass, only the last
-        // run represents their shared episode. Keep each notification row.
-        let conditions: BTreeMap<_, _> = current.iter().map(|r| (fleet_issues::condition(&r.dedupe_key), r)).collect();
-        for raise in conditions.into_values() {
-            changed += fleet_issues::reconcile_fleet_episode(&mut tx, &hub.config.company_id, route, raise).await?;
-        }
+    if route.is_some() {
+        sqlx::query(
+            "update fleet_issue_episodes e set notification_id = n.id
+             from notifications n
+             where e.company_id = $1 and e.state = 'open' and e.escalated_at is not null
+               and n.company_id = e.company_id and n.dedupe_key = e.dedupe_key and n.source = 'fleet'
+               and e.notification_id is distinct from n.id",
+        )
+        .bind(&hub.config.company_id)
+        .execute(&mut *tx)
+        .await?;
     }
-    let resolved: Vec<(Uuid, String, String)> = sqlx::query_as(
+    let resolved = sqlx::query(
         "update notifications
          set resolved_at = now(), seq = nextval('notifications_seq'), updated_at = now()
          where company_id = $1 and source = $2 and resolved_at is null and dedupe_key <> all($3) and owner is not distinct from $4
-           and not exists (select 1 from unnest($5::text[]) p
+           and (not exists (select 1 from unnest($5::text[]) p
                            where case when right(p, 1) = ':' then starts_with(dedupe_key, p) else dedupe_key = p end)
-         returning id, dedupe_key, title",
+                or ($6 and severity <> 'info' and not starts_with(dedupe_key, 'fleet:op:') and not starts_with(dedupe_key, 'fleet:warn:')))",
     )
     .bind(&hub.config.company_id)
     .bind(source)
     .bind(&keys)
     .bind(owner)
     .bind(keep)
-    .fetch_all(&mut *tx)
+    .bind(route.is_some())
+    .execute(&mut *tx)
     .await?;
-    changed += resolved.len();
-    if route.is_some() {
-        for (id, key, title) in resolved {
-            fleet_issues::resolve(&mut tx, id, &key, &title).await?;
-        }
-    }
+    changed += resolved.rows_affected() as usize;
     if source == "fleet" {
         fleet_issues::rearm_dead_recoveries(&mut tx, &hub.config.company_id).await?;
     }
@@ -381,16 +416,15 @@ async fn sync_owned(hub: &Hub, owner: Option<&str>, source: &str, current: Vec<R
 }
 
 const PAPERCLIP_ROUTING_ERROR: &str = "paperclip:routing:error";
-const PAPERCLIP_DELIVERY_ERROR: &str = "paperclip:delivery:error";
 
-async fn report_paperclip_error(hub: &Hub, key: &str, title: &str, detail: &str) -> DResult<()> {
+pub async fn report_paperclip_routing_error(hub: &Hub, detail: &str) -> DResult<()> {
     raise(
         hub,
         &Raise {
             source: "paperclip".into(),
-            dedupe_key: key.into(),
+            dedupe_key: PAPERCLIP_ROUTING_ERROR.into(),
             severity: Severity::Critical,
-            title: title.into(),
+            title: "Paperclip routing error".into(),
             body: detail.into(),
             subject_type: None,
             subject_id: None,
@@ -401,20 +435,46 @@ async fn report_paperclip_error(hub: &Hub, key: &str, title: &str, detail: &str)
     Ok(())
 }
 
-pub async fn report_paperclip_routing_error(hub: &Hub, detail: &str) -> DResult<()> {
-    report_paperclip_error(hub, PAPERCLIP_ROUTING_ERROR, "Paperclip routing error", detail).await
-}
-
-pub async fn report_paperclip_delivery_error(hub: &Hub, detail: &str) -> DResult<()> {
-    report_paperclip_error(hub, PAPERCLIP_DELIVERY_ERROR, "Paperclip delivery error", detail).await
-}
-
 pub async fn clear_paperclip_routing_error(hub: &Hub) -> DResult<usize> {
-    sync_keeping(hub, "paperclip", vec![], &[PAPERCLIP_DELIVERY_ERROR.into()]).await
+    sync_keeping(hub, "paperclip", vec![], &["paperclip:delivery:error".into()]).await
 }
 
-pub async fn clear_paperclip_delivery_error(hub: &Hub) -> DResult<usize> {
-    sync_keeping(hub, "paperclip", vec![], &[PAPERCLIP_ROUTING_ERROR.into()]).await
+pub async fn resolve_retired_alerts(hub: &Hub) -> DResult<usize> {
+    let mut tx = hub.db.begin().await?;
+    lock_writers(&mut tx).await?;
+    let provider_alerts: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        "select id, source, dedupe_key, subject_id from notifications
+         where company_id = $1 and owner is null and resolved_at is null
+           and (starts_with(source, 'providers:') or starts_with(source, 'providers-health:'))",
+    )
+    .bind(&hub.config.company_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let retired: Vec<_> = provider_alerts
+        .into_iter()
+        .filter_map(|(id, source, key, subject_id)| {
+            let legacy_quota = source.starts_with("providers:") && subject_id.is_none();
+            (legacy_quota || !crate::providers::is_current_provider_alert_key(&source, &key)).then_some(id)
+        })
+        .collect();
+    let changed = sqlx::query(
+        "update notifications set resolved_at = now(), seq = nextval('notifications_seq'), updated_at = now()
+         where company_id = $1 and owner is null and resolved_at is null
+           and (starts_with(source, 'providers-poller:')
+                or (source = 'fleet' and starts_with(dedupe_key, 'fleet:warn:'))
+                or id = any($2)
+                or (source = 'paperclip' and dedupe_key = 'paperclip:delivery:error'))",
+    )
+    .bind(&hub.config.company_id)
+    .bind(&retired)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as usize;
+    tx.commit().await?;
+    if changed > 0 {
+        hub.notified.notify_waiters();
+    }
+    Ok(changed)
 }
 
 // ── Producers ───────────────────────────────────────────────────────────────
@@ -581,12 +641,77 @@ pub async fn today_with_stalled(hub: &Hub, today: &Today) -> DResult<Vec<Raise>>
         subject_id: Some(owner_id.to_string()),
         url: None,
     }));
+    raises.extend(dead_outbox_raises(hub).await?);
     Ok(merge_same_key(raises))
 }
 
-/// One raise per Today row the operator must act on: reviews, failed
-/// operations, overdue interactions, renewals and opportunities.
-/// `due_releases` and `active_production` are informational and never notify.
+async fn dead_outbox_raises(hub: &Hub) -> DResult<Vec<Raise>> {
+    // Today caps its diagnostic rows across all kinds of failure and retry.
+    // Alerts instead cover every dead job that still needs attention.
+    let rows: Vec<(String, i64, Vec<String>, String)> = sqlx::query_as(
+        "with dead as (
+            select o.id, o.topic, o.last_error, o.created_at, split_part(o.topic, '.', 1) as service
+            from outbox o
+            where o.state = 'dead' and o.last_error is distinct from 'generation cancelled'
+              and not exists (
+                  select 1 from generation_requests g join generation_requests newer
+                    on newer.content_item_id is not distinct from g.content_item_id
+                   and newer.persona_id is not distinct from g.persona_id
+                   and newer.workflow_id = g.workflow_id
+                   and newer.created_at > g.created_at and newer.state = 'succeeded'
+                  where g.id::text = case o.topic
+                      when 'pipeline_run' then o.payload #>> '{request,generation_request_id}'
+                      when 'windmill.run_generation' then o.payload ->> 'generation_request_id'
+                  end
+              )
+              and not exists (
+                  select 1 from fleet_issue_episodes e
+                  where e.id::text = o.payload->>'episode_id' and e.state = 'resolved'
+                    and split_part(o.idempotency_key, ':', 5) in ('create', 'upd', 'prio')
+              )
+              and not exists (
+                  select 1 from outbox newer
+                  where starts_with(o.idempotency_key, 'fleetix-hub:fleet:ep:')
+                    and split_part(o.idempotency_key, ':', 5) in ('create', 'resolve', 'prio')
+                    and newer.topic = o.topic
+                    and case when split_part(o.idempotency_key, ':', 5) = 'prio'
+                             then (newer.created_at, newer.id) > (o.created_at, o.id)
+                             else (length(newer.idempotency_key), newer.idempotency_key)
+                                  > (length(o.idempotency_key), o.idempotency_key)
+                        end
+                    and split_part(newer.idempotency_key, ':', 4) = split_part(o.idempotency_key, ':', 4)
+                    and split_part(newer.idempotency_key, ':', 5) = split_part(o.idempotency_key, ':', 5)
+                    and starts_with(newer.idempotency_key, 'fleetix-hub:fleet:ep:')
+              )
+         ), latest as (
+             select distinct on (service) service, coalesce(last_error, topic) as error
+             from dead order by service, created_at desc, id desc
+         )
+         select d.service, count(*), array_agg(distinct d.topic order by d.topic), l.error
+         from dead d join latest l using (service) group by d.service, l.error",
+    )
+    .fetch_all(&hub.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(service, count, topics, latest)| {
+            let service_label: String = service.chars().take(1).flat_map(char::to_uppercase).chain(service.chars().skip(1)).collect();
+            Raise {
+                source: "today".into(),
+                dedupe_key: format!("today:failed:outbox:{service}"),
+                severity: Severity::Critical,
+                title: format!("{service_label} delivery failed ({count} dead {})", if count == 1 { "job" } else { "jobs" }),
+                body: format!("Topics: {}\nLatest error: {latest}", topics.join(", ")),
+                subject_type: None,
+                subject_id: None,
+                url: None,
+            }
+        })
+        .collect())
+}
+
+/// Alerts for Today items the operator must act on. Outbox alerts are queried
+/// separately from the capped Today diagnostics.
 pub fn today_raises(today: &Today) -> Vec<Raise> {
     let mut raises = Vec::new();
     let mut push = |severity: Severity, dedupe_key: String, item: &TodayItem| {
@@ -595,8 +720,6 @@ pub fn today_raises(today: &Today) -> Vec<Raise> {
             dedupe_key,
             severity,
             title: item.title.clone(),
-            // Adding detail reopens existing acknowledgements once; stable details
-            // and merge ordering keep subsequent unchanged refreshes acknowledged.
             body: item.detail.as_ref().map_or_else(|| item.status.clone(), |detail| format!("{} — {detail}", item.status)),
             subject_type: Some(item.subject_type.clone()),
             subject_id: Some(item.subject_id.to_string()),
@@ -607,6 +730,9 @@ pub fn today_raises(today: &Today) -> Vec<Raise> {
         push(Severity::Info, format!("today:review:{}:{}", item.kind, item.subject_id), item);
     }
     for item in &today.failed_operations {
+        if item.kind.starts_with("outbox:") {
+            continue;
+        }
         let severity = if item.status == "outcome_unknown" { Severity::Warning } else { Severity::Critical };
         push(severity, format!("today:failed:{}:{}:{}", item.kind, item.subject_id, item.status), item);
     }
@@ -661,7 +787,7 @@ pub async fn sync_member_renewals(hub: &Hub) -> DResult<()> {
                 });
             }
         }
-        sync_owned(hub, Some(&owner), &source, raises, &[]).await?;
+        sync_owned(hub, Some(&owner), &source, raises, &[], false, &BTreeMap::new()).await?;
     }
     Ok(())
 }
@@ -722,7 +848,7 @@ fn merge_same_key(raises: Vec<Raise>) -> Vec<Raise> {
 }
 
 pub fn fleet_unreadable_keep_prefixes() -> Vec<String> {
-    ["fleet:host:", "fleet:alert:", "fleet:monitoring", "fleet:nightly:", "fleet:op:", "fleet:warn:", "fleet:probe:", "fleet:offline:"]
+    ["fleet:host:", "fleet:alert:", "fleet:monitoring", "fleet:nightly:", "fleet:op:", "fleet:probe:", "fleet:offline:"]
         .map(String::from)
         .into()
 }
@@ -734,7 +860,7 @@ pub fn fleet_keep_keys(status: &FleetStatus) -> Vec<String> {
         .iter()
         .chain(status.offline_hosts.iter().map(|h| &h.name))
         .filter(|name| !name.trim().is_empty() && !key_safe(name).is_empty() && !healthy.contains(name.as_str()))
-        .flat_map(|name| ["host", "warn", "probe"].map(|kind| key_safe(&format!("fleet:{kind}:{name}"))))
+        .flat_map(|name| ["host", "probe"].map(|kind| key_safe(&format!("fleet:{kind}:{name}"))))
         .filter(|key| !key.ends_with(':')) // Keep keys must be exact, never prefixes.
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -750,8 +876,18 @@ fn sorted_lines(lines: &[String]) -> String {
 /// drift alone never notifies. A snapshot older than 15 minutes, or one whose
 /// age is unknowable, is itself `fleet:stale`.
 pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
+    merge_same_key(fleet_snapshot_raises(status, now, |_, _| {}))
+}
+
+fn fleet_snapshot_raises(status: &FleetStatus, now: DateTime<Utc>, mut observe: impl FnMut(&str, DateTime<Utc>)) -> Vec<Raise> {
+    let generated = parse_fleet_timestamp(&status.generated_at);
+    let (stale, age) = snapshot_staleness(generated, now);
+    let snapshot_time = generated.filter(|_| !stale).map(|at| at.min(now));
     let mut raises = Vec::new();
-    let mut push = |severity, dedupe_key: String, title: String, body: String| {
+    let mut push = |severity, dedupe_key: String, title: String, body: String, observed| {
+        if let Some(at) = observed {
+            observe(&dedupe_key, at);
+        }
         raises.push(Raise { source: "fleet".into(), dedupe_key, severity, title, body, subject_type: None, subject_id: None, url: None });
     };
     let mut live_alerts = BTreeSet::new();
@@ -768,7 +904,8 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
         };
         live_alerts.insert(host.name.as_str());
         let body = if host.failures.is_empty() { health.to_string() } else { sorted_lines(&host.failures) };
-        push(severity, format!("fleet:host:{}", host.name), format!("Host {} is {health}", host.name), body);
+        let observed = snapshot_time.map(|snapshot| parse_fleet_timestamp(&host.checked_at).unwrap_or(snapshot).min(now));
+        push(severity, format!("fleet:host:{}", host.name), format!("Host {} is {health}", host.name), body, observed);
     }
     for offline in &status.offline_hosts {
         let name = &offline.name;
@@ -789,7 +926,13 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
             if body.is_empty() {
                 body = "Last observed health: degraded".into();
             }
-            push(Severity::Warning, format!("fleet:host:{name}"), format!("Host {name} was degraded before going offline"), body);
+            push(
+                Severity::Warning,
+                format!("fleet:host:{name}"),
+                format!("Host {name} was degraded before going offline"),
+                body,
+                offline.last_seen.map(|at| at.min(now)),
+            );
         }
         let (label, since) =
             if offline.offline_since.is_some() { ("Offline since", offline.offline_since) } else { ("Last seen", offline.last_seen) };
@@ -799,12 +942,8 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
                 format!("fleet:offline:{name}"),
                 format!("Host {name} offline for over 7 days"),
                 format!("{label}: {}", since.to_rfc3339()),
+                snapshot_time,
             );
-        }
-    }
-    for (host, warnings) in &status.host_warnings {
-        if !warnings.is_empty() {
-            push(Severity::Info, format!("fleet:warn:{host}"), format!("Host {host} warnings"), sorted_lines(warnings));
         }
     }
     for (host, coverage) in &status.probe_coverage {
@@ -816,18 +955,24 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
             if !coverage.user_bus_errors.is_empty() {
                 details.push(format!("User unit probe issues:\n{}", sorted_lines(&coverage.user_bus_errors)));
             }
-            push(Severity::Warning, format!("fleet:probe:{host}"), format!("Host {host} probe incomplete"), details.join("\n\n"));
+            push(
+                Severity::Warning,
+                format!("fleet:probe:{host}"),
+                format!("Host {host} probe incomplete"),
+                details.join("\n\n"),
+                snapshot_time,
+            );
         }
     }
     if let Some(error) = &status.monitoring.error {
-        push(Severity::Critical, "fleet:monitoring".into(), "Monitoring unreadable".into(), error.clone());
+        push(Severity::Critical, "fleet:monitoring".into(), "Monitoring unreadable".into(), error.clone(), snapshot_time);
     }
     for alert in &status.monitoring.alerts {
         let mut details: Vec<_> = alert.detail.iter().map(String::as_str).collect();
         details.sort_unstable();
         details.dedup();
         let body = if details.is_empty() { alert.group.clone() } else { details.join("; ") };
-        push(Severity::Warning, format!("fleet:alert:{}", alert.key), format!("Alert: {}", alert.name), body);
+        push(Severity::Warning, format!("fleet:alert:{}", alert.key), format!("Alert: {}", alert.name), body, None);
     }
     for op in &status.pending_ops {
         let body = if op.reason.is_empty() {
@@ -835,7 +980,7 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
         } else {
             format!("{} on {} — approve with `canix host ops`", op.reason, op.host)
         };
-        push(Severity::Warning, format!("fleet:op:{}", op.id), format!("Approval waiting: {}", op.title), body);
+        push(Severity::Warning, format!("fleet:op:{}", op.id), format!("Approval waiting: {}", op.title), body, None);
     }
     if let Some(nightly) = &status.nightly
         && nightly.failed()
@@ -849,7 +994,8 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
             (None, Some(hosts)) => hosts,
             (None, None) => "the run failed".to_string(),
         };
-        push(Severity::Warning, format!("fleet:nightly:{}", nightly.started_at), "Nightly update failed".into(), body);
+        let observed = parse_fleet_timestamp(nightly.finished_at.as_deref().unwrap_or(&nightly.started_at)).filter(|at| *at <= now);
+        push(Severity::Warning, format!("fleet:nightly:{}", nightly.started_at), "Nightly update failed".into(), body, observed);
     }
     if let Some(nightly) = &status.nightly
         && nightly.finished_at.is_none()
@@ -861,9 +1007,10 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
             "fleet:nightly:stalled".into(),
             "Nightly update stalled".into(),
             format!("Nightly update started at {} and has not finished after 4 hours", nightly.started_at),
+            snapshot_time,
         );
     }
-    match fleet_snapshot_stale(status, now) {
+    match (stale, age) {
         // The body names the snapshot, not its age: an age changes every pass,
         // which would reopen an acknowledged outage each minute.
         (true, Some(_)) => push(
@@ -871,16 +1018,18 @@ pub fn fleet_raises(status: &FleetStatus, now: DateTime<Utc>) -> Vec<Raise> {
             "fleet:stale".into(),
             "Fleet snapshot is stale".into(),
             format!("last snapshot generated at {}; fleet status is not evidence the fleet is healthy", status.generated_at),
+            Some(now),
         ),
         (true, None) => push(
             Severity::Critical,
             "fleet:stale".into(),
             "Fleet snapshot is stale".into(),
             "generatedAt is not a time this hub can compare".into(),
+            Some(now),
         ),
         (false, _) => {}
     }
-    merge_same_key(raises)
+    raises
 }
 
 /// The single raise a pass uses when the configured snapshot cannot be read.
@@ -897,19 +1046,18 @@ pub fn fleet_unreadable(error: &str) -> Raise {
     }
 }
 
-/// Age of the snapshot in seconds, or `None` when it cannot be trusted: an
-/// unparsable `generatedAt`, or one further in the future than clock skew
-/// explains.
-fn snapshot_age_secs(status: &FleetStatus, now: DateTime<Utc>) -> Option<i64> {
-    let then = DateTime::parse_from_rfc3339(&status.generated_at).ok()?.with_timezone(&Utc);
-    let age = now.signed_duration_since(then).num_seconds();
-    (age >= -FLEET_CLOCK_SKEW_SECS).then_some(age)
+fn parse_fleet_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value).ok().map(|at| at.with_timezone(&Utc))
+}
+
+fn snapshot_staleness(generated: Option<DateTime<Utc>>, now: DateTime<Utc>) -> (bool, Option<i64>) {
+    let age = generated.map(|at| (now - at).num_seconds()).filter(|&age| age >= -FLEET_CLOCK_SKEW_SECS);
+    (age.is_none_or(|age| age > FLEET_STALE_AFTER_SECS), age)
 }
 
 /// Staleness and the trusted age in seconds, for both notifications and HTTP.
 pub fn fleet_snapshot_stale(status: &FleetStatus, now: DateTime<Utc>) -> (bool, Option<i64>) {
-    let age = snapshot_age_secs(status, now);
-    (age.is_none_or(|age| age > FLEET_STALE_AFTER_SECS), age)
+    snapshot_staleness(parse_fleet_timestamp(&status.generated_at), now)
 }
 
 async fn has_fresh_daily_summary(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, company_id: &str, hours: u32) -> DResult<bool> {
@@ -991,26 +1139,14 @@ pub async fn expire_snoozes(hub: &Hub) -> DResult<usize> {
     Ok(changed)
 }
 
-/// Drop acknowledged, resolved rows after 30 days, but keep episodes with
-/// recovery still due. A delete allocates no seq, so it needs no writer lock.
+/// Drop acknowledged, resolved rows after 30 days. Episodes and their queued
+/// recovery survive notification deletion; a delete allocates no seq.
 pub async fn prune(hub: &Hub) -> DResult<u64> {
     Ok(sqlx::query(
-        "delete from notifications n
-         where n.company_id = $1 and n.resolved_at < now() - interval '30 days' and n.read_at is not null
-           and not exists (
-               select 1 from fleet_issue_episodes e
-               cross join lateral (
-                   select state, last_error from outbox
-                    where idempotency_key = 'fleetix-hub:fleet:ep:' || e.id || ':resolve'
-                       or idempotency_key like 'fleetix-hub:fleet:ep:' || e.id || ':resolve:g%'
-                    order by length(idempotency_key) desc, idempotency_key desc limit 1
-               ) latest
-               where e.notification_id = n.id and e.state = 'resolved' and e.paperclip_issue_id is not null
-                 and (latest.state = 'pending' or (latest.state = 'dead' and not coalesce(starts_with(latest.last_error, $2), false)))
-           )",
+        "delete from notifications
+         where company_id = $1 and resolved_at < now() - interval '30 days' and read_at is not null",
     )
     .bind(&hub.config.company_id)
-    .bind(crate::outbox::PERMANENT_4XX_PREFIX)
     .execute(&hub.db)
     .await?
     .rows_affected())
@@ -1086,15 +1222,17 @@ pub async fn page(hub: &Hub, actor: &Actor, owner: Option<&str>, after: Option<i
             (items, cursor)
         }
     };
-    let (open, critical): (i64, i64) =
-        sqlx::query_as(&format!("{VIEW} select count(*), count(*) filter (where severity = 'critical') from visible where {OPEN}"))
-            .bind(company)
-            .bind(owner)
-            .bind(&opportunity_companies)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (open, warning, critical): (i64, i64, i64) = sqlx::query_as(&format!(
+        "{VIEW} select count(*), count(*) filter (where severity = 'warning'), count(*) filter (where severity = 'critical')
+         from visible where {OPEN}"
+    ))
+    .bind(company)
+    .bind(owner)
+    .bind(&opportunity_companies)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(NotificationPage { items, cursor, open, critical })
+    Ok(NotificationPage { items, cursor, open, warning, critical })
 }
 
 /// Acknowledges the given ids, or every open row in the selected view.
@@ -1278,7 +1416,7 @@ pub async fn sync_api(hub: &Hub, actor: &Actor, owner: Option<&str>, input: Sync
         })
         .collect::<DResult<Vec<_>>>()?;
     let stored_source = owner.map_or_else(|| source.to_string(), |name| format!("member:{name}:{source}"));
-    sync_owned(hub, owner, &stored_source, current, &[]).await
+    sync_owned(hub, owner, &stored_source, current, &[], !source.starts_with("units:"), &BTreeMap::new()).await
 }
 
 /// The database check constraint, re-checked here so a bad key is a 422 and not
@@ -1427,7 +1565,7 @@ mod tests {
         assert!(raises.iter().all(|r| r.dedupe_key != "fleet:offline:boundary"));
         let later_boundary = later.iter().find(|r| r.dedupe_key == "fleet:offline:boundary").unwrap();
         assert_eq!(later_boundary.body, "Last seen: 2026-11-18T12:00:00+00:00");
-        assert_eq!((find("warn:nomad").severity, find("warn:nomad").body.as_str()), (Severity::Info, "disk\nzed"));
+        assert!(raises.iter().all(|r| !r.dedupe_key.starts_with("fleet:warn:")));
         assert_eq!(find("probe:nomad").severity, Severity::Warning);
         assert_eq!(
             find("probe:nomad").body,
@@ -1436,7 +1574,8 @@ mod tests {
         assert!(find("nightly:stalled").body.contains("2026-11-25T07:59:59Z"));
         assert_eq!(find("monitoring").severity, Severity::Critical);
         let keep = fleet_keep_keys(&status);
-        assert!(keep.contains(&"fleet:host:nomad".into()) && keep.contains(&"fleet:warn:other".into()));
+        assert!(keep.contains(&"fleet:host:nomad".into()) && keep.contains(&"fleet:host:other".into()));
+        assert!(keep.iter().all(|key| !key.starts_with("fleet:warn:")));
         assert!(keep.contains(&"fleet:probe:nomad".into()) && keep.contains(&"fleet:probe:other".into()));
         assert!(!keep.iter().any(|k| k.ends_with(':')));
         assert!(!keep.iter().any(|k| k.ends_with(":awake")));

@@ -37,22 +37,8 @@ fn permanent_issue_error(error: &PortError) -> Option<String> {
     }
 }
 
-async fn issue_error(hub: &Hub, error: PortError) -> Delivery {
-    if let Some(detail) = permanent_issue_error(&error) {
-        if let Err(err) = notifications::report_paperclip_delivery_error(hub, &detail).await {
-            tracing::error!(error = %err, "could not record Paperclip delivery error");
-        }
-        Delivery::Dead(detail)
-    } else {
-        classify(error, true)
-    }
-}
-
-async fn issue_delivered(hub: &Hub) -> Delivery {
-    if let Err(error) = notifications::clear_paperclip_delivery_error(hub).await {
-        tracing::error!(%error, "could not clear Paperclip delivery error");
-    }
-    Delivery::Done
+fn issue_error(error: PortError) -> Delivery {
+    permanent_issue_error(&error).map_or_else(|| classify(error, true), Delivery::Dead)
 }
 
 /// A pipeline submission row the outbox dead-letters can never be delivered
@@ -74,17 +60,17 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
         outbox::PAPERCLIP_CREATE_ISSUE => {
             let notification_id = uuid_field(p, "notification_id");
             let episode_id = uuid_field(p, "episode_id");
-            if !p["episode_id"].is_null() && (episode_id.is_none() || notification_id.is_none()) {
+            if !p["episode_id"].is_null() && episode_id.is_none() {
                 return Delivery::Dead("bad payload".into());
             }
-            let link = match (uuid_field(p, "content_item_id"), uuid_field(p, "canon_revision_id"), notification_id) {
-                (Some(id), None, None) => {
+            let link = match (uuid_field(p, "content_item_id"), uuid_field(p, "canon_revision_id"), episode_id, notification_id) {
+                (Some(id), None, None, None) => {
                     Some((id, "update content_items set paperclip_issue_id = $2, paperclip_issue_url = $3 where id = $1"))
                 }
-                (None, Some(id), None) => {
+                (None, Some(id), None, None) => {
                     Some((id, "update canon_revisions set review_issue_id = $2, review_issue_url = $3 where id = $1"))
                 }
-                (None, None, Some(_)) => None,
+                (None, None, Some(_), _) | (None, None, None, Some(_)) => None,
                 _ => return Delivery::Dead("bad payload".into()),
             };
             let req = IssueRequest {
@@ -111,18 +97,12 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
             // Retrying is safe: adapters dedupe on origin_key.
             let issue = match hub.paperclip.create_issue(&req).await {
                 Ok(issue) => issue,
-                Err(e) => return issue_error(hub, e).await,
+                Err(e) => return issue_error(e),
             };
-            issue_delivered(hub).await;
-            match (link, episode_id.zip(notification_id)) {
-                (None, Some((episode_id, notification_id))) => {
-                    match notifications::record_fleet_episode_issue(&hub.db, episode_id, notification_id, &issue.id, issue.url.as_deref())
-                        .await
-                    {
-                        Ok(()) => {
-                            hub.notified.notify_waiters();
-                            Delivery::Done
-                        }
+            match (link, episode_id) {
+                (None, Some(episode_id)) => {
+                    match notifications::record_fleet_episode_issue(&hub.db, episode_id, &issue.id, issue.url.as_deref()).await {
+                        Ok(()) => Delivery::Done,
                         Err(e) => Delivery::Retry(e.to_string()),
                     }
                 }
@@ -142,8 +122,8 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
             };
             req.client_request_id = Some(row.id.to_string());
             match hub.paperclip.comment_issue(&req).await {
-                Ok(_) => issue_delivered(hub).await,
-                Err(e) => issue_error(hub, e).await,
+                Ok(_) => Delivery::Done,
+                Err(e) => issue_error(e),
             }
         }
         outbox::PAPERCLIP_UPDATE_ISSUE => {
@@ -153,8 +133,8 @@ async fn deliver(hub: &Hub, row: &outbox::OutboxRow) -> Delivery {
             };
             req.comment_client_request_id = req.comment.as_ref().map(|_| row.id.to_string());
             match hub.paperclip.update_issue(&req).await {
-                Ok(_) => issue_delivered(hub).await,
-                Err(e) => issue_error(hub, e).await,
+                Ok(_) => Delivery::Done,
+                Err(e) => issue_error(e),
             }
         }
         outbox::PAPERCLIP_CREATE_APPROVAL => {

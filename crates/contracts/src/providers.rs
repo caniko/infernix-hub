@@ -854,16 +854,20 @@ pub fn effective_remaining_percent(window: &QuotaWindow, all_windows: &[QuotaWin
 }
 
 /// Percent remaining after applying compatible longer limits that have not reset.
-pub fn effective_remaining_percent_at(window: &QuotaWindow, all_windows: &[QuotaWindow], now: DateTime<Utc>) -> Option<f64> {
+pub fn effective_remaining_percent_at<'a>(
+    window: &QuotaWindow,
+    all_windows: impl IntoIterator<Item = &'a QuotaWindow>,
+    now: DateTime<Utc>,
+) -> Option<f64> {
     effective_remaining_percent_with(window, all_windows, |longer| window_binds_at(longer, window, now))
 }
 
-fn effective_remaining_percent_with(
+fn effective_remaining_percent_with<'a>(
     window: &QuotaWindow,
-    all_windows: &[QuotaWindow],
+    all_windows: impl IntoIterator<Item = &'a QuotaWindow>,
     binds: impl Fn(&QuotaWindow) -> bool,
 ) -> Option<f64> {
-    Some(all_windows.iter().filter(|longer| binds(longer)).filter_map(raw_remaining_pct).fold(raw_remaining_pct(window)?, f64::min))
+    Some(all_windows.into_iter().filter(|longer| binds(longer)).filter_map(raw_remaining_pct).fold(raw_remaining_pct(window)?, f64::min))
 }
 
 /// Provider reset credit / grant status (e.g. Codex/Claude reset credits).

@@ -163,6 +163,13 @@ pub struct FleetIssues {
     pub company_id: String,
     pub project_id: Option<String>,
     pub assignee_agent_id: Option<String>,
+    pub escalation_timeout_secs: u64,
+}
+
+impl Default for FleetIssues {
+    fn default() -> Self {
+        Self { company_id: String::new(), project_id: None, assignee_agent_id: None, escalation_timeout_secs: 7200 }
+    }
 }
 
 #[derive(Clone)]
@@ -189,8 +196,6 @@ pub struct Hub {
     pub providers: Arc<BTreeMap<String, Arc<dyn ports::ModelProvider>>>,
     /// Wakes long-polling notification readers after a committed change.
     pub notified: Arc<tokio::sync::Notify>,
-    /// Expected-offline hosts from the latest fleet snapshot read by the API's notifier.
-    pub expected_offline_hosts: Arc<std::sync::RwLock<Vec<String>>>,
     /// Status feed states the producer loop last saw, for `/v1/status`.
     pub feeds: Arc<std::sync::RwLock<Vec<contracts::FeedState>>>,
     pub worker_enabled: Arc<AtomicBool>,

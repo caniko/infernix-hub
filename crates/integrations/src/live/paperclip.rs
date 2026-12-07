@@ -14,8 +14,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::ports::{
-    ApprovalRequest, ApprovalStatus, ApprovalView, ForeignRef, IssueCommentRequest, IssueRequest, IssueUpdateRequest, Paperclip, PortError,
-    PortResult,
+    ApprovalRequest, ApprovalStatus, ApprovalView, ForeignRef, IssueCommentRequest, IssueRequest, IssueUpdateRequest, Paperclip,
+    PaperclipIssueView, PortError, PortResult,
 };
 use serde_json::{Value, json};
 
@@ -220,6 +220,18 @@ impl Paperclip for PaperclipClient {
         Ok(ForeignRef { id, url })
     }
 
+    async fn get_issue(&self, id: &str) -> PortResult<PaperclipIssueView> {
+        validate_id(id, "issue ID")?;
+        let url = self.url(&format!("/api/issues/{id}"));
+        let resp = self.auth(self.http.get(url)).send().await.map_err(|e| transport_error(e, false))?;
+        let status = resp.status().as_u16();
+        let value = read_json(resp, true, false).await.map_err(|error| match error {
+            PortError::Ambiguous(message) => PortError::Unreachable(message),
+            other => other,
+        })?;
+        serde_json::from_value(value).map_err(|error| PortError::Rejected { status, message: error.to_string() })
+    }
+
     async fn get_approval(&self, id: &str) -> PortResult<ApprovalView> {
         let url = self.url(&format!("/api/approvals/{id}"));
         let resp = self.auth(self.http.get(url)).send().await.map_err(|e| transport_error(e, false))?;
@@ -333,6 +345,45 @@ mod tests {
             }
         });
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn get_issue_reads_default_view_and_distinguishes_http_failures() {
+        let (client, board) = server(vec![
+            (
+                "GET /api/issues/issue-1",
+                Value::Null,
+                200,
+                json!({
+                    "id":"issue-1", "status":"in_progress", "updatedAt":"2026-11-09T01:02:03Z", "completedAt":null,
+                    "interruption":{"state":"waiting_for_user","responsibility":"user","userAction":"continue"},
+                    "executionBlocker":{"cause":"stale_runtime","nextAction":"retry"},
+                    "blockerAttention":{"state":"stalled","reason":"wait"},
+                    "reviewAttention":{"state":"stalled","reason":"pending_review"},
+                    "successfulRunHandoff":{"state":"escalated"}
+                }),
+            ),
+            ("GET /api/issues/issue-2", Value::Null, 200, json!({"status":"done","completedAt":"2026-11-09T01:02:03Z"})),
+            ("GET /api/issues/issue-3", Value::Null, 404, json!({"error":"missing"})),
+            ("GET /api/issues/issue-4", Value::Null, 503, json!({"error":"unavailable"})),
+        ])
+        .await;
+        let issue = client.get_issue("issue-1").await.unwrap();
+        assert_eq!(issue.status, "in_progress");
+        let interruption = issue.interruption.unwrap();
+        assert_eq!(interruption.state.as_deref(), Some("waiting_for_user"));
+        assert_eq!(interruption.responsibility.as_deref(), Some("user"));
+        assert!(issue.execution_blocker.is_some());
+        assert_eq!(issue.blocker_attention.unwrap().state.as_deref(), Some("stalled"));
+        assert_eq!(issue.review_attention.unwrap().state.as_deref(), Some("stalled"));
+        assert_eq!(issue.successful_run_handoff.unwrap().state.as_deref(), Some("escalated"));
+        let done = client.get_issue("issue-2").await.unwrap();
+        assert_eq!(done.status, "done");
+        assert!(done.interruption.is_none());
+        assert!(matches!(client.get_issue("issue-3").await, Err(PortError::NotFound)));
+        assert!(matches!(client.get_issue("issue-4").await, Err(PortError::Rejected { status: 503, .. })));
+        board.await.unwrap();
+        assert!(matches!(client.get_issue("issue-4").await, Err(PortError::Unreachable(_))));
     }
 
     #[tokio::test]

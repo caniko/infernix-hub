@@ -99,7 +99,6 @@ pub(crate) fn test_hub(db: PgPool, config: HubConfig) -> Hub {
         topics: Default::default(),
         providers: Default::default(),
         notified: Default::default(),
-        expected_offline_hosts: Default::default(),
         feeds: Default::default(),
         worker_enabled: Default::default(),
         worker_started_at: Default::default(),

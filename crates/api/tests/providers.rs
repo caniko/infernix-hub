@@ -138,38 +138,34 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     assert_eq!(primary.last_error.as_ref(), Some(&error));
     assert_eq!(primary.status, AccountStatus::Error);
     assert_eq!(loaded.iter().find(|a| a.id == "backup").unwrap().last_error.as_ref().unwrap().kind, AccountErrorKind::QuotaExhausted);
-    let error_key = "provider:test-proxy:primary:error";
+    let assert_pool_only = |items: &[contracts::Notification]| {
+        assert!(
+            items
+                .iter()
+                .filter(|n| n.source == "providers-health:test-proxy" && n.resolved_at.is_none())
+                .all(|n| n.dedupe_key == "provider:test-proxy:pool:unavailable")
+        );
+        assert!(!items.iter().any(|n| n.source == "providers:test-proxy" && n.dedupe_key.ends_with(":cooldown")));
+    };
     let pool_key = "provider:test-proxy:pool:unavailable";
-    let quota_key = "provider:test-proxy:backup:cooldown";
     let items = alerts().await;
     let find = |items: &[contracts::Notification], key: &str| items.iter().find(|n| n.dedupe_key == key).unwrap().clone();
-    let first_alert = find(&items, error_key);
-    assert_eq!(first_alert.severity, Severity::Critical);
-    assert!(first_alert.title.ends_with("requires verification"));
-    assert!(first_alert.title.contains(email) && first_alert.body.contains(email));
-    assert!(first_alert.body.contains("VALIDATION_REQUIRED"));
+    assert_pool_only(&items);
     let first_pool_alert = find(&items, pool_key);
     assert!(first_pool_alert.resolved_at.is_none());
-    assert!(first_pool_alert.body.contains(email));
-    assert!(find(&items, quota_key).resolved_at.is_none());
-    assert!(!items.iter().any(|n| n.dedupe_key == "provider:test-proxy:backup:error"));
+    assert_eq!(first_pool_alert.severity, Severity::Critical);
+    assert!(!first_pool_alert.title.contains(email) && !first_pool_alert.body.contains(email));
 
     let post = |path: &str| http.post(format!("http://{addr}/v1/{path}")).bearer_auth(&token);
-    post("notifications/ack").json(&json!({"ids":[first_alert.id,first_pool_alert.id]})).send().await.unwrap().error_for_status().unwrap();
+    post("notifications/ack").json(&json!({"ids":[first_pool_alert.id]})).send().await.unwrap().error_for_status().unwrap();
     let items = alerts().await;
-    let ack = find(&items, error_key);
     let pool_ack = find(&items, pool_key);
     assert!(pool_ack.read_at.is_some());
-    let ack_seq = ack.seq;
     set_mask(true).await.unwrap().error_for_status().unwrap();
     let items = alerts().await;
-    let masked = find(&items, error_key);
-    let masked_email = mask_email(email);
-    assert!(masked.title.contains(&masked_email) && masked.body.contains(&masked_email));
-    assert!(!masked.title.contains(email) && !masked.body.contains(email));
-    assert_eq!((masked.read_at, masked.seq), (ack.read_at, ack.seq));
+    assert_pool_only(&items);
     let masked_pool = find(&items, pool_key);
-    assert!(masked_pool.body.contains(&masked_email));
+    assert_eq!(masked_pool.body, pool_ack.body);
     assert!(!masked_pool.title.contains(email) && !masked_pool.body.contains(email));
     assert_eq!(masked_pool.title, pool_ack.title);
     assert_eq!(masked_pool.resolved_at, None);
@@ -178,16 +174,14 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     batch.accounts[0].last_error.as_mut().unwrap().consecutive_count = 2;
     batch.accounts[0].status_message = None;
     post_batch(&batch).await.unwrap().error_for_status().unwrap();
-    let acknowledged = find(&alerts().await, error_key);
-    assert!(acknowledged.read_at.is_some());
-    assert!(!acknowledged.body.contains("unique-2"));
-    assert_eq!(acknowledged.seq, ack_seq);
+    let acknowledged = find(&alerts().await, pool_key);
+    assert_eq!((acknowledged.read_at, acknowledged.seq), (pool_ack.read_at, pool_ack.seq));
     assert!(get_accounts().await.iter().find(|a| a.id == "primary").unwrap().status_message.as_ref().unwrap().contains("unique-2"));
     batch.accounts[0].last_error.as_mut().unwrap().provider_code = Some("NEW_DIAGNOSTIC_CODE".into());
     post_batch(&batch).await.unwrap().error_for_status().unwrap();
-    let updated = find(&alerts().await, error_key);
-    assert!(updated.body.contains("NEW_DIAGNOSTIC_CODE"));
-    assert_eq!(updated.seq, ack_seq);
+    let updated = find(&alerts().await, pool_key);
+    assert!(!updated.body.contains("NEW_DIAGNOSTIC_CODE"));
+    assert_eq!(updated.seq, pool_ack.seq);
 
     let mut legacy = batch.clone();
     legacy.accounts[0].last_error_observed = false;
@@ -210,13 +204,10 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     });
     post_batch(&batch).await.unwrap().error_for_status().unwrap();
     let items = alerts().await;
-    let updated = find(&items, error_key);
-    assert_eq!(updated.id, first_alert.id);
-    assert_eq!(updated.severity, Severity::Warning);
-    assert!(updated.title.ends_with("permission denied"));
-    assert!(!updated.body.contains("VALIDATION_REQUIRED"));
-    assert!(updated.read_at.is_none());
-    assert!(updated.seq > ack_seq);
+    assert_pool_only(&items);
+    let updated = find(&items, pool_key);
+    assert_eq!(updated.id, first_pool_alert.id);
+    assert_eq!((updated.read_at, updated.seq), (pool_ack.read_at, pool_ack.seq));
 
     batch.health = ProviderHealth::Healthy;
     batch.accounts[0].last_error = None;
@@ -240,34 +231,35 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     ).fetch_one(&db).await.unwrap();
     assert!(cleared);
     let items = alerts().await;
-    assert!(find(&items, error_key).resolved_at.is_some());
+    assert_pool_only(&items);
     assert!(find(&items, pool_key).resolved_at.is_some());
-    assert!(find(&items, quota_key).resolved_at.is_none());
 
-    // First establish a second push publisher; the fresh one must not hide it.
+    // Publisher freshness remains diagnostic, even if an old alert must be cleared on upgrade.
     let mut other = batch.clone();
     other.source_host = "other-live-host".into();
     other.collected_at = at - Duration::minutes(11);
     other.accounts.clear();
     other.status_message = Some("Cookie: session=opaque-header; other=opaque-cookie".into());
     post_batch(&other).await.unwrap().error_for_status().unwrap();
-    let stale = alerts().await.into_iter().find(|n| n.title.ends_with("collector stopped reporting")).unwrap();
-    assert!(stale.body.contains("other-live-host"));
-    let stale_key = stale.dedupe_key.as_str();
-    hub.expected_offline_hosts.write().unwrap().push("fixture-host".into());
-    domain::providers::reconcile_provider_health_notifications(&hub).await.unwrap();
-    assert!(find(&alerts().await, stale_key).resolved_at.is_none());
-    hub.expected_offline_hosts.write().unwrap().push("other-live-host".into());
+    let stale_key = "provider:test-proxy:collector:legacy:stale";
+    domain::sqlx::query(
+        "insert into notifications (id, company_id, source, dedupe_key, severity, title)
+         values ($1, $2, 'providers-health:test-proxy', $3, 'warning', 'Old publisher alert')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&hub.config.company_id)
+    .bind(stale_key)
+    .execute(&db)
+    .await
+    .unwrap();
     domain::providers::reconcile_provider_health_notifications(&hub).await.unwrap();
     assert!(find(&alerts().await, stale_key).resolved_at.is_some());
-    fleetix_hubd::notify_pass(&hub, Some(std::path::Path::new("/nonexistent-fleet-status-fixture.json")), None, None).await;
-    assert!(hub.expected_offline_hosts.read().unwrap().iter().any(|host| host == "other-live-host"));
-    hub.expected_offline_hosts.write().unwrap().clear();
     other.collected_at = at;
     post_batch(&other).await.unwrap().error_for_status().unwrap();
     other.collected_at = at - Duration::minutes(12);
     post_batch(&other).await.unwrap().error_for_status().unwrap();
     assert!(find(&alerts().await, stale_key).resolved_at.is_some());
+    assert_pool_only(&alerts().await);
     let freshest: chrono::DateTime<Utc> = sqlx::query_scalar(
         "select last_observed_at from model_provider_publishers where provider_id = 'test-proxy' and source_host = 'other-live-host'",
     )
@@ -285,8 +277,9 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     post_batch(&other).await.unwrap().error_for_status().unwrap();
     batch.accounts[0].last_error = Some(error.clone());
     post_batch(&batch).await.unwrap().error_for_status().unwrap();
-    assert!(find(&alerts().await, error_key).resolved_at.is_none());
-    assert!(find(&alerts().await, error_key).read_at.is_none());
+    let reopened = find(&alerts().await, pool_key);
+    assert!(reopened.resolved_at.is_none() && reopened.read_at.is_none());
+    assert!(reopened.seq > pool_ack.seq);
     batch.accounts.remove(0);
     batch.status_message = Some("Cookie: a=opaque-header; b=opaque-cookie".into());
     batch.accounts[0].status_message = Some("clientSecret=opaque-legacy".into());
@@ -312,7 +305,7 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     assert!(loaded.iter().any(|a| a.id == "cli-only-account"));
     assert!(!loaded.iter().any(|a| a.id == "primary"));
     let backup = loaded.iter().find(|a| a.id == "backup").unwrap();
-    assert!(find(&alerts().await, error_key).resolved_at.is_some());
+    assert!(find(&alerts().await, pool_key).resolved_at.is_some());
     assert!(!backup.status_message.as_ref().unwrap().contains("opaque-legacy"));
     assert!(backup.windows.iter().any(|w| w.error_reason.as_deref() == Some("[redacted]")));
     let saved: Option<String> =
@@ -338,6 +331,39 @@ async fn provider_account_errors_survive_migration_and_resolve_independently_ove
     post_batch(&batch).await.unwrap().error_for_status().unwrap();
     assert_eq!(get_accounts().await.iter().find(|a| a.id == "backup").unwrap().status, AccountStatus::Error);
     assert!(find(&alerts().await, pool_key).resolved_at.is_none());
+
+    // Retained inventory can include healthy accounts not admitted by the router.
+    sqlx::query(
+        "update model_accounts set enabled = true, cooldown_until = null, enrollment_state = 'verified', error_kind = null
+                 where provider_id = 'test-proxy' and id = 'other-account'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update model_quota_latest set used_percent = case when account_id = 'backup' then 100 else 0 end,
+                    remaining_percent = case when account_id = 'backup' then 0 else 100 end,
+                    observation_state = 'measured', stale = false, observed_at = now(), resets_at = now() + interval '1 hour'
+                 where provider_id = 'test-proxy'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    for (members, expected) in [(vec!["backup", "other-account"], false), (vec!["backup"], true), (vec![], false)] {
+        sqlx::query(
+            "insert into provider_routing_state (provider_id, routed_account_ids) values ('test-proxy', $1)
+                     on conflict (provider_id) do update set routed_account_ids = excluded.routed_account_ids",
+        )
+        .bind(members)
+        .execute(&db)
+        .await
+        .unwrap();
+        domain::providers::sync_quota_notifications(&hub, "test-proxy").await.unwrap();
+        domain::providers::sync_provider_health_notifications(&hub, "test-proxy").await.unwrap();
+        let items = alerts().await;
+        assert_eq!(find(&items, pool_key).resolved_at.is_none(), expected);
+        assert_eq!(items.iter().any(|n| n.source == "providers:test-proxy" && n.resolved_at.is_none()), expected);
+    }
 
     let entry = |source: &str, key: &str| {
         json!({

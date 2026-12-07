@@ -7,11 +7,8 @@ use std::{collections::BTreeMap, time::Duration};
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use contracts::Severity;
 use contracts::providers::*;
-use domain::notifications::{self, Raise};
 use domain::ports::PortError;
-use domain::providers::provider_notification_key;
 use domain::{Actor, Hub};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -323,65 +320,19 @@ async fn poll_provider(hub: &Hub, actor: &Actor, id: &str, provider: &dyn domain
         Ok(None) => return,
         Err(error) => Err(error),
     };
-    if let Some(raises) = poller_raises(id, streak, result.as_ref().err()) {
-        let source = poller_source(id);
-        crate::record_notification_sync(hub, &source, notifications::sync(hub, &source, raises).await);
-    }
     let source = format!("provider-poll:{id}");
     match result {
-        Ok(()) => hub.record_sync_ok(&source),
+        Ok(()) => {
+            *streak = 0;
+            hub.record_sync_ok(&source);
+        }
         Err(error) => {
+            *streak = streak.saturating_add(1);
             let detail = sanitize_provider_error(&error.to_string());
             hub.record_sync_error(&source, &detail);
             tracing::error!(provider = %id, %detail, consecutive_failures = *streak, "provider poll failed");
         }
     }
-}
-
-fn poller_source(id: &str) -> String {
-    format!("providers-poller:{id}")
-}
-
-/// Only a successful poll and ingest clear outstanding alerts.
-fn poller_raises(id: &str, failures: &mut u32, error: Option<&PortError>) -> Option<Vec<Raise>> {
-    let Some(error) = error else {
-        *failures = 0;
-        return Some(Vec::new());
-    };
-    *failures = failures.saturating_add(1);
-    let detail = sanitize_provider_error(&error.to_string());
-    let lower = detail.to_ascii_lowercase();
-    let immediate = matches!(error, PortError::Rejected { status: 401 | 403, .. } | PortError::Unsupported(_))
-        || [
-            "unauthorized",
-            "forbidden",
-            "access denied",
-            "authentication",
-            "auth failed",
-            "invalid credentials",
-            "invalid api key",
-            "credential file",
-            "invalid config",
-            "missing config",
-            "misconfigured",
-            "not configured",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
-        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| matches!(word, "401" | "403"));
-    if *failures < 2 && !immediate {
-        return None;
-    }
-    Some(vec![Raise {
-        source: poller_source(id),
-        dedupe_key: provider_notification_key(id, "poller:error"),
-        severity: if *failures >= 5 { Severity::Critical } else { Severity::Warning },
-        title: format!("{}: provider poller failed", sanitize_provider_error(id)),
-        body: detail,
-        subject_type: Some("model_provider".into()),
-        subject_id: Some(id.into()),
-        url: None,
-    }])
 }
 
 #[cfg(test)]
@@ -444,21 +395,32 @@ mod tests {
             assert_eq!(streak, expected);
             assert!(hub.sync_failures().iter().any(|f| f.consecutive_failures == expected));
         }
-        assert!(open().await.unwrap());
+        assert!(!open().await.unwrap());
         poll_provider(hub, &actor, "audit-poller", &noop, &mut streak).await;
-        assert!(open().await.unwrap());
+        assert!(!open().await.unwrap());
         assert_eq!(streak, 2);
         poll_provider(hub, &actor, "audit-poller", &good, &mut streak).await;
         assert!(!open().await.unwrap());
         assert_eq!(streak, 0);
         assert!(hub.sync_failures().is_empty());
-        sqlx::query("alter table notifications rename to broken_notifications").execute(&hub.db).await.unwrap();
-        poll_provider(hub, &actor, "audit-poller", &bad, &mut streak).await;
-        poll_provider(hub, &actor, "audit-poller", &bad, &mut streak).await;
-        assert!(hub.sync_failures().iter().any(|f| f.source == "providers-poller:audit-poller"));
-        sqlx::query("alter table broken_notifications rename to notifications").execute(&hub.db).await.unwrap();
-        poll_provider(hub, &actor, "audit-poller", &good, &mut streak).await;
-        assert!(hub.sync_failures().is_empty());
+        domain::notifications::raise(
+            hub,
+            &domain::notifications::Raise {
+                source: "providers-poller:audit-poller".into(),
+                dedupe_key: "provider:audit-poller:poller:error".into(),
+                severity: contracts::Severity::Warning,
+                title: "Legacy poller alert".into(),
+                body: String::new(),
+                subject_type: None,
+                subject_id: None,
+                url: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(open().await.unwrap());
+        crate::notify_pass(hub, None, None, None).await;
+        assert!(!open().await.unwrap());
         let publishers: i64 = sqlx::query_scalar("select count(*) from model_provider_publishers where provider_id = 'audit-poller'")
             .fetch_one(&hub.db)
             .await
@@ -467,37 +429,5 @@ mod tests {
         hub.db.close().await;
         sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
         let _ = std::fs::remove_dir_all(settings.asset_dir);
-    }
-
-    #[test]
-    fn poller_alerts_escalate_and_reset_on_any_success() {
-        let mut streak = 0;
-        let unavailable = PortError::Unreachable("request failed".into());
-        let mut step = |error| poller_raises("test", &mut streak, error);
-        assert!(step(Some(&unavailable)).is_none());
-        for count in 2..=6 {
-            let raises = step(Some(&unavailable)).unwrap();
-            assert_eq!(raises[0].severity, if count >= 5 { Severity::Critical } else { Severity::Warning });
-            assert_eq!(raises[0].source, "providers-poller:test");
-            assert_eq!(raises[0].dedupe_key, "provider:test:poller:error");
-        }
-        assert!(step(None).unwrap().is_empty());
-        assert!(step(Some(&unavailable)).is_none());
-    }
-
-    #[test]
-    fn auth_and_configuration_failures_alert_immediately_without_secrets() {
-        for error in [
-            PortError::Rejected { status: 401, message: "Authorization: bearer very-private".into() },
-            PortError::Rejected { status: 401, message: "Authorization: basic very-private".into() },
-            PortError::Rejected { status: 403, message: "https://example.com/path?token=very-private".into() },
-            PortError::Unreachable("credential file is unreadable".into()),
-            PortError::Unsupported(format!("invalid configuration: access_token=very-private {}", "a".repeat(600))),
-        ] {
-            let raises = poller_raises("test", &mut 0, Some(&error)).unwrap();
-            assert_eq!(raises[0].severity, Severity::Warning);
-            assert!(!raises[0].body.contains("very-private"));
-            assert!(raises[0].body.len() < 400);
-        }
     }
 }

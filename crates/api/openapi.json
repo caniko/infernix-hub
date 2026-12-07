@@ -1855,7 +1855,10 @@
       },
       "NotificationPage": {
         "description": "See hub_contracts::NotificationPage",
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "warning": { "type": "integer", "format": "int64", "default": 0, "description": "Count of all open warnings, including those outside the page" }
+        }
       },
       "ObserveRenewalIn": {
         "description": "See hub_contracts::ObserveRenewalIn",

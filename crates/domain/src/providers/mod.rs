@@ -4370,6 +4370,12 @@ async fn routed_account_ids(db: &sqlx::PgPool, provider_id: &str) -> DResult<Opt
         .flatten())
 }
 
+async fn load_routed_accounts(hub: &Hub, provider_id: &str, exclude_fixture: bool) -> DResult<Vec<ModelAccount>> {
+    let ids = routed_account_ids(&hub.db, provider_id).await?;
+    // None means membership is unknown; Some([]) means no account is routed.
+    load_accounts_with_latest_windows(&hub.db, provider_id, None, ids.as_deref(), exclude_fixture).await
+}
+
 async fn load_accounts_with_latest_windows(
     db: &sqlx::PgPool,
     provider_id: &str,
@@ -4586,6 +4592,10 @@ fn distinct_eligible_accounts<'a>(accounts: impl IntoIterator<Item = &'a ModelAc
     distinct_eligible
 }
 
+fn quota_capacity(account: &ModelAccount) -> f64 {
+    account.tier_multiplier.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0)
+}
+
 /// Combine compatible windows across distinct eligible enabled accounts.
 /// Never averages missing/unobserved accounts as zero and never treats routing
 /// weight as quota capacity (uses plan `tier_multiplier` when available).
@@ -4627,7 +4637,7 @@ pub fn compute_pools<'a>(
             if !matches!(win.observation_state, QuotaObservationState::Measured | QuotaObservationState::StaleLastGood) {
                 continue;
             }
-            let cap = acct.tier_multiplier.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
+            let cap = quota_capacity(acct);
             if acct.tier_multiplier.is_some_and(|m| m.is_finite() && m > 0.0) {
                 any_tier_weight = true;
             }
@@ -10246,17 +10256,16 @@ pub async fn reconcile_quota_notifications(hub: &Hub) -> DResult<()> {
 pub async fn sync_quota_notifications(hub: &Hub, provider_id: &str) -> DResult<()> {
     let settings = get_settings(hub, &internal_operator("provider-notify")).await?;
     let exclude_fixture = load_descriptor(hub, provider_id).await.map(|d| d.mode == AdapterMode::Live).unwrap_or(true);
-    let accounts = load_accounts_with_latest_windows(&hub.db, provider_id, None, None, exclude_fixture).await?;
+    let accounts = load_routed_accounts(hub, provider_id, exclude_fixture).await?;
     let source = format!("providers:{provider_id}");
     notifications::sync(hub, &source, quota_raises(provider_id, &settings, &accounts, Utc::now())).await?;
     Ok(())
 }
 
-/// Refresh health and staleness even when a provider has stopped reporting.
+/// Refresh pool health even when a provider has stopped reporting.
 pub async fn reconcile_provider_health_notifications(hub: &Hub) -> DResult<()> {
-    let settings = get_settings(hub, &internal_operator("provider-notify")).await?;
     for provider in load_descriptors(hub).await? {
-        if let Err(error) = sync_provider_health(hub, &provider, &settings).await {
+        if let Err(error) = sync_provider_health(hub, &provider).await {
             tracing::warn!(provider_id = %provider.id, %error, "provider health notification reconciliation failed");
         }
     }
@@ -10264,41 +10273,37 @@ pub async fn reconcile_provider_health_notifications(hub: &Hub) -> DResult<()> {
 }
 
 pub async fn sync_provider_health_notifications(hub: &Hub, provider_id: &str) -> DResult<()> {
-    let settings = get_settings(hub, &internal_operator("provider-notify")).await?;
     let provider = load_descriptor(hub, provider_id).await?;
-    sync_provider_health(hub, &provider, &settings).await
+    sync_provider_health(hub, &provider).await
 }
 
-async fn sync_provider_health(hub: &Hub, provider: &ProviderDescriptor, settings: &ProviderPanelSettings) -> DResult<()> {
-    let accounts = load_accounts_with_latest_windows(&hub.db, &provider.id, None, None, provider.mode == AdapterMode::Live).await?;
-    let publishers = sqlx::query_as(
-        "select source_host, source_user, max(last_observed_at) from model_provider_publishers
-         where provider_id = $1 group by source_host, source_user order by source_host, source_user",
-    )
-    .bind(&provider.id)
-    .fetch_all(&hub.db)
-    .await?;
-    let items = {
-        let offline = hub.expected_offline_hosts.read().unwrap_or_else(|error| error.into_inner());
-        let now = Utc::now();
-        let mut items = provider_health_raises(provider, settings, &accounts, now);
-        items.extend(stale_publisher_raises(provider, publishers, &offline, now));
-        items
-    };
+async fn sync_provider_health(hub: &Hub, provider: &ProviderDescriptor) -> DResult<()> {
+    let accounts = load_routed_accounts(hub, &provider.id, provider.mode == AdapterMode::Live).await?;
+    let items = provider_health_raises(provider, &accounts, Utc::now());
     notifications::sync(hub, &format!("providers-health:{}", provider.id), items).await?;
     Ok(())
+}
+
+const PROVIDER_KEY_PREFIX: &str = "provider:";
+const POOL_MARKER: &str = ":pool:";
+const MAX_PROVIDER_END: usize = 115 - ":pool:unavailable".len();
+
+fn provider_key_char(c: char) -> char {
+    if c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-') { c.to_ascii_lowercase() } else { '-' }
 }
 
 /// Keep conventional keys stable and suffix noncanonical keys with a digest so
 /// long, mixed-case, and punctuation-heavy IDs do not collide when normalized.
 pub fn provider_notification_key(provider_id: &str, tail: &str) -> String {
-    let raw = format!("provider:{provider_id}:{tail}");
-    let mut key: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-') { c.to_ascii_lowercase() } else { '-' })
-        .collect();
+    let raw = format!("{PROVIDER_KEY_PREFIX}{provider_id}:{tail}");
+    let mut key: String = raw.chars().map(provider_key_char).collect();
     if key != raw || key.len() > 128 || provider_id.contains(':') {
         let digest = hash::sha256_hex(format!("{provider_id}\0{tail}").as_bytes());
+        // Keep the pool marker even when the provider ID alone would fill the key.
+        let provider_end = PROVIDER_KEY_PREFIX.len() + provider_id.chars().count();
+        if provider_end > MAX_PROVIDER_END {
+            key.replace_range(MAX_PROVIDER_END..provider_end, "");
+        }
         key.truncate(115);
         key.push('-');
         key.push_str(&digest[..12]);
@@ -10306,276 +10311,217 @@ pub fn provider_notification_key(provider_id: &str, tail: &str) -> String {
     key
 }
 
-fn account_error_key(provider_id: &str, account_id: &str) -> String {
-    // These tails already belong to the provider and its poller.
-    let suffix = if matches!(account_id, "health" | "poller") { "error:account" } else { "error" };
-    provider_notification_key(provider_id, &format!("{account_id}:{suffix}"))
-}
-
-fn account_notification_label(acct: &ModelAccount, mask_emails: bool) -> String {
-    if mask_emails {
-        acct.masked_email
-            .clone()
-            .or_else(|| acct.email.as_deref().map(mask_email))
-            .unwrap_or_else(|| if acct.display_name.contains('@') { mask_email(&acct.display_name) } else { acct.display_name.clone() })
-    } else {
-        acct.email.as_ref().unwrap_or(&acct.display_name).clone()
+pub(crate) fn is_current_provider_alert_key(source: &str, dedupe_key: &str) -> bool {
+    if let Some(id) = source.strip_prefix("providers-health:") {
+        return dedupe_key == provider_notification_key(id, "pool:unavailable");
     }
+    let Some(id) = source.strip_prefix("providers:") else { return false };
+    let mut prefix = String::from(PROVIDER_KEY_PREFIX);
+    prefix.extend(id.chars().map(provider_key_char));
+    let provider_end = prefix.len();
+    prefix.push_str(POOL_MARKER);
+    // A long tail can trigger truncation even if a shorter tail for this ID fits.
+    dedupe_key.starts_with(&prefix)
+        || (provider_end > MAX_PROVIDER_END && {
+            prefix.replace_range(MAX_PROVIDER_END..provider_end, "");
+            dedupe_key.starts_with(&prefix)
+        })
 }
 
-fn account_error_alert(acct: &ModelAccount) -> Option<(Severity, &'static str)> {
-    use AccountErrorKind::*;
-    use Severity::{Critical, Warning};
-    if acct.last_error.as_ref().is_some_and(|e| !e.is_notification_worthy()) {
-        return None;
+fn provider_health_raises(provider: &ProviderDescriptor, accounts: &[ModelAccount], now: DateTime<Utc>) -> Vec<Raise> {
+    let mut enabled = 0;
+    let mut blocked = 0;
+    for account in accounts.iter().filter(|account| account.enabled) {
+        enabled += 1;
+        if account.enrollment_state == EnrollmentState::Error
+            || account.last_error.as_ref().is_some_and(|error| error.kind != AccountErrorKind::QuotaExhausted && error.blocks_routing(now))
+        {
+            blocked += 1;
+        } else if account.cooldown_until.is_none_or(|until| until <= now)
+            // A quota error can also carry a routing backoff.
+            && !account.last_error.as_ref().is_some_and(|error| error.blocks_routing(now))
+        {
+            return Vec::new();
+        }
     }
-    Some(match acct.last_error.as_ref().map(|e| e.kind) {
-        Some(VerificationRequired) => (Critical, "requires verification"),
-        Some(AccountSuspended) => (Critical, "suspended"),
-        Some(AuthExpired) => (Critical, "authentication expired"),
-        Some(BillingRequired) => (Critical, "billing/credits required"),
-        Some(PermissionDenied) => (Warning, "permission denied"),
-        Some(ProbeFailed) => (Warning, "quota probe failing"),
-        Some(UpstreamUnavailable) => (Warning, "upstream errors"),
-        Some(Other) => (Warning, "error"),
-        None if acct.enrollment_state == EnrollmentState::Error => (Critical, "enrollment error"),
-        None if acct.windows.iter().any(|w| w.observation_state == QuotaObservationState::ProbeFailed) => (Warning, "quota probe failing"),
-        _ => return None,
-    })
-}
 
-fn provider_health_raises(
-    provider: &ProviderDescriptor,
-    settings: &ProviderPanelSettings,
-    accounts: &[ModelAccount],
-    now: DateTime<Utc>,
-) -> Vec<Raise> {
-    let source = format!("providers-health:{}", provider.id);
-    let label = sanitize_provider_error(&provider.label);
-    let raise = |dedupe_key, severity, title, body| Raise {
-        source: source.clone(),
-        dedupe_key,
-        severity,
-        title,
-        body,
+    // Quota-only cooldowns belong to the measured pool quota alert, not health.
+    // But if a non-quota blocker contributes to zero availability, report it.
+    if blocked == 0 {
+        return Vec::new();
+    }
+    vec![Raise {
+        source: format!("providers-health:{}", provider.id),
+        dedupe_key: provider_notification_key(&provider.id, "pool:unavailable"),
+        severity: Severity::Critical,
+        title: format!("{}: all accounts unavailable", sanitize_provider_error(&provider.label)),
+        body: format!("{enabled} enabled accounts unavailable; {blocked} blocked by non-quota errors."),
         subject_type: Some("model_provider".into()),
         subject_id: Some(provider.id.clone()),
         url: None,
-    };
-    let enabled: Vec<_> = accounts.iter().filter(|a| a.enabled).collect();
-    let account_label = |acct| {
-        let mut label = sanitize_provider_error(&account_notification_label(acct, settings.mask_emails));
-        label.truncate(label.floor_char_boundary(240));
-        label
-    };
-    let mut items = Vec::new();
-    for acct in &enabled {
-        let Some((severity, detail)) = account_error_alert(acct) else { continue };
-        let body = if let Some(error) = acct.last_error.clone().map(AccountError::sanitized) {
-            let mut lines = vec![format!("Error kind: {}", error.kind.as_str()), format!("Source: {}", error.source.as_str())];
-            if let Some(code) = error.provider_code {
-                lines.push(format!("Provider code: {code}"));
-            }
-            lines.extend(error.action_hint);
-            lines.join("\n")
-        } else {
-            format!("Account {detail}.")
-        };
-        let account_label = account_label(acct);
-        let body = if let Some(email) = acct.email.as_deref().filter(|email| settings.mask_emails && !email.is_empty()) {
-            body.replace(email, &mask_email(email))
-        } else {
-            body
-        };
-        items.push(raise(account_error_key(&provider.id, &acct.id), severity, format!("{label}: {account_label} {detail}"), body));
-    }
-
-    let unavailable = |a: &ModelAccount| {
-        a.enrollment_state == EnrollmentState::Error
-            || a.last_error.as_ref().is_some_and(|e| e.blocks_routing(now))
-            || a.cooldown_until.is_some_and(|until| until > now)
-    };
-    if !enabled.is_empty() && enabled.iter().all(|a| unavailable(a)) {
-        const DISPLAY_LIMIT: usize = 8;
-        let mut reasons: Vec<_> = enabled
-            .iter()
-            .take(DISPLAY_LIMIT)
-            .map(|a| {
-                let reason = match (&a.last_error, a.cooldown_until) {
-                    (Some(e), _) if e.blocks_routing(now) => e.kind.label().to_owned(),
-                    (_, Some(until)) if until > now => format!("cooldown until {}", until.format("%Y-%m-%d %H:%M UTC")),
-                    _ => "Account error".into(),
-                };
-                format!("{}: {reason}", account_label(a))
-            })
-            .collect();
-        if enabled.len() > DISPLAY_LIMIT {
-            reasons.push(format!("… and {} more", enabled.len() - DISPLAY_LIMIT));
-        }
-        items.push(raise(
-            provider_notification_key(&provider.id, "pool:unavailable"),
-            Severity::Critical,
-            format!("{label}: all accounts unavailable"),
-            reasons.join("\n"),
-        ));
-    }
-    if items.is_empty()
-        && let Some(severity) = match provider.health {
-            ProviderHealth::Offline => Some(Severity::Critical),
-            ProviderHealth::Degraded => Some(Severity::Warning),
-            _ => None,
-        }
-    {
-        items.push(raise(
-            provider_notification_key(&provider.id, "health:error"),
-            severity,
-            format!("{label}: provider health {}", if severity == Severity::Critical { "error" } else { "degraded" }),
-            provider
-                .status_message
-                .as_deref()
-                .map(sanitize_provider_error)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "No additional provider details were reported.".into()),
-        ));
-    }
-    items
+    }]
 }
 
-fn stale_publisher_raises<'a>(
-    provider: &'a ProviderDescriptor,
-    publishers: Vec<(String, String, DateTime<Utc>)>,
-    expected_offline_hosts: &'a [String],
-    now: DateTime<Utc>,
-) -> impl Iterator<Item = Raise> + 'a {
-    publishers.into_iter().filter_map(move |(host, user, last)| {
-        if provider.mode == AdapterMode::Fixture || now - last <= Duration::minutes(10) || expected_offline_hosts.contains(&host) {
-            return None;
-        }
-        let publisher = hash::sha256_hex(format!("{host}\0{user}").as_bytes());
-        Some(Raise {
-            source: format!("providers-health:{}", provider.id),
-            dedupe_key: provider_notification_key(&provider.id, &format!("collector:{}:stale", &publisher[..24])),
-            severity: Severity::Warning,
-            title: format!("{}: proxy/collector stopped reporting", sanitize_provider_error(&provider.label)),
-            body: format!(
-                "Publisher: {}\nLast observation: {}",
-                sanitize_provider_error(&format!("{user}@{host}")),
-                last.format("%Y-%m-%d %H:%M UTC")
-            ),
-            subject_type: Some("model_provider".into()),
-            subject_id: Some(provider.id.clone()),
-            url: None,
-        })
-    })
+fn quota_alert_eligible(window: &QuotaWindow, now: DateTime<Utc>) -> bool {
+    window.unit == QuotaUnit::Percent
+        && window.observation_state == QuotaObservationState::Measured
+        && !window.stale
+        && window.observed_at.is_some_and(|observed| now - observed < Duration::hours(1))
+        && window.resets_at.is_none_or(|reset| reset > now)
 }
 
-const QUOTA_CRITICAL_PERCENT: f64 = 0.5;
-
-fn antigravity_bucket_scope(provider_id: &str, win: &QuotaWindow) -> Option<&'static str> {
+fn antigravity_bucket(provider_id: &str, window: &QuotaWindow) -> Option<&'static str> {
     if provider_id != "antigravity" {
         return None;
     }
-    // Summary and models-fallback observations use different labels and session keys for the same routing bucket.
-    ["gemini-argon", "gemini", "3p"]
-        .into_iter()
-        .find(|scope| win.window_key.strip_prefix(scope).is_some_and(|suffix| matches!(suffix, "-5h" | "-quota" | "-weekly")))
+    let bucket = ["gemini-argon", "gemini", "3p"].into_iter().find(|bucket| {
+        window.window_key.strip_prefix(bucket).is_some_and(|suffix| matches!(suffix, "-5h" | "-quota" | "-daily" | "-weekly"))
+    })?;
+    if window.kind == QuotaWindowKind::ModelScoped {
+        let scope = quota_window_scope_key(window).to_ascii_lowercase();
+        let alias = scope.strip_prefix("~l:").unwrap_or(&scope);
+        let is_bucket_alias = alias.is_empty()
+            || alias == bucket
+            || matches!(
+                (bucket, alias),
+                ("gemini", "gemini 5h" | "gemini quota" | "gemini weekly" | "gemini · 5h" | "gemini · weekly")
+                    | (
+                        "gemini-argon",
+                        "gemini argon"
+                            | "gemini 4 argon"
+                            | "argon preview"
+                            | "gemini-argon 5h"
+                            | "gemini-argon quota"
+                            | "gemini-argon weekly"
+                            | "argon"
+                    )
+                    | ("3p", "3p 5h" | "3p quota" | "3p weekly" | "claude & gpt (shared)" | "claude-gpt")
+            );
+        if !is_bucket_alias {
+            return None;
+        }
+    }
+    Some(bucket)
 }
 
-fn has_quota_fallback(provider_id: &str, accounts: &[ModelAccount], acct: &ModelAccount, win: &QuotaWindow, now: DateTime<Utc>) -> bool {
-    let bucket = antigravity_bucket_scope(provider_id, win);
-    let scope = bucket.or(win.scope_model.as_deref());
-    let active = |w: &QuotaWindow| w.resets_at.is_none_or(|reset| reset > now);
-    accounts.iter().any(|other| {
-        if !other.enabled
-            || other.weight == 0
-            || other.id == acct.id
-            || other.provider_id != acct.provider_id
-            || other.credential_fingerprint.as_ref().is_some_and(|fp| Some(fp) == acct.credential_fingerprint.as_ref())
-            || other.cooldown_until.is_some_and(|until| until > now)
-            || other.enrollment_state == EnrollmentState::Error
-            || other.last_error.as_ref().is_some_and(|error| error.blocks_routing(now))
+fn quota_alert_pool_key(provider_id: &str, window: &QuotaWindow) -> (String, String) {
+    if let Some(bucket) = antigravity_bucket(provider_id, window)
+        && let Some(mins) = contracts::providers::infer_window_duration_mins(window)
+    {
+        let horizon = match mins {
+            300 => "-5h".into(),
+            1440 => "-daily".into(),
+            10080 => "-weekly".into(),
+            43200 => "-monthly".into(),
+            other => format!("-{other}m"),
+        };
+        return (format!("{bucket}{horizon}"), String::new());
+    }
+    (window.window_key.clone(), quota_window_scope_key(window))
+}
+
+fn raw_window_remaining(window: &QuotaWindow) -> Option<f64> {
+    window
+        .remaining_percent
+        .filter(|pct| pct.is_finite())
+        .or_else(|| window.used_percent.filter(|pct| pct.is_finite()).map(|used| 100.0 - used))
+        .map(|pct| pct.clamp(0.0, 100.0))
+}
+
+fn effective_alert_remaining(provider_id: &str, window: &QuotaWindow, selected: &[&QuotaWindow], now: DateTime<Utc>) -> Option<f64> {
+    let mut effective = effective_remaining_percent_at(window, selected.iter().copied(), now).filter(|pct| pct.is_finite())?;
+    let Some(bucket) = antigravity_bucket(provider_id, window) else {
+        return Some(effective);
+    };
+    let Some(shorter_mins) = contracts::providers::infer_window_duration_mins(window) else {
+        return Some(effective);
+    };
+    for &longer in selected {
+        if longer.resets_at.is_none_or(|reset| reset > now)
+            && antigravity_bucket(provider_id, longer) == Some(bucket)
+            && contracts::providers::infer_window_duration_mins(longer).is_some_and(|longer_mins| longer_mins > shorter_mins)
+            && let Some(rem) = raw_window_remaining(longer)
         {
-            return false;
+            effective = effective.min(rem);
         }
-        let mut measured_capacity = false;
-        for w in other.windows.iter().filter(|w| active(w)) {
-            let other_bucket = antigravity_bucket_scope(provider_id, w);
-            let other_scope = other_bucket.or(w.scope_model.as_deref());
-            let exhausted = w.status == QuotaStatus::Rejected
-                || w.used_percent.is_some_and(|p| p >= 100.0)
-                || w.remaining_percent.is_some_and(|p| p <= 0.0);
-            if exhausted && w.kind != QuotaWindowKind::Spend && (other_scope.is_none() || other_scope == scope) {
-                return false;
-            }
-            let matching_window = w.window_key == win.window_key
-                || (bucket.is_some() && bucket == other_bucket && w.window_key.ends_with("-weekly") == win.window_key.ends_with("-weekly"));
-            measured_capacity |= other_scope == scope
-                && matching_window
-                && !exhausted
-                && !w.stale
-                && w.observation_state == QuotaObservationState::Measured
-                && w.remaining_percent.is_some_and(|p| p > 0.0);
-        }
-        measured_capacity
-    })
+    }
+    Some(effective)
 }
 
 fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &[ModelAccount], now: DateTime<Utc>) -> Vec<Raise> {
-    let source = format!("providers:{provider_id}");
-    let mut items = Vec::new();
-
-    for acct in accounts {
-        if !acct.enabled {
-            continue;
-        }
-        let label = account_notification_label(acct, settings.mask_emails);
-        if settings.notify_limit_hit {
-            if acct.cooldown_until.is_some_and(|u| u > now) {
-                items.push(Raise {
-                    source: source.clone(),
-                    dedupe_key: provider_notification_key(provider_id, &format!("{}:cooldown", acct.id)),
-                    severity: Severity::Warning,
-                    title: format!("{provider_id} · {label} rate-limited"),
-                    body: acct.status_message.clone().unwrap_or_else(|| "Account is in cooldown until reset.".to_string()),
-                    subject_type: Some("model_provider".into()),
-                    subject_id: None,
-                    url: None,
-                });
-            }
-            // Keep the existing alert key when model scopes share a window key.
-            let mut lowest = BTreeMap::new();
-            for win in &acct.windows {
-                if let Some(remaining) = win.remaining_percent
-                    && remaining <= 5.0
-                    && win.observation_state == QuotaObservationState::Measured
-                    && win.resets_at.is_none_or(|reset| reset > now)
-                {
-                    let critical = remaining <= QUOTA_CRITICAL_PERCENT && !has_quota_fallback(provider_id, accounts, acct, win, now);
-                    let entry = lowest.entry(&win.window_key).or_insert((win, remaining, critical));
-                    if (critical && !entry.2) || (critical == entry.2 && remaining < entry.1) {
-                        *entry = (win, remaining, critical);
+    if !settings.notify_limit_hit {
+        return Vec::new();
+    }
+    let mut by_entitlement = BTreeMap::<(bool, &str), BTreeMap<(String, String), (DateTime<Utc>, f64, &QuotaWindow, f64)>>::new();
+    for account in accounts.iter().filter(|account| account.enabled) {
+        let entitlement = account
+            .credential_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|fp| !fp.is_empty())
+            .map(|fp| (true, fp))
+            .unwrap_or((false, account.id.as_str()));
+        let capacity = quota_capacity(account);
+        let selected = by_entitlement.entry(entitlement).or_default();
+        for window in account.windows.iter().filter(|window| quota_alert_eligible(window, now)) {
+            let (Some(observed), Some(raw_rem)) = (window.observed_at, raw_window_remaining(window)) else {
+                continue;
+            };
+            let pool_key = quota_alert_pool_key(provider_id, window);
+            selected
+                .entry(pool_key)
+                .and_modify(|(prev_obs, prev_rem, prev_win, prev_cap)| {
+                    if observed > *prev_obs || (observed == *prev_obs && raw_rem < *prev_rem) {
+                        *prev_obs = observed;
+                        *prev_rem = raw_rem;
+                        *prev_win = window;
+                        *prev_cap = capacity;
                     }
-                }
-            }
-            for (win, remaining, critical) in lowest.into_values() {
-                items.push(Raise {
-                    source: source.clone(),
-                    dedupe_key: provider_notification_key(provider_id, &format!("{}:{}:low", acct.id, win.window_key)),
-                    severity: if critical { Severity::Critical } else { Severity::Warning },
-                    title: format!("{provider_id} · {label} {} low ({remaining:.0}% left)", win.label),
-                    body: match win.resets_at {
-                        Some(r) => format!("Resets at {}", r.format("%Y-%m-%d %H:%M UTC")),
-                        None => "Reset time unknown.".into(),
-                    },
-                    subject_type: Some("model_provider".into()),
-                    subject_id: None,
-                    url: None,
-                });
-            }
+                })
+                .or_insert((observed, raw_rem, window, capacity));
+        }
+    }
+    let mut pools = BTreeMap::<_, (usize, f64, f64)>::new();
+    for selected in by_entitlement.into_values() {
+        let windows: Vec<&QuotaWindow> = selected.values().map(|(_, _, window, _)| *window).collect();
+        for (pool_key, (_, _, window, capacity)) in selected {
+            let Some(remaining) = effective_alert_remaining(provider_id, window, &windows, now) else {
+                continue;
+            };
+            let (included, total_capacity, weighted) = pools.entry(pool_key).or_default();
+            *included += 1;
+            *total_capacity += capacity;
+            *weighted += capacity * remaining;
         }
     }
 
-    items
+    pools
+        .into_iter()
+        .filter_map(|((window, scope), (included, capacity, weighted))| {
+            if included == 0 || capacity <= 0.0 {
+                return None;
+            }
+            let remaining = weighted / capacity;
+            if !remaining.is_finite() || remaining > 15.0 {
+                return None;
+            }
+            let (tail, label) = if scope.is_empty() {
+                (format!("pool:{window}:low"), window)
+            } else {
+                (format!("pool:{window}:{scope}:low"), format!("{window} ({scope})"))
+            };
+            Some(Raise {
+                source: format!("providers:{provider_id}"),
+                dedupe_key: provider_notification_key(provider_id, &tail),
+                severity: if remaining <= 5.0 { Severity::Critical } else { Severity::Warning },
+                title: format!("{provider_id}: {label} pool quota low ({remaining:.1}% left)"),
+                body: format!("{remaining:.1}% weighted quota remaining across {included} measured accounts."),
+                subject_type: Some("model_provider".into()),
+                subject_id: Some(provider_id.into()),
+                url: None,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -11318,174 +11264,269 @@ mod tests {
     }
 
     #[test]
-    fn health_alerts_cover_each_account_error_and_threshold() {
-        use AccountErrorKind::*;
-        let provider = health_provider();
-        let now = Utc::now();
-        let mut a = acct("primary", true, None, None, sample_window("quota", None, QuotaObservationState::NeverObserved));
-        let settings = ProviderPanelSettings { mask_emails: true, ..Default::default() };
-        for (kind, threshold, severity, suffix) in [
-            (VerificationRequired, 0, Severity::Critical, "requires verification"),
-            (AccountSuspended, 0, Severity::Critical, "suspended"),
-            (AuthExpired, 0, Severity::Critical, "authentication expired"),
-            (BillingRequired, 0, Severity::Critical, "billing/credits required"),
-            (PermissionDenied, 0, Severity::Warning, "permission denied"),
-            (ProbeFailed, 2, Severity::Warning, "quota probe failing"),
-            (UpstreamUnavailable, 3, Severity::Warning, "upstream errors"),
-            (Other, 2, Severity::Warning, "error"),
-        ] {
-            for count in 0..=3 {
-                a.last_error = Some(account_error(kind, count));
-                let items = provider_health_raises(&provider, &settings, std::slice::from_ref(&a), now);
-                let found = items.iter().find(|r| r.dedupe_key == "provider:test:primary:error");
-                assert_eq!(found.is_some(), count >= threshold, "{kind:?}/{count}");
-                if let Some(r) = found {
-                    assert_eq!(r.source, "providers-health:test");
-                    assert_eq!(r.severity, severity);
-                    assert_eq!(r.title, format!("Test Provider: {} {suffix}", a.masked_email.as_deref().unwrap()));
-                    assert_eq!(r.subject_type.as_deref(), Some("model_provider"));
-                    assert_eq!(r.subject_id.as_deref(), Some("test"));
-                    assert_eq!(r.url, None);
-                    for fragment in ["TEST_CODE", "inference", "Open the provider dashboard"] {
-                        assert!(r.body.contains(fragment), "{fragment}: {}", r.body);
-                    }
-                    assert!(!r.body.contains("private-"));
-                }
-            }
-        }
-        a.last_error = Some(account_error(QuotaExhausted, 5));
-        a.enrollment_state = EnrollmentState::Error;
-        a.windows[0].observation_state = QuotaObservationState::ProbeFailed;
-        assert!(
-            provider_health_raises(&provider, &settings, std::slice::from_ref(&a), now)
-                .iter()
-                .all(|r| r.dedupe_key == "provider:test:pool:unavailable")
-        );
-        a.last_error = None;
-        let legacy = |a: &ModelAccount| provider_health_raises(&provider, &settings, std::slice::from_ref(a), now);
-        assert!(legacy(&a)[0].title.ends_with("enrollment error"));
-        assert_eq!(legacy(&a)[0].severity, Severity::Critical);
-        a.enrollment_state = EnrollmentState::Verified;
-        assert!(legacy(&a)[0].title.ends_with("quota probe failing"));
-        assert_eq!(legacy(&a)[0].severity, Severity::Warning);
-        a.enabled = false;
-        assert!(legacy(&a).is_empty());
-    }
-
-    #[test]
-    fn health_alerts_bound_keys_and_pool_details_without_affecting_quota() {
-        let provider = health_provider();
-        let now = Utc::now();
-        let mut failed =
-            acct(&format!("{}🌱A", "a".repeat(150)), true, None, None, sample_window("quota", None, QuotaObservationState::NeverObserved));
-        failed.last_error = Some(account_error(AccountErrorKind::VerificationRequired, 1));
-        let mut limited = acct("secondary", true, None, None, sample_window("five_hour", Some(100.0), QuotaObservationState::Measured));
-        limited.status = AccountStatus::Limited;
-        limited.cooldown_until = Some(now + Duration::minutes(5));
-        let settings = ProviderPanelSettings { mask_emails: true, notify_limit_hit: true, ..Default::default() };
-        let mut accounts = vec![failed, limited];
-        let raises = |a: &[ModelAccount], now| provider_health_raises(&provider, &settings, a, now);
-        let items = raises(&accounts, now);
-        let key = &items[0].dedupe_key;
-        assert!(key.len() <= 128 && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b":._-".contains(&b)));
-        assert_eq!(*key, raises(&accounts, now)[0].dedupe_key);
-        assert_ne!(*key, provider_notification_key("test", &format!("{}🌱B:error", "a".repeat(150))));
-        assert_ne!(account_error_key("test", "poller"), provider_notification_key("test", "poller:error"));
-        let pool = &items[1];
-        assert_eq!(pool.dedupe_key, "provider:test:pool:unavailable");
-        assert_eq!(pool.severity, Severity::Critical);
-        assert!(pool.body.contains("Verification required"));
-        assert!(pool.body.contains("cooldown until"));
-        assert!(pool.body.contains(accounts[1].masked_email.as_deref().unwrap()));
-        assert!(!pool.body.contains("secondary@example.com"));
-        let quota = quota_raises("test", &settings, &accounts, now);
-        assert_eq!(quota.len(), 2);
-        assert!(quota.iter().all(|r| r.source == "providers:test" && !items.iter().any(|h| h.dedupe_key == r.dedupe_key)));
-        accounts[0].last_error = None;
-        assert!(raises(&accounts, now).is_empty());
-        assert_eq!(quota_raises("test", &settings, &accounts, now).len(), 2);
-        accounts[0].enabled = false;
-        assert!(raises(&accounts, now + Duration::minutes(5)).is_empty());
-        let many_unavailable: Vec<_> = (0..32)
-            .map(|i| {
-                let mut a = accounts[1].clone();
-                a.masked_email = Some(format!("{i}{}@example.net", "á".repeat(500)));
-                a
-            })
-            .collect();
-        let body = &raises(&many_unavailable, now)[0].body;
-        assert!(body.len() < 2_500);
-        assert!(body.contains("and 24 more"));
-        let unmasked = ProviderPanelSettings { mask_emails: false, ..settings };
-        assert!(provider_health_raises(&provider, &unmasked, &accounts, now)[0].body.contains("secondary@example.com"));
-    }
-
-    #[test]
-    fn provider_fallback_and_stale_collector_have_independent_lifecycles() {
+    fn health_alert_requires_total_unavailability_and_a_non_quota_blocker() {
         let mut provider = health_provider();
+        provider.health = ProviderHealth::Offline;
         let now = Utc::now();
-        let settings = ProviderPanelSettings::default();
-        let stale = now - Duration::minutes(11);
-        let publishers = vec![
-            ("nomad".into(), "can".into(), stale),
-            ("atlas".into(), "can".into(), now - Duration::minutes(10)),
-            ("atlas".into(), "other".into(), stale),
-        ];
-        let alerts: Vec<_> = stale_publisher_raises(&provider, publishers.clone(), &["nomad".into()], now).collect();
+        let window = sample_window("quota", None, QuotaObservationState::NeverObserved);
+        let mut accounts = [acct("one", true, None, None, window.clone()), acct("two", true, None, None, window)];
+        accounts[0].last_error = Some(account_error(AccountErrorKind::VerificationRequired, 1));
+        let raises = |accounts: &[ModelAccount], now| provider_health_raises(&provider, accounts, now);
+        assert!(raises(&[], now).is_empty(), "offline status alone is not actionable");
+        assert!(raises(&accounts, now).is_empty(), "the second account is still usable");
+        accounts[1].cooldown_until = Some(now + Duration::minutes(5));
+        let alerts = raises(&accounts, now);
         assert_eq!(alerts.len(), 1);
-        assert!(alerts[0].body.contains("other@atlas"));
-        assert_eq!(alerts[0].severity, Severity::Warning);
-        assert_eq!(stale_publisher_raises(&provider, vec![], &[], now).count(), 0);
-        provider.mode = AdapterMode::Fixture;
-        assert_eq!(stale_publisher_raises(&provider, publishers, &[], now).count(), 0);
-        provider.mode = AdapterMode::Live;
-        provider.status_message = Some("No credentials configured".into());
-        for (health, severity) in [(ProviderHealth::Degraded, Severity::Warning), (ProviderHealth::Offline, Severity::Critical)] {
-            provider.health = health;
-            let items = provider_health_raises(&provider, &settings, &[], now);
-            assert_eq!(items[0].dedupe_key, "provider:test:health:error");
-            assert_eq!(items[0].body, "No credentials configured");
-            assert_eq!(items[0].severity, severity);
-        }
-        let mut a = acct("primary", true, None, None, sample_window("quota", None, QuotaObservationState::NeverObserved));
-        a.last_error = Some(account_error(AccountErrorKind::BillingRequired, 1));
-        assert!(provider_health_raises(&provider, &settings, &[a], now).iter().all(|r| r.dedupe_key != "provider:test:health:error"));
+        assert_eq!(alerts[0].dedupe_key, "provider:test:pool:unavailable");
+        assert_eq!(alerts[0].severity, Severity::Critical);
+        assert_eq!(alerts[0].body, "2 enabled accounts unavailable; 1 blocked by non-quota errors.");
+        assert!(raises(&accounts, now + Duration::minutes(5)).is_empty());
+        accounts[0].last_error = None;
+        accounts[0].cooldown_until = accounts[1].cooldown_until;
+        assert!(raises(&accounts, now).is_empty(), "quota-only cooldowns are not a health alert");
+        accounts[0].enrollment_state = EnrollmentState::Error;
+        assert_eq!(raises(&accounts, now).len(), 1);
+        accounts[0].enabled = false;
+        assert!(raises(&accounts, now).is_empty());
     }
 
     #[test]
-    fn quota_alert_stays_warning_with_an_eligible_measured_pool_fallback() {
+    fn quota_thresholds_weight_distinct_entitlements_not_routing_weight() {
         let now = Utc::now();
         let settings = ProviderPanelSettings { notify_limit_hit: true, ..Default::default() };
-        let mut empty = sample_window("gemini-argon-5h", Some(100.0), QuotaObservationState::Measured);
-        empty.scope_model = Some("Gemini Argon".into());
-        let healthy = QuotaWindow {
-            window_key: "gemini-argon-quota".into(),
+        let empty = sample_window("five_hour", Some(100.0), QuotaObservationState::Measured);
+        let mut primary = acct("primary", true, Some(3.0), Some("fp"), empty.clone());
+        primary.weight = 0;
+        let duplicate = acct("duplicate", true, Some(100.0), Some("fp"), empty.clone());
+        let disabled = acct("disabled", false, Some(100.0), None, empty);
+        let mut backup = acct("backup", true, None, None, sample_window("five_hour", None, QuotaObservationState::Measured));
+        for (headroom, expected) in [(20.0, Some(Severity::Critical)), (60.0, Some(Severity::Warning)), (60.1, None), (100.0, None)] {
+            backup.windows[0].remaining_percent = Some(headroom);
+            let accounts = [primary.clone(), duplicate.clone(), disabled.clone(), backup.clone()];
+            let alerts = quota_raises("test", &settings, &accounts, now);
+            assert_eq!(alerts.first().map(|raise| raise.severity), expected);
+            if let Some(alert) = alerts.first() {
+                assert_eq!(alert.dedupe_key, "provider:test:pool:five_hour:low");
+                assert!(alert.body.ends_with("across 2 measured accounts."));
+                assert!(!alert.title.contains("primary") && !alert.body.contains("backup"));
+            }
+            assert!(
+                quota_raises("test", &ProviderPanelSettings { notify_limit_hit: false, ..settings.clone() }, &accounts, now).is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn quota_alert_ignores_stale_missing_and_nonfinite_data_even_in_binding_windows() {
+        let now = Utc::now();
+        let settings = ProviderPanelSettings { notify_limit_hit: true, ..Default::default() };
+        let weekly = QuotaWindow {
+            kind: QuotaWindowKind::Weekly,
+            window_duration_mins: Some(10080),
+            ..sample_window("gemini-weekly", Some(98.0), QuotaObservationState::Measured)
+        };
+        let mut account = acct("primary", true, None, None, sample_window("gemini-5h", Some(40.0), QuotaObservationState::Measured));
+        account.windows.push(weekly.clone());
+        let raises = |account| quota_raises("test", &settings, &[account], now);
+        let alerts = raises(account.clone());
+        assert_eq!(alerts.len(), 2, "fresh weekly quota constrains both pools");
+        assert!(alerts.iter().all(|raise| raise.severity == Severity::Critical));
+        for unusable in [
+            QuotaWindow { stale: true, ..weekly.clone() },
+            QuotaWindow { observation_state: QuotaObservationState::StaleLastGood, ..weekly.clone() },
+            QuotaWindow { resets_at: Some(now), ..weekly.clone() },
+            QuotaWindow { resets_at: None, observed_at: Some(now - Duration::minutes(61)), ..weekly.clone() },
+            QuotaWindow { resets_at: Some(now + Duration::days(1)), observed_at: Some(now - Duration::days(4)), ..weekly.clone() },
+            QuotaWindow { used_percent: None, remaining_percent: Some(f64::NAN), ..weekly.clone() },
+        ] {
+            account.windows[1] = unusable;
+            assert!(raises(account.clone()).is_empty());
+        }
+        account.windows[0].observation_state = QuotaObservationState::NeverObserved;
+        assert!(raises(account).is_empty());
+    }
+
+    #[test]
+    fn quota_alert_keeps_legacy_label_scopes_separate() {
+        let window = |label: &str, used| QuotaWindow {
+            kind: QuotaWindowKind::ModelScoped,
+            label: label.into(),
+            ..sample_window("gemini-5h", Some(used), QuotaObservationState::Measured)
+        };
+        let mut first = acct("first", true, None, None, window("pro", 100.0));
+        first.windows.push(window("flash", 0.0));
+        let mut second = acct("second", true, None, None, window("pro", 0.0));
+        second.windows.push(window("flash", 100.0));
+        let settings = ProviderPanelSettings { notify_limit_hit: true, ..Default::default() };
+        assert!(quota_raises("antigravity", &settings, &[first, second], Utc::now()).is_empty());
+    }
+
+    #[test]
+    fn quota_alert_merges_antigravity_summary_and_fallback_aliases_and_prefers_fresh_duplicate() {
+        let now = Utc::now();
+        let settings = ProviderPanelSettings { notify_limit_hit: true, ..Default::default() };
+        // A1: Argon summary (`Argon preview`) and fallback (`Gemini 4 Argon`) merge regardless of display name.
+        let summary_zero = QuotaWindow {
+            kind: QuotaWindowKind::Session,
+            label: "Argon 5h".into(),
+            scope_model: Some("Argon preview".into()),
+            observed_at: Some(now),
+            ..sample_window("gemini-argon-5h", Some(100.0), QuotaObservationState::Measured)
+        };
+        let fallback_full = QuotaWindow {
+            kind: QuotaWindowKind::Custom,
+            label: "Reported quota".into(),
             scope_model: Some("Gemini 4 Argon".into()),
-            used_percent: Some(5.0),
-            remaining_percent: Some(95.0),
-            ..empty.clone()
+            window_duration_mins: None,
+            observed_at: Some(now),
+            ..sample_window("gemini-argon-quota", Some(0.0), QuotaObservationState::Measured)
         };
-        let primary = acct("google-primary", true, None, None, empty);
-        let mut fallback = acct("google-agam", true, None, None, healthy);
-        let severity = |fallback: &ModelAccount| {
-            quota_raises("antigravity", &settings, &[primary.clone(), fallback.clone()], now)
-                .into_iter()
-                .find(|r| r.dedupe_key.ends_with("google-primary:gemini-argon-5h:low"))
-                .unwrap()
-                .severity
+        let a = acct("summary-acct", true, None, None, summary_zero);
+        let b = acct("fallback-acct", true, None, None, fallback_full);
+        assert!(quota_raises("antigravity", &settings, &[a, b], now).is_empty());
+
+        // A1 (legacy ModelScoped alias): `gemini-5h` at 0% + `gemini-quota` (`~L:Gemini Quota`) at 95% -> 47.5% silent.
+        let legacy_summary_zero = QuotaWindow {
+            kind: QuotaWindowKind::Session,
+            label: "Gemini 5h".into(),
+            scope_model: Some("gemini".into()),
+            observed_at: Some(now),
+            ..sample_window("gemini-5h", Some(100.0), QuotaObservationState::Measured)
         };
-        assert_eq!(severity(&fallback), Severity::Warning);
-        fallback.enabled = false;
-        assert_eq!(severity(&fallback), Severity::Critical);
-        fallback.enabled = true;
-        fallback.cooldown_until = Some(now + Duration::hours(1));
-        assert_eq!(severity(&fallback), Severity::Critical);
-        fallback.cooldown_until = None;
-        fallback.windows[0].observation_state = QuotaObservationState::StaleLastGood;
-        assert_eq!(severity(&fallback), Severity::Critical);
-        fallback.windows[0].observation_state = QuotaObservationState::Measured;
-        fallback.windows[0].window_key = "gemini-quota".into();
-        assert_eq!(severity(&fallback), Severity::Critical);
+        let legacy_fallback_full = QuotaWindow {
+            kind: QuotaWindowKind::ModelScoped,
+            label: "Gemini Quota".into(),
+            observed_at: Some(now),
+            ..sample_window("gemini-quota", Some(5.0), QuotaObservationState::Measured)
+        };
+        assert!(
+            quota_raises(
+                "antigravity",
+                &settings,
+                &[acct("legacy-a", true, None, None, legacy_summary_zero), acct("legacy-b", true, None, None, legacy_fallback_full)],
+                now,
+            )
+            .is_empty()
+        );
+
+        // A5: explicit daily fallback horizon does not mask an exhausted 5h pool (both Daily and ModelScoped with explicit duration).
+        let five_h_empty = QuotaWindow {
+            kind: QuotaWindowKind::Session,
+            observed_at: Some(now),
+            ..sample_window("gemini-5h", Some(100.0), QuotaObservationState::Measured)
+        };
+        let daily_full = QuotaWindow {
+            kind: QuotaWindowKind::Daily,
+            window_duration_mins: Some(1440),
+            observed_at: Some(now),
+            ..sample_window("gemini-quota", Some(0.0), QuotaObservationState::Measured)
+        };
+        let horizon_alerts = quota_raises(
+            "antigravity",
+            &settings,
+            &[acct("h1", true, None, None, five_h_empty.clone()), acct("h2", true, None, None, daily_full)],
+            now,
+        );
+        assert_eq!(horizon_alerts.len(), 1);
+        assert_eq!(horizon_alerts[0].dedupe_key, "provider:antigravity:pool:gemini-5h:low");
+        assert_eq!(horizon_alerts[0].severity, Severity::Critical);
+
+        let model_scoped_daily_full = QuotaWindow {
+            kind: QuotaWindowKind::ModelScoped,
+            label: "Gemini Quota".into(),
+            window_duration_mins: Some(1440),
+            observed_at: Some(now),
+            ..sample_window("gemini-quota", Some(0.0), QuotaObservationState::Measured)
+        };
+        let scoped_horizon_alerts = quota_raises(
+            "antigravity",
+            &settings,
+            &[acct("h1", true, None, None, five_h_empty), acct("h3", true, None, None, model_scoped_daily_full)],
+            now,
+        );
+        assert_eq!(scoped_horizon_alerts.len(), 1);
+        assert_eq!(scoped_horizon_alerts[0].dedupe_key, "provider:antigravity:pool:gemini-5h:low");
+        assert_eq!(scoped_horizon_alerts[0].severity, Severity::Critical);
+
+        // A4: freshest eligible observation wins across duplicate fingerprint rows.
+        let mut stale_first = acct(
+            "dup-stale",
+            true,
+            None,
+            None,
+            QuotaWindow {
+                observed_at: Some(now - Duration::hours(2)),
+                ..sample_window("gemini-5h", Some(10.0), QuotaObservationState::Measured)
+            },
+        );
+        stale_first.credential_fingerprint = Some("shared-fp".into());
+        let mut fresh_second = acct(
+            "dup-fresh",
+            true,
+            None,
+            None,
+            QuotaWindow { observed_at: Some(now), ..sample_window("gemini-5h", Some(98.0), QuotaObservationState::Measured) },
+        );
+        fresh_second.credential_fingerprint = Some("shared-fp".into());
+        let alerts = quota_raises("antigravity", &settings, &[stale_first, fresh_second], now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, Severity::Critical);
+        assert!(alerts[0].body.contains("across 1 measured accounts"));
+
+        // A6: longer-window binding applies after merging fresh windows per entitlement.
+        let mut fp1_session = acct(
+            "fp1-a",
+            true,
+            None,
+            None,
+            QuotaWindow {
+                kind: QuotaWindowKind::Session,
+                scope_model: Some("Argon preview".into()),
+                observed_at: Some(now),
+                ..sample_window("gemini-argon-5h", Some(0.0), QuotaObservationState::Measured)
+            },
+        );
+        fp1_session.credential_fingerprint = Some("fp-1".into());
+        let mut fp1_weekly = acct(
+            "fp1-b",
+            true,
+            None,
+            None,
+            QuotaWindow {
+                kind: QuotaWindowKind::Weekly,
+                scope_model: Some("Gemini 4 Argon".into()),
+                window_duration_mins: Some(10080),
+                observed_at: Some(now),
+                resets_at: Some(now + Duration::days(3)),
+                ..sample_window("gemini-argon-weekly", Some(100.0), QuotaObservationState::Measured)
+            },
+        );
+        fp1_weekly.credential_fingerprint = Some("fp-1".into());
+        let mut fp2 = acct(
+            "fp2",
+            true,
+            None,
+            None,
+            QuotaWindow {
+                kind: QuotaWindowKind::Session,
+                scope_model: Some("Argon preview".into()),
+                observed_at: Some(now),
+                ..sample_window("gemini-argon-5h", Some(100.0), QuotaObservationState::Measured)
+            },
+        );
+        fp2.credential_fingerprint = Some("fp-2".into());
+        fp2.windows.push(QuotaWindow {
+            kind: QuotaWindowKind::Weekly,
+            scope_model: Some("Gemini 4 Argon".into()),
+            window_duration_mins: Some(10080),
+            observed_at: Some(now),
+            resets_at: Some(now + Duration::days(3)),
+            ..sample_window("gemini-argon-weekly", Some(0.0), QuotaObservationState::Measured)
+        });
+        let bound_alerts = quota_raises("antigravity", &settings, &[fp1_session, fp1_weekly, fp2], now);
+        assert_eq!(bound_alerts.len(), 1);
+        assert_eq!(bound_alerts[0].dedupe_key, "provider:antigravity:pool:gemini-argon-5h:low");
+        assert_eq!(bound_alerts[0].severity, Severity::Critical);
     }
 
     #[test]
@@ -11495,8 +11536,9 @@ mod tests {
         let empty = sample_window("gemini-5h", Some(100.0), QuotaObservationState::Measured);
         let accounts = [acct("primary", true, None, None, empty.clone()), acct("backup", true, None, None, empty)];
         let alerts = quota_raises("antigravity", &settings, &accounts, now);
-        assert_eq!(alerts.len(), 2);
-        assert!(alerts.iter().all(|r| r.severity == Severity::Critical));
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].dedupe_key, "provider:antigravity:pool:gemini-5h:low");
+        assert_eq!(alerts[0].severity, Severity::Critical);
     }
 
     #[test]
@@ -11504,10 +11546,12 @@ mod tests {
         let reset: DateTime<Utc> = "2026-11-10T03:10:00Z".parse().unwrap();
         let mut session = sample_window("five_hour", Some(100.0), QuotaObservationState::Measured);
         session.scope_model = Some("pro".into());
+        session.observed_at = Some(reset - Duration::minutes(1));
         session.resets_at = Some(reset);
         let flash = QuotaWindow { scope_model: Some("flash".into()), remaining_percent: Some(4.0), ..session.clone() };
         let mut weekly = sample_window("weekly", Some(98.0), QuotaObservationState::Measured);
         weekly.kind = QuotaWindowKind::Weekly;
+        weekly.observed_at = session.observed_at;
         weekly.resets_at = Some(reset + Duration::days(5));
         let mut account = acct("google-primary", true, None, None, session);
         account.windows.push(flash);
@@ -11515,8 +11559,13 @@ mod tests {
         let settings = ProviderPanelSettings { notify_limit_hit: true, ..Default::default() };
         let raises = |now| quota_raises("antigravity", &settings, std::slice::from_ref(&account), now);
         let items = raises(reset - Duration::seconds(1));
-        assert_eq!(items.len(), 2);
-        assert_eq!(items.iter().find(|item| item.dedupe_key.ends_with(":five_hour:low")).unwrap().severity, Severity::Critical);
+        assert_eq!(items.len(), 3);
+        for scope in ["pro", "flash"] {
+            assert_eq!(
+                items.iter().find(|item| item.dedupe_key.ends_with(&format!(":five_hour:{scope}:low"))).unwrap().severity,
+                Severity::Critical
+            );
+        }
         for now in [reset, reset + Duration::seconds(1)] {
             let items = raises(now);
             assert_eq!(items.len(), 1);

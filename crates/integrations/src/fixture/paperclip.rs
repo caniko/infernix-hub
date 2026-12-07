@@ -19,6 +19,7 @@ pub struct FixturePaperclip {
     issue_requests: Mutex<Vec<IssueRequest>>,
     issue_comments: Mutex<Vec<IssueCommentRequest>>,
     issue_updates: Mutex<Vec<IssueUpdateRequest>>,
+    issue_read_errors: Mutex<HashMap<String, PortError>>,
     routing_error: Mutex<Option<PortError>>,
     approvals: Mutex<HashMap<String, ApprovalView>>,
     /// When set, every call fails as unreachable (fail-closed tests).
@@ -30,6 +31,7 @@ pub struct FixtureIssue {
     pub reference: ForeignRef,
     pub status: String,
     pub priority: Option<String>,
+    view: PaperclipIssueView,
 }
 
 impl FixturePaperclip {
@@ -54,6 +56,24 @@ impl FixturePaperclip {
 
     pub fn issue(&self, id: &str) -> Option<FixtureIssue> {
         lock(&self.issues).values().find(|issue| issue.reference.id == id).cloned()
+    }
+
+    /// Change the remote issue as if Paperclip or its assignee acted on it.
+    pub fn edit_issue_view(&self, id: &str, edit: impl FnOnce(&mut PaperclipIssueView)) -> PortResult<()> {
+        let mut issues = lock(&self.issues);
+        let issue = issues.values_mut().find(|issue| issue.reference.id == id).ok_or(PortError::NotFound)?;
+        edit(&mut issue.view);
+        issue.status.clone_from(&issue.view.status);
+        Ok(())
+    }
+
+    pub fn set_issue_read_error(&self, id: &str, error: Option<PortError>) {
+        let mut errors = lock(&self.issue_read_errors);
+        if let Some(error) = error {
+            errors.insert(id.into(), error);
+        } else {
+            errors.remove(id);
+        }
     }
 
     pub fn set_routing_error(&self, error: Option<PortError>) {
@@ -110,9 +130,18 @@ impl Paperclip for FixturePaperclip {
                 reference: ForeignRef { id: format!("fixture-issue-{n}"), url: Some(format!("fixture://paperclip/issues/{n}")) },
                 status: "backlog".into(),
                 priority: req.priority.clone(),
+                view: PaperclipIssueView { status: "backlog".into(), ..Default::default() },
             })
             .reference
             .clone())
+    }
+
+    async fn get_issue(&self, id: &str) -> PortResult<PaperclipIssueView> {
+        self.check()?;
+        if let Some(error) = lock(&self.issue_read_errors).get(id) {
+            return Err(error.clone());
+        }
+        self.issue(id).map(|issue| issue.view).ok_or(PortError::NotFound)
     }
 
     async fn comment_issue(&self, req: &IssueCommentRequest) -> PortResult<ForeignRef> {
@@ -127,6 +156,7 @@ impl Paperclip for FixturePaperclip {
         let issue = issues.values_mut().find(|issue| issue.reference.id == req.issue_id).ok_or_else(Self::missing_issue)?;
         if let Some(status) = &req.status {
             issue.status = status.clone();
+            issue.view.status.clone_from(status);
         }
         if let Some(priority) = &req.priority {
             issue.priority = Some(priority.clone());

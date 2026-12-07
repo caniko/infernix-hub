@@ -578,13 +578,18 @@ in {
             default = null;
             description = "Paperclip agent assigned to fix them.";
           };
+          escalationTimeoutSecs = mkOption {
+            type = types.ints.unsigned;
+            default = 7200;
+            description = "Seconds an unresolved fleet condition can remain with Paperclip before notifying the operator.";
+          };
         };
       });
       default = null;
       description = ''
-        File each fleet condition the hub reports (pending-op approvals
-        excepted) as a Paperclip issue, at most one per condition per UTC day.
-        Null files none.
+        Route fleet failures to Paperclip first and notify the operator if
+        Paperclip cannot resolve them. Pending manual approvals notify
+        directly. Null notifies directly for all fleet failures.
       '';
     };
 
@@ -1218,7 +1223,10 @@ in {
           }
           // optionalAttrs (seedFile != null) {HUB_SEED_FILE = toString seedFile;}
           // optionalAttrs (cfg.fleetStatusFile != null) {HUB_FLEET_STATUS_FILE = toString cfg.fleetStatusFile;}
-          // optionalAttrs (cfg.fleetIssues != null) ({HUB_FLEET_ISSUE_COMPANY_ID = cfg.fleetIssues.companyId;}
+          // optionalAttrs (cfg.fleetIssues != null) ({
+              HUB_FLEET_ISSUE_COMPANY_ID = cfg.fleetIssues.companyId;
+              HUB_FLEET_ESCALATION_TIMEOUT_SECS = toString cfg.fleetIssues.escalationTimeoutSecs;
+            }
             // optionalAttrs (cfg.fleetIssues.projectId != null) {HUB_FLEET_ISSUE_PROJECT_ID = cfg.fleetIssues.projectId;}
             // optionalAttrs (cfg.fleetIssues.assigneeAgentId != null) {HUB_FLEET_ISSUE_AGENT_ID = cfg.fleetIssues.assigneeAgentId;})
           // optionalAttrs (cfg.secretInventoryFile != null) {HUB_SECRET_INVENTORY_FILE = toString cfg.secretInventoryFile;}

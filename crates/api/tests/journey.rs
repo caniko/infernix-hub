@@ -4235,6 +4235,113 @@ async fn today_failure_details_use_latest_attempt_and_are_stable() {
 }
 
 #[tokio::test]
+async fn today_outbox_alerts_group_dead_jobs_without_hiding_retry_diagnostics() {
+    let Some(h) = harness().await else { return };
+    let mut jobs = Vec::new();
+    for (topic, state, detail, age) in [
+        ("paperclip.create_issue", "dead", "older error", "5 minutes"),
+        ("paperclip.comment_issue", "dead", "latest error", "3 minutes"),
+        ("paperclip.create_issue", "pending", "retrying", "1 minute"),
+        ("windmill.run_generation", "dead", "windmill error", "10 minutes"),
+    ] {
+        let id = Uuid::new_v4();
+        domain::sqlx::query(
+            "insert into outbox (id, topic, idempotency_key, payload, state, last_error, attempts, created_at)
+                            values ($1, $2, $3, '{}', $4, $5, 3, now() - $6::interval)",
+        )
+        .bind(id)
+        .bind(topic)
+        .bind(id.to_string())
+        .bind(state)
+        .bind(detail)
+        .bind(age)
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
+        jobs.push(id);
+    }
+
+    let today = h.op.today().await.unwrap();
+    assert!(jobs.iter().all(|id| today.failed_operations.iter().any(|item| item.subject_id == *id)));
+    let pass = || fleetix_hubd::notify_pass(&h.hub, None, None, None);
+    pass().await;
+    let key = "today:failed:outbox:paperclip";
+    let page = h.op.notifications(None, 0, true).await.unwrap();
+    let outbox_notes: Vec<_> = page.items.iter().filter(|n| n.dedupe_key.starts_with("today:failed:outbox:")).collect();
+    assert_eq!(outbox_notes.len(), 2);
+    let paperclip = h.notification(key).await;
+    assert_eq!(paperclip.severity, Severity::Critical);
+    assert_eq!(paperclip.title, "Paperclip delivery failed (2 dead jobs)");
+    assert_eq!(paperclip.body, "Topics: paperclip.comment_issue, paperclip.create_issue\nLatest error: latest error");
+    domain::sqlx::query(
+        "insert into outbox (id, topic, idempotency_key, payload, state, attempts)
+         select gen_random_uuid(), 'paperclip.create_issue', 'retry:' || n, '{}', 'pending', 3
+         from generate_series(1, 50) n",
+    )
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+    let capped = h.op.today().await.unwrap();
+    assert_eq!(capped.failed_operations.len(), 50);
+    assert!(capped.failed_operations.iter().all(|item| item.status == "pending"));
+    pass().await;
+    assert_eq!(h.notification(key).await.seq, paperclip.seq, "newer retries do not hide the older dead jobs");
+    h.op.ack_notifications(&AckNotificationsIn { ids: vec![paperclip.id], all: false }).await.unwrap();
+    let acked = h.notification(key).await;
+    domain::sqlx::query("update outbox set state = 'dead' where id = $1").bind(jobs[2]).execute(&h.hub.db).await.unwrap();
+    pass().await;
+    let changed = h.notification(key).await;
+    assert_eq!(changed.title, "Paperclip delivery failed (3 dead jobs)");
+    assert_eq!((changed.read_at, changed.seq), (acked.read_at, acked.seq));
+    domain::sqlx::query("update outbox set state = 'delivered' where topic like 'paperclip.%'").execute(&h.hub.db).await.unwrap();
+    pass().await;
+    assert!(h.notification(key).await.resolved_at.is_some());
+    assert!(h.notification("today:failed:outbox:windmill").await.open);
+
+    let episode = Uuid::new_v4();
+    for generation in 0..=1 {
+        domain::sqlx::query(
+            "insert into outbox (id, topic, idempotency_key, payload, state, last_error, attempts, created_at)
+             values ($1, 'paperclip.create_issue', $2, $3, 'dead', $4, 3, '2026-11-15 08:00:00+00')",
+        )
+        .bind(Uuid::from_u128(2 - generation))
+        .bind(format!("fleetix-hub:fleet:ep:{episode}:create:g{generation}"))
+        .bind(json!({"episode_id": episode}))
+        .bind(format!("generation {generation} failed"))
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
+    }
+    pass().await;
+    let latest = h.notification(key).await;
+    assert_eq!(latest.title, "Paperclip delivery failed (1 dead job)");
+    assert!(latest.body.ends_with("Latest error: generation 1 failed"));
+    domain::sqlx::query("update outbox set state = 'pending' where id = $1").bind(Uuid::from_u128(1)).execute(&h.hub.db).await.unwrap();
+    pass().await;
+    assert!(h.notification(key).await.resolved_at.is_some(), "pending g1 supersedes dead g0 even with a lower UUID");
+}
+
+#[tokio::test]
+async fn today_cancelled_generation_keeps_diagnostics_without_a_delivery_alert() {
+    let Some(h) = harness().await else { return };
+    let item = h.brief(None).await;
+    let generation = h.pipeline(item.id).await;
+    assert_eq!(h.op.cancel_generation(generation.id).await.unwrap().state, GenerationState::Cancelled);
+    let (id, topic, state): (Uuid, String, String) =
+        domain::sqlx::query_as("select id, topic, state from outbox where idempotency_key = $1")
+            .bind(format!("generation:{}", generation.id))
+            .fetch_one(&h.hub.db)
+            .await
+            .unwrap();
+    assert_eq!(state, "dead");
+    let today = h.op.today().await.unwrap();
+    assert!(today.failed_operations.iter().any(|row| row.subject_id == id));
+    fleetix_hubd::notify_pass(&h.hub, None, None, None).await;
+    let service = topic.split('.').next().unwrap();
+    assert!(!h.has_notification(&format!("today:failed:outbox:{service}")).await);
+}
+
+#[tokio::test]
 async fn operator_regression_today_hides_superseded_generation_failures() {
     let Some(h) = harness().await else { return };
     let item = h.brief(None).await;
@@ -4837,14 +4944,14 @@ async fn notifications_dedupe_ack_resolve_and_wake() {
     assert_eq!(first.source, "agent", "source defaults to agent");
     let page = h.op.notifications(None, 0, true).await.unwrap();
     assert_eq!(page.items.len(), 1);
-    assert_eq!((page.open, page.critical), (1, 0));
+    assert_eq!((page.open, page.warning, page.critical), (1, 1, 0));
     assert_eq!(page.cursor, first.seq);
     assert!(page.items[0].open);
     assert_eq!(h.op.notifications(None, 0, false).await.unwrap().items.len(), 1, "open is the default state");
 
     // Acknowledging closes the row, moves the cursor and audits once.
     let after_ack = h.op.ack_notifications(&AckNotificationsIn { ids: vec![first.id], all: false }).await.unwrap();
-    assert_eq!(after_ack.open, 0);
+    assert_eq!((after_ack.open, after_ack.warning), (0, 0));
     assert!(after_ack.items.is_empty(), "an acknowledged row is not open");
     let acked = h.op.notifications(None, 0, true).await.unwrap().items.remove(0);
     assert!(acked.read_at.is_some() && !acked.open);
@@ -4921,6 +5028,127 @@ async fn notifications_dedupe_ack_resolve_and_wake() {
     assert!(rows.items.iter().find(|n| n.id == reopened.id).unwrap().read_at.is_none(), "ack all skips a snoozed row");
 }
 
+#[tokio::test]
+async fn retired_alerts_close_legacy_rows_even_without_a_current_provider() {
+    use domain::notifications::{raise, resolve_retired_alerts};
+    use domain::providers::provider_notification_key;
+
+    let Some(h) = harness().await else { return };
+    let legacy = [
+        ("fleet", "fleet:warn:ghost"),
+        ("providers:deleted", "provider:deleted:account:old:low"),
+        ("providers:deleted", "provider:deleted:account:old:cooldown"),
+        ("providers-health:deleted", "provider:deleted:account:old:error"),
+        ("providers-health:deleted", "provider:deleted:account:old:health"),
+        ("providers-health:deleted", "provider:deleted:collector-stale"),
+        ("providers-health:demo:pool:unavailable", "provider:demo:pool:unavailable:health:error"),
+        ("providers:demo:pool:unavailable", "provider:demo:pool:unavailable:account:old:low"),
+        ("providers:deleted", "provider:deleted:pool:5h:low"),
+    ];
+    for (source, key) in legacy {
+        let mut note = notification_raise(source, key);
+        if source.starts_with("providers:") {
+            note.subject_type = Some("model_provider".into());
+            note.subject_id = None;
+        }
+        raise(&h.hub, &note).await.unwrap();
+    }
+    let mut active = Vec::new();
+    for id in ["demo:pool:unavailable", &"long-provider".repeat(12), &"a".repeat(104)] {
+        for (source, tail) in [("providers", "pool:5h:low"), ("providers-health", "pool:unavailable")] {
+            let key = provider_notification_key(id, tail);
+            let mut note = notification_raise(&format!("{source}:{id}"), &key);
+            note.subject_type = Some("model_provider".into());
+            note.subject_id = Some(id.into());
+            raise(&h.hub, &note).await.unwrap();
+            active.push(key);
+        }
+    }
+
+    assert_eq!(resolve_retired_alerts(&h.hub).await.unwrap(), legacy.len());
+    for (_, key) in legacy {
+        assert!(h.notification(key).await.resolved_at.is_some(), "{key}");
+    }
+    for key in active {
+        assert!(h.notification(&key).await.open, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn notifications_automated_sources_reannounce_only_on_escalation_or_reopening() {
+    use domain::notifications::sync;
+
+    let Some(h) = harness().await else { return };
+    for (source, key) in [
+        ("fleet", "fleet:host:atlas"),
+        ("monitor", "monitor:unit:demo"),
+        ("providers:demo", "provider:demo:pool:5h:low"),
+        ("providers-health:demo", "provider:demo:pool:unavailable"),
+        ("paperclip", "paperclip:routing:error"),
+        ("secrets", "secrets:inventory-stale"),
+        ("today", "today:stalled:test"),
+        ("today", "today:failed:outbox:paperclip"),
+    ] {
+        let mut raise = notification_raise(source, key);
+        raise.severity = Severity::Warning;
+        sync(&h.hub, source, vec![raise.clone()]).await.unwrap();
+        let first = h.notification(key).await;
+        assert!(first.open);
+        h.op.ack_notifications(&AckNotificationsIn { ids: vec![first.id], all: false }).await.unwrap();
+        let acked = h.notification(key).await;
+        for severity in [Severity::Warning, Severity::Info] {
+            raise.severity = severity;
+            raise.body = format!("New {} evidence", severity.as_str());
+            sync(&h.hub, source, vec![raise.clone()]).await.unwrap();
+            let note = h.notification(key).await;
+            assert_eq!(note.body, raise.body);
+            assert_eq!((note.read_at, note.seq), (acked.read_at, acked.seq), "{source}: {severity:?}");
+            assert!(h.op.notifications(Some(acked.seq), 0, true).await.unwrap().items.is_empty());
+        }
+        for severity in [Severity::Warning, Severity::Critical] {
+            raise.severity = severity;
+            sync(&h.hub, source, vec![raise.clone()]).await.unwrap();
+            let escalated = h.notification(key).await;
+            assert_eq!(escalated.severity, severity);
+            assert!(escalated.open && escalated.seq > acked.seq);
+            h.op.ack_notifications(&AckNotificationsIn { ids: vec![first.id], all: false }).await.unwrap();
+        }
+        sync(&h.hub, source, vec![]).await.unwrap();
+        let resolved = h.notification(key).await;
+        raise.severity = Severity::Info;
+        sync(&h.hub, source, vec![raise]).await.unwrap();
+        let reopened = h.notification(key).await;
+        assert!(reopened.open && reopened.seq > resolved.seq, "reopen even at lower severity");
+    }
+}
+
+#[tokio::test]
+async fn notifications_tray_units_keep_ack_on_evidence_changes() {
+    let Some(h) = harness().await else { return };
+    let key = "unit:example";
+    let mut batch = SyncNotificationsIn {
+        source: "units:test-host".into(),
+        items: vec![SyncNotificationItem {
+            dedupe_key: key.into(),
+            severity: Severity::Warning,
+            title: "Unit failed".into(),
+            body: "first failure".into(),
+            subject_type: None,
+            subject_id: None,
+            url: None,
+        }],
+    };
+    h.op.sync_notifications(&batch).await.unwrap();
+    let first = h.notification(key).await;
+    h.op.ack_notifications(&AckNotificationsIn { ids: vec![first.id], all: false }).await.unwrap();
+    let acked = h.notification(key).await;
+    batch.items[0].body = "new evidence".into();
+    h.op.sync_notifications(&batch).await.unwrap();
+    let updated = h.notification(key).await;
+    assert_eq!(updated.body, "new evidence");
+    assert_eq!((updated.read_at, updated.seq), (acked.read_at, acked.seq));
+}
+
 /// The `hub_post_summary` path: one row per day, replaced in place on a re-run.
 #[tokio::test]
 async fn summary_notification_replaces_its_day() {
@@ -4935,15 +5163,17 @@ async fn summary_notification_replaces_its_day() {
     // Same day, same text: one row, no seq bump, so no second popup.
     let unchanged = h.op.raise_notification(&first).await.unwrap();
     assert_eq!((unchanged.id, unchanged.seq), (posted.id, posted.seq), "an unchanged summary touches nothing");
+    h.op.ack_notifications(&AckNotificationsIn { ids: vec![posted.id], all: false }).await.unwrap();
+    let acked = h.notification(&first.dedupe_key).await;
 
     // A corrected re-run keeps the row and the key, moves the body and the seq.
-    let second = fleetix_hubd::mcp::summary_input("2026-11-15", "headline changed", Severity::Warning).unwrap();
+    let second = fleetix_hubd::mcp::summary_input("2026-11-15", "headline changed", Severity::Info).unwrap();
     let replaced = h.op.raise_notification(&second).await.unwrap();
     assert_eq!(replaced.id, posted.id);
     assert_eq!(replaced.dedupe_key, "summary:2026-11-15");
     assert_eq!(replaced.body, "headline changed");
-    assert_eq!(replaced.severity, Severity::Warning);
-    assert!(replaced.seq > posted.seq, "a changed summary is announced once");
+    assert_eq!(replaced.severity, Severity::Info);
+    assert!(replaced.read_at.is_none() && replaced.seq > acked.seq, "a changed summary is announced once");
 
     let rows = h.op.notifications(None, 0, true).await.unwrap().items;
     assert_eq!(rows.iter().filter(|row| row.dedupe_key.starts_with("summary:")).count(), 1);
@@ -5583,6 +5813,7 @@ async fn fleet_harness() -> Option<H> {
                 company_id: "ops-co".into(),
                 project_id: Some("ops-project".into()),
                 assignee_agent_id: Some("ops-agent".into()),
+                ..Default::default()
             });
         })
         .await,
@@ -5616,6 +5847,17 @@ impl H {
             .find(|n| n.dedupe_key == key)
             .unwrap_or_else(|| panic!("missing notification {key}"))
     }
+
+    async fn fleet_episode(&self, key: &str) -> (String, Option<String>, Option<String>) {
+        domain::sqlx::query_as(
+            "select state, paperclip_status, escalation_reason from fleet_issue_episodes where condition_key = $1 order by opened_at desc limit 1",
+        )
+        .bind(key).fetch_one(&self.hub.db).await.unwrap()
+    }
+
+    async fn has_notification(&self, key: &str) -> bool {
+        self.op.notifications(None, 0, true).await.unwrap().items.iter().any(|note| note.dedupe_key == key)
+    }
 }
 
 #[tokio::test]
@@ -5627,7 +5869,7 @@ async fn fleet_snapshot_to_paperclip_episode_recovers_and_refiles_on_recurrence(
     snapshot["hosts"] = json!([fleet_host("edge", "degraded", &["disk", "service"])]);
     h.write_fleet(&snapshot).await;
     h.notify_fleet().await;
-    assert!(h.notification(key).await.url.is_none());
+    assert!(!h.has_notification(key).await);
     h.tick().await;
     let first = board.issue("fixture-issue-1").unwrap();
     let first_request = board.issue_requests().pop().unwrap();
@@ -5635,8 +5877,8 @@ async fn fleet_snapshot_to_paperclip_episode_recovers_and_refiles_on_recurrence(
     assert_eq!(first_request.project_id.as_deref(), Some("ops-project"));
     assert_eq!(first_request.assignee_agent_id.as_deref(), Some("ops-agent"));
     assert_eq!(first.priority.as_deref(), Some("high"));
-    let note = h.notification(key).await;
-    assert_eq!(note.url, first.reference.url);
+    h.notify_fleet().await;
+    assert!(!h.has_notification(key).await, "backlog is still Paperclip's responsibility");
 
     snapshot["hosts"] = json!([fleet_host("edge", "unreachable", &["service", "network", "power"])]);
     h.write_fleet(&snapshot).await;
@@ -5652,23 +5894,28 @@ async fn fleet_snapshot_to_paperclip_episode_recovers_and_refiles_on_recurrence(
     assert!(comments[0].body.contains("**Removed:**\n- disk"));
     assert!(comments[0].body.ends_with("network\npower\nservice"));
     assert_eq!(board.issue(first.reference.id.as_str()).unwrap().priority.as_deref(), Some("critical"));
-    assert_eq!(h.notification(key).await.url, first.reference.url);
+    board.edit_issue_view(&first.reference.id, |issue| issue.status = "blocked".into()).unwrap();
+    h.notify_fleet().await;
+    let note = h.notification(key).await;
+    assert_eq!(note.url, first.reference.url);
+    assert!(note.body.starts_with("Paperclip marked the issue blocked."));
 
     // Neither a missing snapshot nor an expected offline host proves recovery.
     tokio::fs::remove_file(h.assets.join("fleet.json")).await.unwrap();
     h.notify_fleet().await;
     assert!(h.notification(key).await.resolved_at.is_none());
-    assert!(h.notification("fleet:stale").await.resolved_at.is_none());
+    assert_eq!(h.fleet_episode("fleet:stale").await.0, "open");
+    assert!(!h.has_notification("fleet:stale").await);
     snapshot["hosts"] = json!([]);
     snapshot["expectedOfflineHosts"] = json!(["laptop", "spare"]);
     snapshot["offlineHosts"] = json!([{"name": "edge"}, {"name": "spare"}]);
     h.write_fleet(&snapshot).await;
     h.notify_fleet().await;
-    assert_eq!(*h.hub.expected_offline_hosts.read().unwrap(), ["edge", "laptop", "spare"]);
+    assert_eq!(h.fleet_episode(key).await.0, "open");
     assert!(h.notification(key).await.resolved_at.is_none());
-    assert!(h.notification("fleet:stale").await.resolved_at.is_some());
+    assert_eq!(h.fleet_episode("fleet:stale").await.0, "resolved");
     h.tick().await;
-    assert_eq!(board.issue(first.reference.id.as_str()).unwrap().status, "backlog");
+    assert_eq!(board.issue(first.reference.id.as_str()).unwrap().status, "blocked");
 
     snapshot["hosts"] = json!([fleet_host("edge", "healthy", &[])]);
     h.write_fleet(&snapshot).await;
@@ -5686,18 +5933,326 @@ async fn fleet_snapshot_to_paperclip_episode_recovers_and_refiles_on_recurrence(
     snapshot["hosts"] = json!([fleet_host("edge", "degraded", &["disk", "service"])]);
     h.write_fleet(&snapshot).await;
     h.notify_fleet().await;
-    let reopened = h.notification(key).await;
-    assert_eq!(reopened.id, note.id);
-    assert!(reopened.url.is_none() && reopened.resolved_at.is_none());
+    assert!(h.notification(key).await.resolved_at.is_some(), "recurrence starts with Paperclip");
     h.tick().await;
     let requests = board.issue_requests();
     let recurrence = requests.iter().filter(|r| r.title.starts_with("Fleet: fleet:host:edge")).collect::<Vec<_>>();
     assert_eq!(recurrence.len(), 2);
     assert_ne!(recurrence[0].origin_key, recurrence[1].origin_key);
     assert_ne!(recurrence[0].title, recurrence[1].title);
-    let new_issue = board.issue(&format!("fixture-issue-{}", requests.len())).unwrap();
+    let new_issue = board.issue("fixture-issue-2").unwrap();
     assert_ne!(new_issue.reference.url, first.reference.url);
-    assert_eq!(h.notification(key).await.url, new_issue.reference.url);
+    board.edit_issue_view(&new_issue.reference.id, |issue| issue.status = "blocked".into()).unwrap();
+    h.notify_fleet().await;
+    let reopened = h.notification(key).await;
+    assert_eq!(reopened.id, note.id);
+    assert_eq!(reopened.url, new_issue.reference.url);
+    assert!(reopened.open && reopened.seq > note.seq);
+}
+
+#[tokio::test]
+async fn fleet_escalates_remote_blockers_and_bounds_delivery_or_progress_waits() {
+    use domain::ports::{PaperclipIssueView, PortError};
+
+    let Some(h) = fleet_harness().await else { return };
+    let board = h.fx.paperclip.as_ref().unwrap();
+    let immediate = [
+        ("blocked", json!({"status":"blocked"}), "paperclip_blocked"),
+        ("cancelled", json!({"status":"cancelled"}), "paperclip_cancelled"),
+        ("failed", json!({"interruption":{"state":"failed"}}), "paperclip_failed"),
+        ("user-state", json!({"interruption":{"state":"waiting_for_user"}}), "paperclip_waiting_for_user"),
+        ("user-owner", json!({"interruption":{"responsibility":"user"}}), "paperclip_waiting_for_user"),
+        ("execution", json!({"executionBlocker":{"cause":"test"}}), "paperclip_execution_blocked"),
+        ("blocker", json!({"blockerAttention":{"state":"stalled"}}), "paperclip_blocker_stalled"),
+        ("review", json!({"reviewAttention":{"state":"stalled"}}), "paperclip_review_stalled"),
+        ("handoff", json!({"successfulRunHandoff":{"state":"escalated"}}), "paperclip_handoff_escalated"),
+    ];
+    let delayed = ["done", "delivery", "missing", "offline", "rejected", "backlog"];
+    let mut snapshot = fleet_snapshot();
+    snapshot["hosts"] = json!(
+        immediate.iter().map(|(host, _, _)| *host).chain(delayed).map(|host| fleet_host(host, "degraded", &["fault"])).collect::<Vec<_>>()
+    );
+    h.write_fleet(&snapshot).await;
+    h.notify_fleet().await;
+    domain::sqlx::query("update outbox set next_attempt_at = 'infinity' where payload->>'origin_key' like '%:host:delivery:%'")
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
+    h.tick().await;
+    let issue_id = |host: &str| {
+        domain::sqlx::query_scalar::<_, String>("select paperclip_issue_id from fleet_issue_episodes where condition_key = $1")
+            .bind(format!("fleet:host:{host}"))
+            .fetch_one(&h.hub.db)
+    };
+    for (host, view, _) in &immediate {
+        let id = issue_id(host).await.unwrap();
+        let view: PaperclipIssueView = serde_json::from_value(view.clone()).unwrap();
+        board
+            .edit_issue_view(&id, |current| {
+                *current = PaperclipIssueView { status: if view.status.is_empty() { "in_progress".into() } else { view.status }, ..view }
+            })
+            .unwrap();
+    }
+    let done = issue_id("done").await.unwrap();
+    board.edit_issue_view(&done, |issue| issue.status = "done".into()).unwrap();
+    for (host, error) in [
+        ("missing", PortError::NotFound),
+        ("offline", PortError::Unreachable("offline".into())),
+        ("rejected", PortError::Rejected { status: 503, message: "unavailable".into() }),
+    ] {
+        board.set_issue_read_error(&issue_id(host).await.unwrap(), Some(error));
+    }
+
+    h.notify_fleet().await;
+    for (host, _, reason) in immediate {
+        let key = format!("fleet:host:{host}");
+        assert_eq!(h.fleet_episode(&key).await.2.as_deref(), Some(reason));
+        assert!(h.notification(&key).await.url.is_some());
+    }
+    let waiting_key = "fleet:host:user-state";
+    let waiting = issue_id("user-state").await.unwrap();
+    board.edit_issue_view(&waiting, |issue| *issue = serde_json::from_value(json!({})).unwrap()).unwrap();
+    h.notify_fleet().await;
+    assert_eq!(h.fleet_episode(waiting_key).await.2.as_deref(), Some("paperclip_waiting_for_user"));
+    assert!(h.notification(waiting_key).await.open);
+    board
+        .edit_issue_view(&waiting, |issue| {
+            issue.status = "in_progress".into();
+            issue.interruption = None;
+        })
+        .unwrap();
+    let checked_at = || {
+        domain::sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+            "select paperclip_checked_at from fleet_issue_episodes where condition_key = $1",
+        )
+        .bind(waiting_key)
+        .fetch_one(&h.hub.db)
+    };
+    let mut last_check = checked_at().await.unwrap();
+    for error in [PortError::Unreachable("offline".into()), PortError::NotFound] {
+        board.set_issue_read_error(&waiting, Some(error));
+        h.notify_fleet().await;
+        assert_eq!(h.fleet_episode(waiting_key).await.2.as_deref(), Some("paperclip_waiting_for_user"));
+        assert!(h.notification(waiting_key).await.open);
+        let checked = checked_at().await.unwrap();
+        assert!(checked > last_check, "failed reads must advance polling rotation");
+        last_check = checked;
+    }
+    board.set_issue_read_error(&waiting, None);
+    h.notify_fleet().await;
+    assert_eq!(h.fleet_episode(waiting_key).await, ("open".into(), Some("in_progress".into()), None));
+    assert!(h.notification(waiting_key).await.resolved_at.is_some());
+    let blocked_key = "fleet:host:blocked";
+    let blocked_id = issue_id("blocked").await.unwrap();
+    board.edit_issue_view(&blocked_id, |issue| issue.status = "done".into()).unwrap();
+    h.notify_fleet().await;
+    assert_eq!(h.fleet_episode(blocked_key).await, ("open".into(), Some("done".into()), None));
+    assert!(h.notification(blocked_key).await.resolved_at.is_some());
+    for host in delayed {
+        assert!(!h.has_notification(&format!("fleet:host:{host}")).await, "{host} is still within its grace window");
+    }
+    assert_eq!(h.fleet_episode("fleet:host:missing").await, ("open".into(), Some("not_found".into()), None));
+    let done_seen = || {
+        domain::sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
+            "select paperclip_done_seen_at from fleet_issue_episodes where condition_key = 'fleet:host:done'",
+        )
+        .fetch_one(&h.hub.db)
+    };
+    let first_seen = done_seen().await.unwrap().unwrap();
+    h.notify_fleet().await;
+    assert_eq!(done_seen().await.unwrap(), Some(first_seen));
+    board.edit_issue_view(&done, |issue| issue.status = "in_progress".into()).unwrap();
+    h.notify_fleet().await;
+    assert_eq!(done_seen().await.unwrap(), None);
+    board.edit_issue_view(&done, |issue| issue.status = "done".into()).unwrap();
+    h.notify_fleet().await;
+    let now = Utc::now();
+    let seen = now - chrono::Duration::minutes(16);
+    let last_live = seen - chrono::Duration::minutes(1);
+    domain::sqlx::query(
+        "update fleet_issue_episodes set paperclip_done_seen_at = $1, last_observed_at = $2 where condition_key = 'fleet:host:done'",
+    )
+    .bind(seen)
+    .bind(last_live)
+    .execute(&h.hub.db)
+    .await
+    .unwrap();
+    let done_key = "fleet:host:done";
+    tokio::fs::remove_file(h.assets.join("fleet.json")).await.unwrap();
+    h.notify_fleet().await;
+    assert_eq!(h.fleet_episode(done_key).await, ("open".into(), Some("done".into()), None));
+    let mut stale = snapshot.clone();
+    stale["generatedAt"] = json!(last_live);
+    h.write_fleet(&stale).await;
+    for _ in 0..2 {
+        h.notify_fleet().await;
+        assert_eq!(h.fleet_episode(done_key).await.2, None);
+    }
+    let mut offline = snapshot.clone();
+    offline["hosts"].as_array_mut().unwrap().retain(|host| host["name"] != "done");
+    offline["expectedOfflineHosts"] = json!(["done"]);
+    offline["generatedAt"] = json!(now);
+    offline["offlineHosts"] = json!([{"name":"done", "lastHealth":"degraded", "lastSeen":last_live}]);
+    h.write_fleet(&offline).await;
+    for _ in 0..2 {
+        h.notify_fleet().await;
+        assert_eq!(h.fleet_episode(done_key).await.2, None);
+    }
+    let pre_grace = seen + chrono::Duration::minutes(2);
+    snapshot["generatedAt"] = json!(pre_grace);
+    let done_host = |snapshot: &mut serde_json::Value, at| {
+        snapshot["hosts"].as_array_mut().unwrap().iter_mut().find(|host| host["name"] == "done").unwrap()["checkedAt"] = json!(at);
+    };
+    done_host(&mut snapshot, pre_grace);
+    h.write_fleet(&snapshot).await;
+    for _ in 0..2 {
+        h.notify_fleet().await;
+        assert_eq!(h.fleet_episode(done_key).await.2, None);
+    }
+    snapshot["generatedAt"] = json!(now);
+    done_host(&mut snapshot, now);
+    h.write_fleet(&snapshot).await;
+    h.notify_fleet().await;
+    for (host, age) in
+        [("delivery", "30 minutes"), ("missing", "2 hours"), ("offline", "2 hours"), ("rejected", "2 hours"), ("backlog", "2 hours")]
+    {
+        domain::sqlx::query("update fleet_issue_episodes set opened_at = now() - $2::interval where condition_key = $1")
+            .bind(format!("fleet:host:{host}"))
+            .bind(age)
+            .execute(&h.hub.db)
+            .await
+            .unwrap();
+    }
+    // A linked episode already over its deadline must escalate locally, without
+    // letting a remote result decide the reason. The offline case still errors.
+    board.edit_issue_view(&issue_id("backlog").await.unwrap(), |issue| issue.status = "blocked".into()).unwrap();
+    h.notify_fleet().await;
+    for (host, reason) in [
+        ("done", "paperclip_done_unsolved"),
+        ("delivery", "paperclip_delivery_timeout"),
+        ("missing", "paperclip_timeout"),
+        ("offline", "paperclip_timeout"),
+        ("rejected", "paperclip_timeout"),
+        ("backlog", "paperclip_timeout"),
+    ] {
+        let key = format!("fleet:host:{host}");
+        let episode = h.fleet_episode(&key).await;
+        assert_eq!((episode.0.as_str(), episode.2.as_deref()), ("open", Some(reason)));
+        assert_eq!(h.notification(&key).await.url.is_some(), host != "delivery");
+    }
+    let delivery_key = "fleet:host:delivery";
+    let timed_out = h.notification(delivery_key).await;
+    domain::sqlx::query("update outbox set next_attempt_at = now() where payload->>'origin_key' like '%:host:delivery:%'")
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
+    h.tick().await;
+    let linked = h.notification(delivery_key).await;
+    assert_eq!(linked.seq, timed_out.seq);
+    assert!(linked.url.is_some());
+    h.notify_fleet().await;
+    assert!(h.notification(delivery_key).await.resolved_at.is_some());
+    assert_eq!(h.fleet_episode(delivery_key).await.0, "open");
+}
+
+#[tokio::test]
+async fn fresh_snapshots_do_not_make_carried_fleet_failures_fresh_observations() {
+    let Some(h) = fleet_harness().await else { return };
+    let board = h.fx.paperclip.as_ref().unwrap();
+    let now = chrono::DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let seen = now - chrono::Duration::minutes(16);
+    let old_finish = seen - chrono::Duration::minutes(1);
+    let mut snapshot = fleet_snapshot();
+    snapshot["generatedAt"] = json!(now - chrono::Duration::minutes(1));
+    snapshot["monitoring"]["alerts"] = json!([{"key":"api", "name":"API", "group":"test", "detail":["fault"]}]);
+    snapshot["nightly"] = json!({"startedAt": old_finish - chrono::Duration::hours(1), "finishedAt": old_finish, "error":"failed"});
+    h.write_fleet(&snapshot).await;
+    h.notify_fleet().await;
+    h.tick().await;
+
+    let alert = "fleet:alert:api";
+    let nightly = "fleet:nightly";
+    for key in [alert, nightly] {
+        let issue_id: String = domain::sqlx::query_scalar(
+            "update fleet_issue_episodes set paperclip_done_seen_at = $1 where condition_key = $2 returning paperclip_issue_id",
+        )
+        .bind(seen)
+        .bind(key)
+        .fetch_one(&h.hub.db)
+        .await
+        .unwrap();
+        board.edit_issue_view(&issue_id, |issue| issue.status = "done".into()).unwrap();
+    }
+    let observed_at = |key| {
+        domain::sqlx::query_scalar::<_, Option<chrono::DateTime<Utc>>>(
+            "select last_observed_at from fleet_issue_episodes where condition_key = $1",
+        )
+        .bind(key)
+        .fetch_one(&h.hub.db)
+    };
+    snapshot["generatedAt"] = json!(now);
+    h.write_fleet(&snapshot).await;
+    h.notify_fleet().await;
+    h.notify_fleet().await;
+    assert_eq!(observed_at(alert).await.unwrap(), None);
+    assert_eq!(observed_at(nightly).await.unwrap(), Some(old_finish));
+    for key in [alert, nightly] {
+        assert_eq!(h.fleet_episode(key).await, ("open".into(), Some("done".into()), None));
+    }
+
+    snapshot["nightly"] = json!({"startedAt": seen, "finishedAt": now, "error":"failed again"});
+    h.write_fleet(&snapshot).await;
+    h.notify_fleet().await;
+    assert_eq!(observed_at(nightly).await.unwrap(), Some(now));
+    h.notify_fleet().await;
+    assert_eq!(h.fleet_episode(nightly).await.2.as_deref(), Some("paperclip_done_unsolved"));
+    assert_eq!(h.fleet_episode(alert).await.2, None);
+}
+
+#[tokio::test]
+async fn fleet_recovery_without_an_alert_and_upgrade_hide_unescalated_legacy_notifications() {
+    let Some(h) = fleet_harness().await else { return };
+    let board = h.fx.paperclip.as_ref().unwrap();
+    let mut snapshot = fleet_snapshot();
+    snapshot["hosts"] = json!([fleet_host("legacy", "degraded", &["disk"]), fleet_host("quiet", "degraded", &["disk"])]);
+    h.write_fleet(&snapshot).await;
+    h.notify_fleet().await;
+    h.tick().await;
+
+    let legacy_key = "fleet:host:legacy";
+    let quiet_key = "fleet:host:quiet";
+    domain::notifications::raise(&h.hub, &notification_raise("fleet", legacy_key)).await.unwrap();
+    let legacy_note = h.notification(legacy_key).await;
+    domain::sqlx::query("update fleet_issue_episodes set notification_id = $1 where condition_key = $2")
+        .bind(legacy_note.id)
+        .bind(legacy_key)
+        .execute(&h.hub.db)
+        .await
+        .unwrap();
+    let quiet_id: String = domain::sqlx::query_scalar("select paperclip_issue_id from fleet_issue_episodes where condition_key = $1")
+        .bind(quiet_key)
+        .fetch_one(&h.hub.db)
+        .await
+        .unwrap();
+    board.edit_issue_view(&quiet_id, |issue| issue.status = "done".into()).unwrap();
+
+    tokio::fs::remove_file(h.assets.join("fleet.json")).await.unwrap();
+    h.notify_fleet().await;
+    assert!(h.notification(legacy_key).await.resolved_at.is_some());
+    assert_eq!(h.fleet_episode(legacy_key).await.0, "open");
+    assert_eq!(h.fleet_episode(quiet_key).await, ("open".into(), Some("done".into()), None));
+    assert!(!h.has_notification(quiet_key).await);
+
+    let mut expected = fleet_snapshot();
+    expected["expectedOfflineHosts"] = json!(["legacy"]);
+    expected["offlineHosts"] = json!([{"name":"legacy"}]);
+    h.write_fleet(&expected).await;
+    h.notify_fleet().await;
+    assert_eq!(h.fleet_episode(legacy_key).await.0, "open");
+    assert_eq!(h.fleet_episode(quiet_key).await.0, "resolved");
+    h.tick().await;
+    assert!(board.issue_updates().iter().any(|update| { update.issue_id == quiet_id && update.status.as_deref() == Some("done") }));
+    assert!(!h.has_notification(quiet_key).await);
 }
 
 #[tokio::test]
@@ -5723,6 +6278,11 @@ async fn fleet_pass_maps_snapshot_signals_to_notification_severity_and_paperclip
     h.notify_fleet().await;
     h.tick().await;
     let requests = board.issue_requests();
+    assert!(!h.op.notifications(None, 0, false).await.unwrap().items.iter().any(|note| note.source == "fleet"));
+    for n in 1..=requests.len() {
+        board.edit_issue_view(&format!("fixture-issue-{n}"), |issue| issue.status = "blocked".into()).unwrap();
+    }
+    h.notify_fleet().await;
     for (key, severity, priority) in [
         ("host:down", Severity::Critical, Some("critical")),
         ("host:edge", Severity::Warning, Some("high")),
@@ -5732,7 +6292,6 @@ async fn fleet_pass_maps_snapshot_signals_to_notification_severity_and_paperclip
         ("offline:laptop", Severity::Warning, Some("medium")),
         ("probe:edge", Severity::Warning, Some("medium")),
         ("nightly:stalled", Severity::Warning, Some("medium")),
-        ("warn:edge", Severity::Info, None),
     ] {
         let note = h.notification(&format!("fleet:{key}")).await;
         assert_eq!(note.severity, severity, "{key}");
@@ -5748,7 +6307,7 @@ async fn fleet_pass_maps_snapshot_signals_to_notification_severity_and_paperclip
     assert!(alert.body.contains("first") && alert.body.contains("second"));
     let probe = h.notification("fleet:probe:edge").await;
     assert!(probe.body.contains("systemd") && probe.body.contains("no user bus"));
-    assert_eq!(h.notification("fleet:warn:edge").await.body, "configuration drift");
+    assert!(!h.has_notification("fleet:warn:edge").await);
 
     snapshot["probeCoverage"] = json!({});
     snapshot["offlineHosts"] = json!([{"name": "edge"}]);
@@ -5765,6 +6324,9 @@ async fn fleet_pass_maps_snapshot_signals_to_notification_severity_and_paperclip
     h.write_fleet(&snapshot).await;
     h.notify_fleet().await;
     h.tick().await;
+    assert!(!h.op.notifications(None, 0, false).await.unwrap().items.iter().any(|n| n.dedupe_key.starts_with("fleet:nightly:")));
+    board.edit_issue_view(&format!("fixture-issue-{}", board.issue_requests().len()), |issue| issue.status = "blocked".into()).unwrap();
+    h.notify_fleet().await;
     assert!(h.notification("fleet:nightly:stalled").await.resolved_at.is_some());
     let failed =
         h.op.notifications(None, 0, false).await.unwrap().items.into_iter().find(|n| n.dedupe_key.starts_with("fleet:nightly:")).unwrap();
@@ -5796,11 +6358,22 @@ async fn exhausted_fleet_create_is_rearmed_by_the_next_notify_pass() {
     assert_eq!(state, "dead");
     board.unreachable.store(false, std::sync::atomic::Ordering::SeqCst);
     h.notify_fleet().await;
+    let escalated = h.notification("fleet:host:edge").await;
+    assert!(escalated.open && escalated.url.is_none());
+    assert!(escalated.body.starts_with("Paperclip issue delivery failed."));
+    let aggregate = h.notification("today:failed:outbox:paperclip").await;
+    assert_eq!(aggregate.severity, Severity::Critical);
+    assert!(aggregate.body.contains("paperclip.create_issue"));
     h.tick().await;
     let requests = board.issue_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].origin_key, origin, "retry a possibly committed remote create with the same idempotency key");
     assert!(h.notification("fleet:host:edge").await.url.is_some());
+    assert_eq!(h.notification("fleet:host:edge").await.seq, escalated.seq, "linking a URL must not announce the row again");
+    h.notify_fleet().await;
+    assert!(h.notification("today:failed:outbox:paperclip").await.resolved_at.is_some(), "the delivered replay supersedes dead g0");
+    assert!(h.notification("fleet:host:edge").await.resolved_at.is_some());
+    assert_eq!(h.fleet_episode("fleet:host:edge").await.2, None);
     let rows: Vec<String> = domain::sqlx::query_scalar("select state from outbox where topic = 'paperclip.create_issue' order by state")
         .fetch_all(&h.hub.db)
         .await
@@ -5809,7 +6382,7 @@ async fn exhausted_fleet_create_is_rearmed_by_the_next_notify_pass() {
 }
 
 #[tokio::test]
-async fn paperclip_routing_probe_and_worker_rejections_raise_an_operator_notification() {
+async fn paperclip_routing_and_dead_deliveries_are_reported_separately() {
     let Some(h) = fleet_harness().await else { return };
     let board = h.fx.paperclip.as_ref().unwrap();
     let mut snapshot = fleet_snapshot();
@@ -5818,10 +6391,13 @@ async fn paperclip_routing_probe_and_worker_rejections_raise_an_operator_notific
     let delivery = "paperclip:delivery:error";
     let reject = |message: &str| board.set_routing_error(Some(domain::ports::PortError::Rejected { status: 403, message: message.into() }));
     reject("routing probe denied");
+    domain::notifications::raise(&h.hub, &notification_raise("paperclip", delivery)).await.unwrap();
+    let aggregate = "today:failed:outbox:paperclip";
     h.notify_fleet().await;
     let note = h.notification(routing).await;
     assert_eq!(note.severity, Severity::Critical);
     assert!(note.resolved_at.is_none() && note.body.contains("routing probe denied"));
+    assert!(h.notification(delivery).await.resolved_at.is_some(), "reconciliation retires the legacy delivery alert");
 
     for (operation, health, failure, topic) in [
         ("comment", "degraded", "new evidence", "paperclip.comment_issue"),
@@ -5834,7 +6410,7 @@ async fn paperclip_routing_probe_and_worker_rejections_raise_an_operator_notific
             h.write_fleet(&snapshot).await;
             h.notify_fleet().await;
             h.tick().await;
-            assert!(h.notification("fleet:host:edge").await.url.is_some());
+            assert!(!h.has_notification("fleet:host:edge").await);
         }
         snapshot["hosts"] = json!([fleet_host("edge", health, &[failure])]);
         h.write_fleet(&snapshot).await;
@@ -5842,10 +6418,8 @@ async fn paperclip_routing_probe_and_worker_rejections_raise_an_operator_notific
         assert!(h.notification(routing).await.resolved_at.is_some(), "routing probe must clear the alert");
         let message = format!("{operation} denied");
         reject(&message);
-        // No producer pass: only worker delivery can raise the notification.
         h.tick().await;
-        let note = h.notification(delivery).await;
-        assert!(note.resolved_at.is_none() && note.body.contains(&format!("403: {message}")), "{note:?}");
+        assert!(h.notification(delivery).await.resolved_at.is_some(), "the worker does not reopen the legacy delivery alert");
         assert!(h.notification(routing).await.resolved_at.is_some(), "worker failure is not a routing probe failure");
         let state: String = domain::sqlx::query_scalar("select state from outbox where topic = $1 and last_error like $2")
             .bind(topic)
@@ -5859,19 +6433,17 @@ async fn paperclip_routing_probe_and_worker_rejections_raise_an_operator_notific
     board.set_routing_error(None);
     h.notify_fleet().await;
     h.tick().await;
-    assert!(h.notification(delivery).await.open, "a healthy probe did not deliver the rejected create");
+    assert!(h.notification(aggregate).await.open, "the unreplayed close and create are still dead");
     assert!(h.notification("fleet:host:edge").await.url.is_none(), "unchanged routing does not re-arm a permanent failure");
 
     reject("configured route unavailable");
     h.notify_fleet().await;
-    assert!(h.notification(routing).await.open && h.notification(delivery).await.open);
+    assert!(h.notification(routing).await.open && h.notification(aggregate).await.open);
     board.set_routing_error(None);
     h.notify_fleet().await;
     assert!(!h.notification(routing).await.open);
-    assert!(h.notification(delivery).await.open, "routing recovered, delivery is still due");
     h.tick().await;
     assert!(h.notification("fleet:host:edge").await.url.is_some(), "routing recovery re-arms the dead create");
-    assert!(!h.notification(delivery).await.open);
     assert_eq!(board.issue_updates().len(), 0, "a permanent 4xx close is not re-armed");
 
     snapshot["hosts"] = json!([fleet_host("edge", "degraded", &["more evidence"])]);
@@ -5895,6 +6467,8 @@ async fn fleet_mutations_retry_ambiguous_writes_and_rearm_exhausted_recovery() {
     h.write_fleet(&snapshot).await;
     h.notify_fleet().await;
     h.tick().await;
+    board.edit_issue_view("fixture-issue-1", |issue| issue.status = "blocked".into()).unwrap();
+    h.notify_fleet().await;
 
     for (topic, health, attempts) in
         [(outbox::PAPERCLIP_COMMENT_ISSUE, "degraded", 0), (outbox::PAPERCLIP_UPDATE_ISSUE, "healthy", outbox::MAX_ATTEMPTS - 2)]
@@ -5931,7 +6505,7 @@ async fn fleet_mutations_retry_ambiguous_writes_and_rearm_exhausted_recovery() {
             .execute(&h.hub.db)
             .await
             .unwrap();
-            assert_eq!(domain::notifications::prune(&h.hub).await.unwrap(), 0, "keep a recovery outstanding past retention");
+            assert_eq!(domain::notifications::prune(&h.hub).await.unwrap(), 1, "recovery must not require a retained notification");
             board.set_routing_error(None);
             for _ in 0..2 {
                 h.notify_fleet().await;

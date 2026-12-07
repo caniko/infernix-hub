@@ -433,21 +433,13 @@ pub async fn notify_pass(
     }
     record_notification_sync(hub, "renewals", notifications::sync_member_renewals(hub).await.map(|()| 0));
     let fleet = if let Some(path) = fleet_status_file { Some(read_fleet_status(Some(path)).await) } else { None };
-    if let Some(Ok(status)) = &fleet
-        && let Ok(mut offline) = hub.expected_offline_hosts.write()
-    {
-        *offline = status.expected_offline_hosts.iter().chain(status.offline_hosts.iter().map(|host| &host.name)).cloned().collect();
-        offline.sort_unstable();
-        offline.dedup();
-    }
     record_notification_sync(hub, "provider-quota", domain::providers::reconcile_quota_notifications(hub).await.map(|_| 0));
     record_notification_sync(hub, "provider-health", domain::providers::reconcile_provider_health_notifications(hub).await.map(|_| 0));
+    record_notification_sync(hub, "retired-alerts", notifications::resolve_retired_alerts(hub).await);
     if let Some(fleet) = fleet {
-        let (raises, keep) = match fleet {
-            Ok(status) => (notifications::fleet_raises(&status, Utc::now()), notifications::fleet_keep_keys(&status)),
-            Err(error) => (vec![notifications::fleet_unreadable(&error.to_string())], notifications::fleet_unreadable_keep_prefixes()),
-        };
-        notify_sync_keeping(hub, "fleet", raises, &keep).await;
+        record_notification_sync(hub, "fleet-escalations", notifications::reconcile_fleet_episode_escalations(hub).await);
+        let result = notifications::sync_fleet(hub, fleet.as_ref().map_err(ToString::to_string), Utc::now()).await;
+        record_notification_sync(hub, "fleet", result);
     }
     if let Some(path) = secret_inventory_file {
         match read_secret_inventory(Some(path)).await {
@@ -514,11 +506,7 @@ pub async fn notify_pass(
 }
 
 async fn notify_sync(hub: &Hub, source: &str, raises: Vec<notifications::Raise>) {
-    notify_sync_keeping(hub, source, raises, &[]).await;
-}
-
-async fn notify_sync_keeping(hub: &Hub, source: &str, raises: Vec<notifications::Raise>, keep: &[String]) {
-    record_notification_sync(hub, source, notifications::sync_keeping(hub, source, raises, keep).await);
+    record_notification_sync(hub, source, notifications::sync(hub, source, raises).await);
 }
 
 fn record_notification_sync(hub: &Hub, source: &str, result: domain::DResult<usize>) {
