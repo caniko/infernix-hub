@@ -1046,6 +1046,148 @@ async fn fixture_providers_and_activity_over_http() {
     let _ = std::fs::remove_dir_all(assets);
 }
 
+#[tokio::test]
+async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
+    use contracts::providers::{ModelAccount, ObservationAck, RoutingView};
+    use domain::sqlx;
+
+    let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed API test");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+    let mut url = reqwest::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{name}"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut settings = Settings::fixture(url.as_str(), &addr.to_string());
+    settings.asset_dir = std::env::temp_dir().join(&name);
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let (state, _) = bootstrap::build(&settings).await.unwrap();
+    let db = state.hub.db.clone();
+    let operator = Uuid::new_v4().to_string();
+    let collector = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "operator", contracts::Role::Operator, Some(operator.clone())).await.unwrap();
+    domain::system::issue_token(&db, "omp-collector", contracts::Role::Collector, Some(collector.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, can_claim_operations)
+         values ($1, 'omp-collector', 'atlas', 'can', '[\"omp\"]', false)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+    let get = |path: &str| http.get(format!("http://{addr}/v1/{path}")).bearer_auth(&operator);
+    let post = |path: &str, token: &str| http.post(format!("http://{addr}/v1/{path}")).bearer_auth(token);
+    let at = chrono::Utc::now();
+
+    post("providers/opencode/observations", &operator)
+        .json(&json!({
+            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": at, "router_id": "fleetix-proxy", "capabilities": ["set_pool_override"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let opencode_routing = || async {
+        get("providers/opencode/routing").send().await.unwrap().error_for_status().unwrap().json::<RoutingView>().await.unwrap()
+    };
+    let before = opencode_routing().await;
+    assert_eq!(before.router_id.as_deref(), Some("fleetix-proxy"));
+
+    let id = "omp:atlas:can:0123456789abcdef";
+    let batch = |at, limits: &[(&str, &str, &str, f64)]| {
+        let samples: Vec<_> = limits
+            .iter()
+            .map(|(key, label, kind, remaining)| {
+                json!({
+                    "account_id": id, "observed_at": at,
+                    "window": {
+                        "window_key": key, "label": label, "kind": kind, "unit": "percent",
+                        "remaining_percent": remaining, "observed_at": at, "observation_state": "measured",
+                    },
+                })
+            })
+            .collect();
+        post("providers/omp/observations", &collector).json(&json!({
+            "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "omp-usage-tracker:0123456789abcdef",
+            "collected_at": at, "health": "healthy", "evidence_kinds": ["account_inventory", "quota_windows"],
+            "accounts": [{
+                "provider_id": "omp", "id": id, "source_account_id": "0123456789abcdef",
+                "display_name": "OMP Codex account", "lane": "codex", "lane_observed": true,
+                "status": "ready", "enrollment_state": "verified", "last_observed_at": at,
+                "windows": [],
+            }],
+            "quota_samples": samples,
+        }))
+    };
+    let ack: ObservationAck = batch(at, &[("primary_window", "Weekly", "weekly", 60.0), ("session_window", "5-hour", "session", 80.0)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack.accounts_upserted, 1);
+    let list: Vec<ProviderSummary> = get("providers").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let omp = list.iter().find(|row| row.descriptor.id == "omp").unwrap();
+    assert!(omp.descriptor.capabilities.is_empty());
+    let get_accounts = || async {
+        get("providers/omp/accounts").send().await.unwrap().error_for_status().unwrap().json::<Vec<ModelAccount>>().await.unwrap()
+    };
+    let accounts = get_accounts().await;
+    let [account] = accounts.as_slice() else { panic!("expected one OMP account") };
+    assert_eq!(account.id, id);
+    assert!(account.capabilities.is_empty());
+    let remaining = |account: &ModelAccount, key: &str| {
+        account.windows.iter().find(|window| window.window_key == key).and_then(|window| window.remaining_percent)
+    };
+    assert_eq!(remaining(account, "primary_window"), Some(60.0));
+    assert_eq!(remaining(account, "session_window"), Some(80.0));
+
+    batch(at + chrono::Duration::seconds(1), &[("session_window", "5-hour", "session", 75.0)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let accounts = get_accounts().await;
+    let [account] = accounts.as_slice() else { panic!("expected one OMP account") };
+    assert_eq!(remaining(account, "session_window"), Some(75.0));
+    assert_eq!(remaining(account, "primary_window"), Some(60.0));
+
+    let result = post("providers/omp/operations", &operator)
+        .json(&json!({
+            "idempotency_key": "omp-pool-override",
+            "command": {"facet": "routing", "payload": {"op": "set_pool_override", "account_id": id, "lane": "codex"}},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result.status(), 422);
+    assert_eq!(result.json::<Value>().await.unwrap()["code"], "capability_unsupported");
+    let after = opencode_routing().await;
+    assert_eq!(after.router_id, before.router_id);
+    assert_eq!(after.revision, before.revision);
+
+    server.abort();
+    let _ = server.await;
+    db.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+    let _ = std::fs::remove_dir_all(settings.asset_dir);
+}
+
 async fn assert_collector_operation_lookup(db: &domain::sqlx::PgPool, http: &reqwest::Client, addr: std::net::SocketAddr, operator: &str) {
     use contracts::{Role, providers::ProviderOperation};
     use domain::{sqlx, system::issue_token};

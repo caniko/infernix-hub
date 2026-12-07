@@ -6,6 +6,7 @@ use contracts::{client::HubClient, providers::*};
 use uuid::Uuid;
 
 mod collect;
+mod omp;
 mod transfer;
 
 #[derive(Subcommand)]
@@ -63,6 +64,14 @@ pub(super) enum Command {
         command: AccountAction,
     },
     Collect(collect::Options),
+    /// Upload a raw or sanitized OpenAI Codex quota snapshot produced by OMP.
+    IngestOmp(omp::Options),
+    /// Convert raw OMP usage JSON to a private quota snapshot without contacting Hub.
+    SanitizeOmp {
+        /// Raw snapshot path, or '-' for stdin.
+        #[arg(long, default_value = "-")]
+        input: PathBuf,
+    },
     /// Encrypt retained activity metadata for offline transfer.
     TransferExport {
         path: PathBuf,
@@ -281,6 +290,8 @@ async fn submit(
     Ok(())
 }
 
+pub(super) use omp::sanitize as sanitize_omp;
+
 pub(super) async fn run(client: &HubClient, cmd: Command) -> Result<()> {
     match cmd {
         Command::List { json } => {
@@ -490,6 +501,8 @@ pub(super) async fn run(client: &HubClient, cmd: Command) -> Result<()> {
             submit(client, &provider_id, ProviderCommand::Account(command), Some(account), None, None, None, None).await?;
         }
         Command::Collect(options) => collect::run(client, options).await?,
+        Command::IngestOmp(options) => omp::run(client, options).await?,
+        Command::SanitizeOmp { .. } => unreachable!("offline command is handled before Hub client construction"),
         Command::TransferExport { path } => transfer::export(client, &path).await?,
         Command::TransferImport { path } => transfer::import(client, &path).await?,
     }

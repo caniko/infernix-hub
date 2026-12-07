@@ -1,7 +1,7 @@
 //! `hubctl`: the hub from a terminal, through the same API and authorization
 //! as the desktop app. Output is JSON so it composes with `jq`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use contracts::client::HubClient;
@@ -18,8 +18,12 @@ mod providers;
 struct Cli {
     #[arg(long, env = "HUB_URL", default_value = "http://127.0.0.1:8470")]
     url: String,
-    #[arg(long, env = "HUB_TOKEN", hide_env_values = true)]
-    token: String,
+    /// Bearer token (overrides HUB_TOKEN and HUB_TOKEN_FILE).
+    #[arg(long)]
+    token: Option<String>,
+    /// File containing the bearer token (overrides HUB_TOKEN and HUB_TOKEN_FILE).
+    #[arg(long)]
+    token_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -315,7 +319,11 @@ fn print_page<T: serde::Serialize>(page: ListPage<T>) {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let c = HubClient::new(&cli.url, &cli.token);
+    if let Cmd::Providers { cmd: providers::Command::SanitizeOmp { input } } = cli.cmd {
+        return providers::sanitize_omp(&input);
+    }
+    let token = resolve_token(cli.token.as_deref(), cli.token_file.as_deref(), |name| std::env::var_os(name))?;
+    let c = HubClient::new(&cli.url, &token);
     match cli.cmd {
         Cmd::Status => print(c.status().await?),
         Cmd::Providers { cmd } => providers::run(&c, cmd).await?,
@@ -485,6 +493,40 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn resolve_token(
+    cli_token: Option<&str>,
+    cli_token_file: Option<&std::path::Path>,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<String> {
+    if let Some(token) = cli_token {
+        let trimmed = token.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "--token is empty");
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(path) = cli_token_file {
+        return read_token_file(path);
+    }
+    if let Some(raw) = env("HUB_TOKEN") {
+        let token = raw.into_string().map_err(|_| anyhow::anyhow!("HUB_TOKEN is not valid UTF-8"))?;
+        let trimmed = token.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "HUB_TOKEN is set but empty");
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(raw) = env("HUB_TOKEN_FILE") {
+        anyhow::ensure!(!raw.is_empty(), "HUB_TOKEN_FILE is set but empty");
+        return read_token_file(std::path::Path::new(&raw));
+    }
+    Err(anyhow::anyhow!("Hub token required: set HUB_TOKEN, HUB_TOKEN_FILE, or pass --token / --token-file"))
+}
+
+fn read_token_file(path: &std::path::Path) -> Result<String> {
+    anyhow::ensure!(!path.as_os_str().is_empty(), "token file path is empty");
+    let raw = std::fs::read_to_string(path).with_context(|| format!("reading token file {}", path.display()))?;
+    let trimmed = raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "the hub token file is empty");
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +544,47 @@ mod tests {
             assert_eq!(parse(&[]), (None, None));
             assert_eq!(parse(&["--limit", "3", "--cursor", "opaque"]), (Some(3), Some("opaque".into())));
         }
+    }
+
+    #[test]
+    fn resolve_token_preserves_precedence_and_refuses_empty_explicit_token() {
+        let dir = std::env::temp_dir().join(format!("hubctl-token-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        let empty = dir.join("empty");
+        std::fs::write(&file, "file-secret\n").unwrap();
+        std::fs::write(&empty, " \n").unwrap();
+
+        let no_env = |_: &str| None;
+        assert_eq!(resolve_token(Some("explicit"), Some(&file), no_env).unwrap(), "explicit");
+        assert!(resolve_token(Some(""), Some(&file), no_env).is_err());
+        assert_eq!(resolve_token(None, Some(&file), |_| Some("env-token".into())).unwrap(), "file-secret");
+        assert!(resolve_token(None, Some(&empty), no_env).is_err());
+
+        // HUB_TOKEN wins over HUB_TOKEN_FILE, including when HUB_TOKEN_FILE is empty.
+        let token_and_empty_file = |name: &str| match name {
+            "HUB_TOKEN" => Some("env-secret".into()),
+            "HUB_TOKEN_FILE" => Some("".into()),
+            _ => None,
+        };
+        assert_eq!(resolve_token(None, None, token_and_empty_file).unwrap(), "env-secret");
+
+        // An empty HUB_TOKEN is refused and never falls through to HUB_TOKEN_FILE.
+        let empty_token_and_valid_file = |name: &str| match name {
+            "HUB_TOKEN" => Some("".into()),
+            "HUB_TOKEN_FILE" => Some(file.as_os_str().to_owned()),
+            _ => None,
+        };
+        assert!(resolve_token(None, None, empty_token_and_valid_file).is_err());
+
+        // HUB_TOKEN_FILE is used when HUB_TOKEN is unset; an empty HUB_TOKEN_FILE fails.
+        assert_eq!(
+            resolve_token(None, None, |name| (name == "HUB_TOKEN_FILE").then(|| file.as_os_str().to_owned())).unwrap(),
+            "file-secret"
+        );
+        assert!(resolve_token(None, None, |name| (name == "HUB_TOKEN_FILE").then(|| "".into())).is_err());
+        assert!(resolve_token(None, None, no_env).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

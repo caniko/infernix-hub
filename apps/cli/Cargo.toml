@@ -17,7 +17,7 @@ integrations.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tokio.workspace = true
 uuid.workspace = true

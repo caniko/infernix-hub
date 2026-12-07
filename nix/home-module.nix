@@ -34,7 +34,18 @@
           ${extra}
       '';
     };
-  hubctl = wrap "hubctl" packages.hubctl "";
+  # hubctl resolves HUB_TOKEN / HUB_TOKEN_FILE after Clap dispatch so offline
+  # subcommands (such as `providers sanitize-omp`) never touch the token file.
+  hubctl = pkgs.symlinkJoin {
+    name = "hubctl-configured";
+    paths = [packages.hubctl];
+    nativeBuildInputs = [pkgs.makeWrapper];
+    postBuild = ''
+      wrapProgram "$out/bin/hubctl" \
+        --set-default HUB_URL ${lib.escapeShellArg cfg.url} \
+        --set-default HUB_TOKEN_FILE ${lib.escapeShellArg cfg.tokenFile}
+    '';
+  };
   desktop = wrap "fleetix-hub-desktop" packages.fleetix-hub-desktop (
     "--set-default HUB_PERSONAL_CALENDAR "
     + (
@@ -165,6 +176,19 @@
     else a == b || mixedRuntimePrefix a b;
   localProxy = cfg.enable && proxyCfg.enable && hasProxy;
   collectorCfg = cfg.collector;
+  ompTracker = cfg.ompTracker;
+  ompSnapshot = pkgs.writeShellScript "fleetix-hub-omp-snapshot" ''
+    set -euo pipefail
+    snapshot=${lib.escapeShellArg ompTracker.snapshotFile}
+    ${pkgs.coreutils}/bin/mkdir -p -- ${lib.escapeShellArg (builtins.dirOf ompTracker.snapshotFile)}
+    tmp=$(${pkgs.coreutils}/bin/mktemp -- "$snapshot.XXXXXXXX")
+    trap '${pkgs.coreutils}/bin/rm -f -- "$tmp"' EXIT
+    ${lib.getExe' ompTracker.package "omp"} usage --provider openai-codex --json --no-extensions 2>/dev/null \
+      | ${packages.hubctl}/bin/hubctl providers sanitize-omp >"$tmp"
+    [ -s "$tmp" ] || exit 1
+    ${pkgs.coreutils}/bin/chmod ${lib.escapeShellArg ompTracker.snapshotMode} -- "$tmp"
+    ${pkgs.coreutils}/bin/mv -fT -- "$tmp" "$snapshot"
+  '';
   hasDeclarativeT3UsageSources =
     (options.programs ? t3code) && (options.programs.t3code ? usageLimitSources);
   t3codeEnabled = config.programs.t3code.enable or false;
@@ -541,6 +565,28 @@ in {
         description = "Optional value-free Canix account catalogue JSON file.";
       };
     };
+    ompTracker = {
+      enable = mkEnableOption "periodic OpenAI Codex quota snapshots from OMP";
+      package = mkOption {
+        type = types.package;
+        description = "Package providing the omp binary used to produce quota snapshots.";
+      };
+      snapshotFile = mkOption {
+        type = types.strMatching "/([^/]+/)*[^/]+";
+        default = "${config.xdg.stateHome}/fleetix-hub/omp-usage.json";
+        description = "Absolute path for the latest sanitized OMP quota snapshot.";
+      };
+      snapshotMode = mkOption {
+        type = types.enum ["0600" "0640"];
+        default = "0600";
+        description = "File mode for the sanitized OMP quota snapshot. Use 0640 only inside a pre-created setgid directory owned by the collector's group so mktemp inherits group ownership.";
+      };
+      interval = mkOption {
+        type = types.str;
+        default = "5min";
+        description = "How often to produce a new OMP usage snapshot.";
+      };
+    };
   };
 
   config = lib.mkMerge [
@@ -584,6 +630,24 @@ in {
         }
       ];
     }
+    (lib.mkIf ompTracker.enable {
+      systemd.user.services.fleetix-hub-omp-snapshot = {
+        Unit.Description = "Produce a private OMP OpenAI Codex quota snapshot";
+        Service = {
+          Type = "oneshot";
+          ExecStart = toString ompSnapshot;
+          UMask = "0077";
+        };
+      };
+      systemd.user.timers.fleetix-hub-omp-snapshot = {
+        Unit.Description = "Periodic OMP OpenAI Codex quota snapshots";
+        Timer = {
+          OnBootSec = "1min";
+          OnUnitActiveSec = ompTracker.interval;
+        };
+        Install.WantedBy = ["timers.target"];
+      };
+    })
     (lib.mkIf cfg.enable {
       home.packages = [hubctl desktop] ++ lib.optional hasProxy proxy.wrapped;
       systemd.user.services = lib.mkMerge [
