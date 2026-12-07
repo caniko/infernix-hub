@@ -106,7 +106,8 @@ pub async fn get_capture_policy(hub: &Hub, actor: &Actor) -> DResult<CapturePoli
     let (dropped, rejected): (i64, i64) = sqlx::query_as(
         "select count(*) filter (where capture_state = 'dropped')::bigint,
                 count(*) filter (where capture_state = 'rejected')::bigint
-         from activity_exchanges",
+         from activity_exchanges
+         where capture_state in ('dropped', 'rejected')",
     )
     .fetch_one(&hub.db)
     .await?;

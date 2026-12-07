@@ -3839,7 +3839,7 @@ pub async fn get_provider(hub: &Hub, actor: &Actor, provider_id: &str) -> DResul
 pub async fn list_accounts(hub: &Hub, actor: &Actor, provider_id: &str) -> DResult<Vec<ModelAccount>> {
     actor.require(ANY_READER)?;
     let desc = load_descriptor(hub, provider_id).await?;
-    load_accounts_with_latest_windows(&hub.db, provider_id, None, None, desc.mode == AdapterMode::Live).await
+    load_accounts_with_latest_windows(&hub.db, provider_id, None, None, desc.mode == AdapterMode::Live, true).await
 }
 
 pub async fn list_models(hub: &Hub, actor: &Actor, provider_id: &str) -> DResult<Vec<DiscoveredModel>> {
@@ -4088,7 +4088,8 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
     let desc = load_descriptor(hub, provider_id).await?;
     let routed = if query.account_id.is_none() { routed_account_ids(&hub.db, provider_id).await? } else { None };
     let accounts =
-        load_accounts_with_latest_windows(&hub.db, provider_id, Some(as_of), routed.as_deref(), desc.mode == AdapterMode::Live).await?;
+        load_accounts_with_latest_windows(&hub.db, provider_id, Some(as_of), routed.as_deref(), desc.mode == AdapterMode::Live, true)
+            .await?;
     let range_hours = query.range_hours.unwrap_or(48).clamp(1, 24 * 35);
     let lookback_hours = query.lookback_hours.unwrap_or(6).clamp(1, 168);
     let horizon_hours = query.horizon_hours.unwrap_or(12).clamp(1, 168);
@@ -4338,7 +4339,8 @@ async fn build_provider_summary(hub: &Hub, descriptor: ProviderDescriptor) -> DR
             .await?;
     let policy = policy.map(|p| p.0).unwrap_or_default();
     let routed_account_ids = routed_account_ids(&hub.db, &descriptor.id).await?.map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
-    let accounts = load_accounts_with_latest_windows(&hub.db, &descriptor.id, None, None, descriptor.mode == AdapterMode::Live).await?;
+    let accounts =
+        load_accounts_with_latest_windows(&hub.db, &descriptor.id, None, None, descriptor.mode == AdapterMode::Live, true).await?;
     let pool_accounts = accounts.iter().filter(|a| routed_account_ids.as_ref().is_none_or(|ids| ids.contains(&a.id)));
     let account_count = pool_accounts.clone().count();
     let enabled_accounts = pool_accounts.clone().filter(|a| a.enabled).count();
@@ -4373,7 +4375,9 @@ async fn routed_account_ids(db: &sqlx::PgPool, provider_id: &str) -> DResult<Opt
 async fn load_routed_accounts(hub: &Hub, provider_id: &str, exclude_fixture: bool) -> DResult<Vec<ModelAccount>> {
     let ids = routed_account_ids(&hub.db, provider_id).await?;
     // None means membership is unknown; Some([]) means no account is routed.
-    load_accounts_with_latest_windows(&hub.db, provider_id, None, ids.as_deref(), exclude_fixture).await
+    // Alert evaluators (`quota_raises` and `provider_health_raises`) never read
+    // `observed_capacity_ratio`, so skip the historical capacity scan on the ingest/sync path.
+    load_accounts_with_latest_windows(&hub.db, provider_id, None, ids.as_deref(), exclude_fixture, false).await
 }
 
 async fn load_accounts_with_latest_windows(
@@ -4382,6 +4386,7 @@ async fn load_accounts_with_latest_windows(
     as_of: Option<DateTime<Utc>>,
     account_ids: Option<&[String]>,
     exclude_fixture_host: bool,
+    include_capacity_ratios: bool,
 ) -> DResult<Vec<ModelAccount>> {
     let acct_rows: Vec<Value> = sqlx::query_scalar(
         "select to_jsonb(a) from (
@@ -4536,7 +4541,7 @@ async fn load_accounts_with_latest_windows(
             AccountStatus::resolve_with_error(acct.enabled, acct.cooldown_until, now, acct.is_next_pick, has_err, acct.last_error.as_ref());
         out.push(acct);
     }
-    if !out.is_empty() {
+    if include_capacity_ratios && !out.is_empty() {
         let ratios = capacity::compute_observed_capacity_ratios(db, provider_id, now, exclude_fixture_host).await?;
         for account in &mut out {
             account.observed_capacity_ratio = ratios.get(&account.id).copied();
