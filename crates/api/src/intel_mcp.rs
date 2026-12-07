@@ -188,5 +188,16 @@ pub(super) fn tools(hub: HubClient) -> Vec<(Effect, ToolRoute<()>)> {
 }
 
 fn page_to_text(value: &impl serde::Serialize) -> String {
-    serde_json::to_string_pretty(value).expect("intel wire contracts serialize")
+    serde_json::to_string(value).expect("intel wire contracts serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_to_text_emits_compact_json() {
+        let page = json!({"items": [{"title": "first\nsecond"}], "next_cursor": null});
+        assert_eq!(page_to_text(&page), r#"{"items":[{"title":"first\nsecond"}],"next_cursor":null}"#);
+    }
 }

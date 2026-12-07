@@ -10,10 +10,12 @@
 //! startup fail loudly: `Server::register` refuses a duplicate name and the
 //! error names the tool.
 
+use std::collections::HashMap;
 use std::future::Future;
 
+use chrono::{DateTime, Utc};
 use contracts::client::{ClientError, HubClient};
-use contracts::{ListPage, ListPageQuery, RaiseNotificationIn, Severity};
+use contracts::{ListPage, ListPageQuery, RaiseNotificationIn, Severity, Today, TodayItem};
 use fleetix::mcp_server::{Effect, Server};
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::handler::server::router::tool::ToolRoute;
@@ -21,7 +23,8 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use rmcp::schemars;
 use rmcp::schemars::JsonSchema;
-use serde::Deserialize;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::plugin::{ClientContext, McpHost, Pack, validate_packs};
@@ -29,7 +32,7 @@ use crate::plugin::{ClientContext, McpHost, Pack, validate_packs};
 /// Stringify a contract value for a tool result.
 macro_rules! json_text {
     ($value:expr) => {
-        serde_json::to_string_pretty(&$value).unwrap_or_else(|error| format!("serialize failed: {error}"))
+        serde_json::to_string(&$value).unwrap_or_else(|error| format!("serialize failed: {error}"))
     };
 }
 
@@ -89,15 +92,7 @@ fn routes(ctx: &ClientContext) -> Vec<(Effect, ToolRoute<()>)> {
                 hub.secrets().await.map(|value| json_text!(value))
             }),
         ),
-        (
-            Effect::Read,
-            read_tool(
-                "hub_today",
-                "Today's queues and intelligence, scoped to the caller's capabilities.",
-                hub.clone(),
-                |hub| async move { hub.today().await.map(|value| json_text!(value)) },
-            ),
-        ),
+        (Effect::Read, today_tool(hub.clone())),
         (Effect::Read, content_tool(hub.clone())),
         (Effect::Read, relationships_tool(hub.clone())),
         (
@@ -441,6 +436,114 @@ fn hub_status_route(hub: HubClient) -> ToolRoute<()> {
             }
         },
     )
+}
+
+#[derive(Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TodaySection {
+    PendingReviews,
+    ActiveProduction,
+    DueReleases,
+    FailedOperations,
+    OverdueInteractions,
+    Opportunities,
+    Renewals,
+    Intelligence,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TodayArgs {
+    /// Sections to include; omit or pass [] for all.
+    sections: Option<Vec<TodaySection>>,
+    /// Ungroup repeated failure rows within Today's 50-row cap (default: false).
+    full: Option<bool>,
+}
+
+fn today_tool(hub: HubClient) -> ToolRoute<()> {
+    let schema = schema_for_input::<TodayArgs>().expect("hub_today has a static schema");
+    ToolRoute::new(
+        Tool::new("hub_today", "Today's queues and intelligence, scoped to the caller's capabilities.", schema),
+        move |Parameters(args): Parameters<TodayArgs>| {
+            let hub = hub.clone();
+            async move {
+                match hub.today().await {
+                    Ok(today) => match serde_json::to_string(&TodayProjection { today: &today, args: &args }) {
+                        Ok(text) => render(text),
+                        Err(error) => failed(format!("serialize failed: {error}")),
+                    },
+                    Err(error) => failed(error.to_string()),
+                }
+            }
+        },
+    )
+}
+
+struct TodayProjection<'a> {
+    today: &'a Today,
+    args: &'a TodayArgs,
+}
+
+impl Serialize for TodayProjection<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use TodaySection::*;
+        let Self { today, args } = self;
+        let mut object = serializer.serialize_map(None)?;
+        let selected = args.sections.as_deref().unwrap_or_default();
+        for (section, rows) in [
+            (PendingReviews, &today.pending_reviews),
+            (ActiveProduction, &today.active_production),
+            (DueReleases, &today.due_releases),
+            (FailedOperations, &today.failed_operations),
+            (OverdueInteractions, &today.overdue_interactions),
+            (Opportunities, &today.opportunities),
+            (Renewals, &today.renewals),
+            (Intelligence, &today.intelligence),
+        ] {
+            if !selected.is_empty() && !selected.contains(&section) {
+                continue;
+            }
+            if section == FailedOperations && !args.full.unwrap_or_default() {
+                object.serialize_entry(&section, &group_failures(rows))?;
+            } else {
+                object.serialize_entry(&section, rows)?;
+            }
+        }
+        object.end()
+    }
+}
+
+#[derive(Serialize)]
+struct FailureGroup<'a> {
+    #[serde(flatten)]
+    newest: &'a TodayItem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oldest_at: Option<DateTime<Utc>>,
+}
+
+fn group_failures(rows: &[TodayItem]) -> Vec<FailureGroup<'_>> {
+    let mut indices = HashMap::new();
+    let mut groups: Vec<FailureGroup<'_>> = Vec::new();
+    for row in rows {
+        let key = (&row.kind, &row.title, &row.subject_type, &row.status);
+        let index = *indices.entry(key).or_insert(groups.len());
+        if let Some(group) = groups.get_mut(index) {
+            let oldest = group.oldest_at.or(group.newest.at);
+            group.count = Some(group.count.unwrap_or(1) + 1);
+            group.oldest_at = match (oldest, row.at) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            };
+            if row.at > group.newest.at {
+                group.newest = row;
+            }
+        } else {
+            groups.push(FailureGroup { newest: row, count: None, oldest_at: None });
+        }
+    }
+    groups
 }
 
 /// One no-argument read tool over a typed `HubClient` call.
@@ -1124,6 +1227,97 @@ mod tests {
         for (_, route) in &routes {
             assert!(route.attr.description.is_some(), "{} has no description", route.name());
         }
+    }
+
+    fn today_row(id: u128, at: Option<&str>) -> TodayItem {
+        TodayItem {
+            detail: Some(format!("details for row {id}\nsecond line")),
+            kind: "operation".into(),
+            title: "Repeated failure".into(),
+            subject_type: "job".into(),
+            subject_id: uuid::Uuid::from_u128(id),
+            status: "failed".into(),
+            at: at.map(|stamp| stamp.parse().unwrap()),
+        }
+    }
+
+    fn today_fixture() -> Today {
+        let row = |base| vec![today_row(base, None), today_row(base + 1, None)];
+        Today {
+            pending_reviews: row(100),
+            active_production: row(200),
+            due_releases: row(300),
+            failed_operations: vec![
+                today_row(3, None),
+                TodayItem { kind: "delivery".into(), ..today_row(4, None) },
+                today_row(5, Some("2026-12-03T00:00:00Z")),
+                today_row(6, Some("2026-12-01T00:00:00Z")),
+                today_row(7, Some("2026-12-03T00:00:00Z")),
+                TodayItem { title: "Other failure".into(), ..today_row(8, None) },
+                TodayItem { subject_type: "run".into(), ..today_row(9, None) },
+                TodayItem { status: "timed_out".into(), ..today_row(10, None) },
+                TodayItem { status: "timed_out".into(), ..today_row(11, None) },
+            ],
+            overdue_interactions: row(400),
+            opportunities: row(500),
+            renewals: row(600),
+            intelligence: row(700),
+        }
+    }
+
+    fn project_today(today: &Today, arguments: Value) -> String {
+        let args = serde_json::from_value(arguments).unwrap();
+        serde_json::to_string(&TodayProjection { today, args: &args }).unwrap()
+    }
+
+    #[test]
+    fn today_compacts_repeated_failures_only() {
+        let today = today_fixture();
+        let text = project_today(&today, json!({}));
+        let actual: Value = serde_json::from_str(&text).unwrap();
+        assert!(!text.contains('\n'));
+
+        let mut expected = json!(today);
+        let mut repeated = json!(today.failed_operations[2]);
+        repeated["count"] = json!(4);
+        repeated["oldest_at"] = json!("2026-12-01T00:00:00Z");
+        let mut undated = json!(today.failed_operations[7]);
+        undated["count"] = json!(2);
+        expected["failed_operations"] =
+            json!([repeated, today.failed_operations[1], today.failed_operations[5], today.failed_operations[6], undated,]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn today_full_returns_raw_rows() {
+        let today = today_fixture();
+        assert_eq!(project_today(&today, json!({"full": true})), serde_json::to_string(&today).unwrap());
+    }
+
+    #[test]
+    fn today_filters_sections_in_either_mode_and_empty_means_all() {
+        let today = today_fixture();
+        for full in [false, true] {
+            let all = project_today(&today, json!({"full": full}));
+            assert_eq!(project_today(&today, json!({"full": full, "sections": []})), all);
+
+            let filtered = project_today(&today, json!({"full": full, "sections": ["pending_reviews", "failed_operations"]}));
+            let actual: Value = serde_json::from_str(&filtered).unwrap();
+            let all: Value = serde_json::from_str(&all).unwrap();
+            assert_eq!(
+                actual,
+                json!({
+                    "pending_reviews": all["pending_reviews"],
+                    "failed_operations": all["failed_operations"],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn today_args_reject_unknown_fields_and_sections() {
+        assert!(serde_json::from_str::<TodayArgs>(r#"{"unknown":true}"#).is_err());
+        assert!(serde_json::from_str::<TodayArgs>(r#"{"sections":["unknown"]}"#).is_err());
     }
 
     #[test]
