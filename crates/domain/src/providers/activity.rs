@@ -18,10 +18,42 @@ use crate::{ANY_READER, Actor, DResult, DomainError, Hub, OPERATOR, OPERATOR_OR_
 /// so local imports and proxy streams never double-count historical totals.
 pub async fn ingest_activity(hub: &Hub, actor: &Actor, batch: ActivityIngestBatch) -> DResult<ActivityIngestAck> {
     actor.require(OPERATOR_OR_COLLECTOR)?;
-    super::enforce_collector_source(hub, actor, &batch.source_host, &batch.source_user).await?;
-    let providers: BTreeSet<&str> = batch.exchanges.iter().map(|ex| ex.provider_id.as_str()).collect();
+    let mut required_evidence = BTreeSet::from([EvidenceKind::RequestMetadata]);
+    let mut providers: BTreeSet<&str> = BTreeSet::new();
+    for ex in &batch.exchanges {
+        providers.insert(ex.provider_id.as_str());
+        if ex.parent_session_id.is_some() || ex.parent_edge_kind.is_some() {
+            required_evidence.insert(EvidenceKind::TraceEdges);
+        }
+        if ex.searchable_text.is_some() || ex.capture_state == CaptureState::Transformed {
+            required_evidence.insert(EvidenceKind::TransformedBodies);
+        }
+        if ex.capture_state == CaptureState::RawWire {
+            required_evidence.insert(EvidenceKind::RawWire);
+        }
+        for att in &ex.attempts {
+            providers.insert(att.provider_id.as_str());
+            match att.capture_state {
+                CaptureState::Transformed => {
+                    required_evidence.insert(EvidenceKind::TransformedBodies);
+                }
+                CaptureState::RawWire => {
+                    required_evidence.insert(EvidenceKind::RawWire);
+                }
+                _ if att.captured_body.is_some() => {
+                    return Err(invalid(
+                        "ambiguous_capture_representation",
+                        "captured_body requires attempt capture_state transformed or raw_wire",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    super::enforce_collector_source(hub, actor, &batch.source_host, &batch.source_user, &required_evidence).await?;
     for provider_id in providers {
-        super::enforce_collector_scope(hub, actor, &batch.source_host, &batch.source_user, provider_id).await?;
+        let _ = super::enforce_collector_scope(hub, actor, &batch.source_host, &batch.source_user, provider_id, &required_evidence, false)
+            .await?;
     }
     let catalog = pricing::default_catalog();
     let capture_policy = capture::get_capture_policy(hub, &super::internal_operator("activity-ingest")).await.unwrap_or_default();

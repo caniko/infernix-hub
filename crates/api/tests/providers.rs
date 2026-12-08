@@ -1073,8 +1073,8 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     domain::system::issue_token(&db, "operator", contracts::Role::Operator, Some(operator.clone())).await.unwrap();
     domain::system::issue_token(&db, "omp-collector", contracts::Role::Collector, Some(collector.clone())).await.unwrap();
     sqlx::query(
-        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, can_claim_operations)
-         values ($1, 'omp-collector', 'atlas', 'can', '[\"omp\"]', false)",
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'omp-collector', 'atlas', 'can', '[\"omp\"]', '[\"account_inventory\",\"quota_windows\"]', false)",
     )
     .bind(Uuid::new_v4())
     .execute(&db)
@@ -1140,6 +1140,193 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
         .await
         .unwrap();
     assert_eq!(ack.accounts_upserted, 1);
+    assert_eq!(ack.samples_inserted, 2);
+
+    // Replaying an identical observation at the same timestamp must not append duplicate history.
+    let replay: ObservationAck = batch(at, &[("primary_window", "Weekly", "weekly", 60.0), ("session_window", "5-hour", "session", 80.0)])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay.samples_inserted, 0);
+    let sample_count: i64 =
+        sqlx::query_scalar("select count(*) from model_quota_samples where provider_id = 'omp'").fetch_one(&db).await.unwrap();
+    assert_eq!(sample_count, 2);
+
+    // Scoped omp-collector must be denied other providers, ungranted evidence kinds, routing claims, and activity ingest.
+    let forbidden_opencode = post("providers/opencode/observations", &collector)
+        .json(&json!({
+            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "source_host": "atlas", "source_user": "can", "collected_at": at,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_opencode.status(), 403);
+    let forbidden_evidence = post("providers/omp/observations", &collector)
+        .json(&json!({
+            "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+            "source_host": "atlas", "source_user": "can", "collected_at": at,
+            "evidence_kinds": ["account_inventory", "request_metadata"],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_evidence.status(), 403);
+    let forbidden_router = post("providers/omp/observations", &collector)
+        .json(&json!({
+            "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+            "source_host": "atlas", "source_user": "can", "collected_at": at,
+            "router_id": "rogue-router",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_router.status(), 403);
+    let forbidden_activity = post("activity/ingest", &collector)
+        .json(&json!({
+            "source_host": "atlas", "source_user": "can", "exchanges": [],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_activity.status(), 403);
+
+    // S4: account-level preference / next-pick claims are denied for restricted collectors.
+    for extra in [json!({"is_preferred": true}), json!({"is_preferred_observed": true}), json!({"is_next_pick": true})] {
+        let mut account = json!({
+            "provider_id": "omp", "id": id, "source_account_id": "0123456789abcdef",
+            "display_name": "OMP Codex account", "lane": "codex", "lane_observed": true,
+            "status": "ready", "enrollment_state": "verified", "last_observed_at": at, "windows": [],
+        });
+        account.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let resp = post("providers/omp/observations", &collector)
+            .json(&json!({
+                "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+                "source_host": "atlas", "source_user": "can", "collected_at": at,
+                "accounts": [account],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+    }
+
+    // S1, S2, S3, S5, S6: mixed wildcard, empty complete inventory, routing recent_logs, and attempt-level activity checks.
+    let meta_collector = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "meta-collector", contracts::Role::Collector, Some(meta_collector.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'meta-collector', 'atlas', 'can', '[\"omp\",\"*\"]', '[\"quota_windows\",\"request_metadata\"]', true)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    // S2: mixed ["omp", "*"] must not act as an unrestricted wildcard for opencode.
+    assert_eq!(
+        post("providers/opencode/observations", &meta_collector)
+            .json(&json!({
+                "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+                "source_host": "atlas", "source_user": "can", "collected_at": at,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    // S3: empty account_inventory_complete=true requires AccountInventory.
+    assert_eq!(
+        post("providers/omp/observations", &meta_collector)
+            .json(&json!({
+                "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+                "source_host": "atlas", "source_user": "can", "collected_at": at,
+                "account_inventory_complete": true, "accounts": [],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    // S5: routing_status.recent_logs requires RequestMetadata even when can_claim_operations=true.
+    let routing_only = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "routing-only", contracts::Role::Collector, Some(routing_only.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'routing-only', 'atlas', 'can', '[\"omp\"]', '[\"account_inventory\"]', true)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        post("providers/omp/observations", &routing_only)
+            .json(&json!({
+                "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+                "source_host": "atlas", "source_user": "can", "collected_at": at,
+                "routing_status": {
+                    "provider_id": "omp", "revision": 1, "policy": {}, "clients": [], "lockouts": [], "rolling_starter": {},
+                    "recent_logs": [{
+                        "at": at, "stream": "proxy", "level": "info", "message": "routed request",
+                    }],
+                },
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    // S1 & S6: attempt-level body capture, ambiguous capture representation, and cross-provider attempts.
+    let activity_payload = |attempt_provider: &str, capture_state: &str, body: Value| {
+        json!({
+            "source_host": "atlas", "source_user": "can",
+            "exchanges": [{
+                "source_exchange_id": "ex-1", "source": "proxy", "client": "omp",
+                "provider_id": "omp", "requested_model": "gpt-6.2-sol", "effective_model": "gpt-6.2-sol",
+                "outcome": "ok", "occurred_at": at,
+                "attempts": [{
+                    "source_attempt_id": "att-1", "attempt_index": 0, "provider_id": attempt_provider,
+                    "requested_model": "gpt-6.2-sol", "effective_model": "gpt-6.2-sol",
+                    "outcome": "ok", "capture_state": capture_state, "captured_body": body,
+                    "started_at": at,
+                }],
+            }],
+        })
+    };
+    assert_eq!(
+        post("activity/ingest", &meta_collector)
+            .json(&activity_payload("omp", "transformed", json!({"req": "secret"})))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post("activity/ingest", &meta_collector)
+            .json(&activity_payload("omp", "metadata_only", json!({"req": "ambiguous"})))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    assert_eq!(
+        post("activity/ingest", &meta_collector)
+            .json(&activity_payload("opencode", "metadata_only", Value::Null))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     let list: Vec<ProviderSummary> = get("providers").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let omp = list.iter().find(|row| row.descriptor.id == "omp").unwrap();
     assert!(omp.descriptor.capabilities.is_empty());
@@ -1167,6 +1354,402 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     assert_eq!(remaining(account, "session_window"), Some(75.0));
     assert_eq!(remaining(account, "primary_window"), Some(60.0));
 
+    // S7 + S8 + S9: test history dedup with a strictly newer `collected_at` (so `stale_publisher`
+    // does not short-circuit before `insert_quota_sample`), including label-derived and tilde-escaped
+    // `model_scoped` scopes, and verify a missing `model_quota_latest` row is restored using the
+    // existing `model_quota_samples.id` without duplicating history.
+    let post_windows = |collected_at: chrono::DateTime<chrono::Utc>, windows: Vec<Value>| {
+        post("providers/omp/observations", &collector).json(&json!({
+            "provider_id": "omp", "provider_label": "OpenAI Codex (OMP)", "provider_family": "openai",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "omp-usage-tracker:0123456789abcdef",
+            "collected_at": collected_at, "health": "healthy", "evidence_kinds": ["account_inventory", "quota_windows"],
+            "accounts": [{
+                "provider_id": "omp", "id": id, "source_account_id": "0123456789abcdef",
+                "display_name": "OMP Codex account", "lane": "codex", "lane_observed": true,
+                "status": "ready", "enrollment_state": "verified", "last_observed_at": collected_at,
+                "windows": [],
+            }],
+            "quota_samples": windows,
+        }))
+    };
+    let t2 = at + chrono::Duration::seconds(2);
+    let t3 = at + chrono::Duration::seconds(3);
+    let t4 = at + chrono::Duration::seconds(4);
+    let t5 = at + chrono::Duration::seconds(5);
+    let scoped_sample = |obs_at: chrono::DateTime<chrono::Utc>, label: &str, scope_model: Option<&str>, remaining: f64| {
+        json!({
+            "account_id": id, "observed_at": obs_at,
+            "window": {
+                "window_key": "model_quota", "label": label, "kind": "model_scoped", "unit": "percent",
+                "scope_model": scope_model, "remaining_percent": remaining,
+                "observed_at": obs_at, "observation_state": "measured",
+            },
+        })
+    };
+    let scoped_first: ObservationAck =
+        post_windows(t2, vec![scoped_sample(t2, "GPT-6", None, 50.0), scoped_sample(t2, "Custom", Some("~gpt-6"), 40.0)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(scoped_first.samples_inserted, 2);
+    let scoped_newer: ObservationAck =
+        post_windows(t3, vec![scoped_sample(t3, "GPT-6", None, 45.0), scoped_sample(t3, "Custom", Some("~gpt-6"), 35.0)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(scoped_newer.samples_inserted, 2);
+
+    let older_replay: ObservationAck = post_windows(
+        t4,
+        vec![
+            json!({
+                "account_id": id, "observed_at": at,
+                "window": {
+                    "window_key": "session_window", "label": "5-hour", "kind": "session", "unit": "percent",
+                    "remaining_percent": 80.0, "observed_at": at, "observation_state": "measured",
+                },
+            }),
+            scoped_sample(t2, "GPT-6", None, 50.0),
+            scoped_sample(t2, "Custom", Some("~gpt-6"), 40.0),
+        ],
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(older_replay.accounts_upserted, 1);
+    assert_eq!(older_replay.samples_inserted, 0);
+    let sample_count_after: i64 =
+        sqlx::query_scalar("select count(*) from model_quota_samples where provider_id = 'omp'").fetch_one(&db).await.unwrap();
+    assert_eq!(sample_count_after, 7);
+    let accounts_after_replay = get_accounts().await;
+    let [account_after_replay] = accounts_after_replay.as_slice() else { panic!("expected one OMP account") };
+    assert_eq!(remaining(account_after_replay, "session_window"), Some(75.0));
+    assert_eq!(
+        account_after_replay
+            .windows
+            .iter()
+            .find(|w| w.window_key == "model_quota" && w.scope_model.is_none() && w.label == "GPT-6")
+            .and_then(|w| w.remaining_percent),
+        Some(45.0)
+    );
+    assert_eq!(
+        account_after_replay
+            .windows
+            .iter()
+            .find(|w| w.window_key == "model_quota" && w.scope_model.as_deref() == Some("~gpt-6"))
+            .and_then(|w| w.remaining_percent),
+        Some(35.0)
+    );
+
+    // S8: deleting `model_quota_latest` and replaying an existing history row restores latest using the same `sample_id`.
+    let primary_sample_id: i64 = sqlx::query_scalar(
+        "select id from model_quota_samples where provider_id = 'omp' and window_key = 'primary_window' order by id desc limit 1",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    sqlx::query("delete from model_quota_latest where provider_id = 'omp' and window_key = 'primary_window'").execute(&db).await.unwrap();
+    let restore_replay: ObservationAck = post_windows(
+        t5,
+        vec![json!({
+            "account_id": id, "observed_at": at,
+            "window": {
+                "window_key": "primary_window", "label": "Weekly", "kind": "weekly", "unit": "percent",
+                "remaining_percent": 60.0, "observed_at": at, "observation_state": "measured",
+            },
+        })],
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(restore_replay.accounts_upserted, 1);
+    assert_eq!(restore_replay.samples_inserted, 0);
+    let restored_latest_id: i64 =
+        sqlx::query_scalar("select sample_id from model_quota_latest where provider_id = 'omp' and window_key = 'primary_window'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(restored_latest_id, primary_sample_id);
+    let sample_count_after_restore: i64 =
+        sqlx::query_scalar("select count(*) from model_quota_samples where provider_id = 'omp'").fetch_one(&db).await.unwrap();
+    assert_eq!(sample_count_after_restore, 7);
+
+    // S4 + S11 + S12: restricted collector updating an existing routed provider preserves `family`,
+    // lane preferences, `is_preferred`, `is_next_pick`, and stored account `capabilities`.
+    let opencode_acct = "opencode:atlas:can:acct-1";
+    post("providers/opencode/observations", &operator)
+        .json(&json!({
+            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": at + chrono::Duration::seconds(1), "router_id": "fleetix-proxy",
+            "capabilities": ["set_pool_override"],
+            "accounts": [{
+                "provider_id": "opencode", "id": opencode_acct, "source_account_id": "acct-1",
+                "display_name": "Primary Codex", "lane": "codex", "lane_observed": true,
+                "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(1),
+                "is_preferred": true, "is_preferred_observed": true, "is_next_pick": true,
+                "capabilities": ["select_local_account"], "windows": [],
+            }],
+            "routing_status": {
+                "provider_id": "opencode", "router_id": "fleetix-proxy", "revision": 1,
+                "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
+                "revision_observed": true, "preferences_observed": true,
+                "policy": {
+                    "requested_preferred_by_lane": { "codex": opencode_acct },
+                    "applied_preferred_by_lane": { "codex": opencode_acct },
+                },
+                "clients": [], "lockouts": [], "recent_logs": [], "rolling_starter": {},
+            },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let passive_opencode = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "passive-opencode", contracts::Role::Collector, Some(passive_opencode.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'passive-opencode', 'atlas', 'can', '[\"opencode\"]', '[\"account_inventory\",\"quota_windows\"]', false)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    for (offset_secs, incoming_lane) in [(6, Some("claude")), (7, None)] {
+        post("providers/opencode/observations", &passive_opencode)
+            .json(&json!({
+                "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "custom",
+                "source_host": "atlas", "source_user": "can", "source_publisher": "passive-mirror",
+                "collected_at": at + chrono::Duration::seconds(offset_secs),
+                "evidence_kinds": ["account_inventory"],
+                "accounts": [{
+                    "provider_id": "opencode", "id": opencode_acct, "source_account_id": "acct-1",
+                    "display_name": "Primary Codex", "lane": incoming_lane, "lane_observed": true,
+                    "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(offset_secs),
+                    "is_next_pick": false, "capabilities": [], "windows": [],
+                }],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let opencode_family: String =
+        sqlx::query_scalar("select family from model_provider_instances where id = 'opencode'").fetch_one(&db).await.unwrap();
+    assert_eq!(opencode_family, "opencode");
+    let lane_clearances: i64 = sqlx::query_scalar("select count(*) from provider_account_lane_clearances where provider_id = 'opencode'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(lane_clearances, 0);
+    let opencode_accounts: Vec<ModelAccount> =
+        get("providers/opencode/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let acct1 = opencode_accounts.iter().find(|a| a.id == opencode_acct).unwrap();
+    assert_eq!(acct1.lane.as_deref(), Some("codex"));
+    assert!(acct1.is_preferred);
+    assert!(acct1.is_next_pick);
+    assert_eq!(acct1.capabilities, std::collections::BTreeSet::from([contracts::providers::ProviderCapability::SelectLocalAccount]));
+    assert_eq!(opencode_routing().await.policy.applied_preferred_by_lane.get("codex").map(String::as_str), Some(opencode_acct));
+
+    // S4/S11: restricted collector cannot hijack an existing account by swapping `source_account_id`
+    // or prune another publisher's inventory via spoofed `source_publisher` + `account_inventory_complete`.
+    let forged_swap: ObservationAck = post("providers/opencode/observations", &passive_opencode)
+        .json(&json!({
+            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "passive-mirror",
+            "collected_at": at + chrono::Duration::seconds(8),
+            "evidence_kinds": ["account_inventory"],
+            "accounts": [{
+                "provider_id": "opencode", "id": opencode_acct, "source_account_id": "forged-src",
+                "display_name": "Forged", "lane": "claude", "lane_observed": true,
+                "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(8),
+                "is_next_pick": false, "capabilities": [], "windows": [],
+            }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(forged_swap.accounts_upserted, 0);
+    assert_eq!(
+        post("providers/opencode/observations", &passive_opencode)
+            .json(&json!({
+                "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+                "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
+                "collected_at": at + chrono::Duration::seconds(9),
+                "account_inventory_complete": true,
+                "evidence_kinds": ["account_inventory"],
+                "accounts": [],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let opencode_accounts: Vec<ModelAccount> =
+        get("providers/opencode/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let acct1 = opencode_accounts.iter().find(|a| a.id == opencode_acct).unwrap();
+    assert_eq!(acct1.source_account_id, "acct-1");
+    assert_eq!(acct1.lane.as_deref(), Some("codex"));
+    assert!(acct1.is_preferred);
+    assert!(acct1.is_next_pick);
+    assert_eq!(acct1.capabilities, std::collections::BTreeSet::from([contracts::providers::ProviderCapability::SelectLocalAccount]));
+    let lane_clearances_after_prune: i64 =
+        sqlx::query_scalar("select count(*) from provider_account_lane_clearances where provider_id = 'opencode'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(lane_clearances_after_prune, 0);
+    assert_eq!(opencode_routing().await.policy.applied_preferred_by_lane.get("codex").map(String::as_str), Some(opencode_acct));
+
+    // Authorized writer can still explicitly clear an account's capabilities with an empty list.
+    post("providers/opencode/observations", &operator)
+        .json(&json!({
+            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": at + chrono::Duration::seconds(10), "router_id": "fleetix-proxy",
+            "accounts": [{
+                "provider_id": "opencode", "id": opencode_acct, "source_account_id": "acct-1",
+                "display_name": "Primary Codex", "lane": "codex", "lane_observed": true,
+                "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(10),
+                "is_next_pick": true, "capabilities": [], "windows": [],
+            }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let opencode_accounts: Vec<ModelAccount> =
+        get("providers/opencode/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let acct1 = opencode_accounts.iter().find(|a| a.id == opencode_acct).unwrap();
+    assert!(acct1.capabilities.is_empty());
+
+    // S10: mixed-wildcard `provider_ids = ["*", "omp"]` and malformed non-array grants must not grant
+    // operation reads or claims on `opencode`, while an authorized `opencode` collector can read and claim it.
+    let mixed_ops = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "mixed-wildcard-ops", contracts::Role::Collector, Some(mixed_ops.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'mixed-wildcard-ops', 'atlas', 'can', '[\"*\",\"omp\"]', '[\"*\"]', true)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    let bad_grant_ops = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "bad-grant-ops", contracts::Role::Collector, Some(bad_grant_ops.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'bad-grant-ops', 'atlas', 'can', '\"opencode\"'::jsonb, '[\"*\"]', true)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    let opencode_ops = Uuid::new_v4().to_string();
+    domain::system::issue_token(&db, "opencode-ops", contracts::Role::Collector, Some(opencode_ops.clone())).await.unwrap();
+    sqlx::query(
+        "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+         values ($1, 'opencode-ops', 'atlas', 'can', '[\"opencode\"]', '[\"*\"]', true)",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db)
+    .await
+    .unwrap();
+    let op_id = Uuid::new_v4();
+    sqlx::query(
+        "insert into model_operations
+            (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, target_host, target_user)
+         values ($1, 'opencode', 'operator', $2, 'fixture', 'account.select_local', $3, 'atlas', 'can')",
+    )
+    .bind(op_id)
+    .bind(op_id.to_string())
+    .bind(json!({"facet": "account", "payload": {"op": "select_local_account", "account_id": opencode_acct}}))
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        http.get(format!("http://{addr}/v1/providers/operations/{op_id}")).bearer_auth(&mixed_ops).send().await.unwrap().status(),
+        404
+    );
+    assert_eq!(
+        http.get(format!("http://{addr}/v1/providers/operations/{op_id}")).bearer_auth(&bad_grant_ops).send().await.unwrap().status(),
+        404
+    );
+    assert_eq!(
+        post("providers/operations/claim", &bad_grant_ops)
+            .json(&json!({"host": "atlas", "unix_user": "can", "provider_ids": [], "limit": 5}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        post("providers/operations/claim", &mixed_ops)
+            .json(&json!({"host": "atlas", "unix_user": "can", "provider_ids": ["opencode"], "limit": 5}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let claimed: Vec<Value> = post("providers/operations/claim", &mixed_ops)
+        .json(&json!({"host": "atlas", "unix_user": "can", "provider_ids": [], "limit": 5}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(claimed.is_empty());
+    assert_eq!(
+        http.get(format!("http://{addr}/v1/providers/operations/{op_id}")).bearer_auth(&opencode_ops).send().await.unwrap().status(),
+        200
+    );
+    let authorized_claim: Vec<Value> = post("providers/operations/claim", &opencode_ops)
+        .json(&json!({"host": "atlas", "unix_user": "can", "provider_ids": [], "limit": 5}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(authorized_claim.len(), 1);
+    assert_eq!(authorized_claim[0]["id"], json!(op_id));
+
     let result = post("providers/omp/operations", &operator)
         .json(&json!({
             "idempotency_key": "omp-pool-override",
@@ -1179,7 +1762,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     assert_eq!(result.json::<Value>().await.unwrap()["code"], "capability_unsupported");
     let after = opencode_routing().await;
     assert_eq!(after.router_id, before.router_id);
-    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.revision, 1);
 
     server.abort();
     let _ = server.await;

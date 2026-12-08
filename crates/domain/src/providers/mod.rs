@@ -449,7 +449,19 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     if batch.provider_id != provider_id {
         return Err(invalid("provider_id_mismatch", "path provider_id does not match batch.provider_id"));
     }
-    enforce_collector_scope(hub, actor, &batch.source_host, &batch.source_user, provider_id).await?;
+    let required_evidence = batch_required_evidence(&batch);
+    let claims_routing = batch.router_id.is_some()
+        || batch.replace_router_owner
+        || batch.routing_status.is_some()
+        || batch.account_inventory_complete
+        || !batch.capabilities.is_empty()
+        || batch
+            .accounts
+            .iter()
+            .any(|acct| !acct.capabilities.is_empty() || acct.is_preferred || acct.is_preferred_observed || acct.is_next_pick);
+    let collector_authority =
+        enforce_collector_scope(hub, actor, &batch.source_host, &batch.source_user, provider_id, &required_evidence, claims_routing)
+            .await?;
 
     let mut tx = hub.db.begin().await?;
 
@@ -720,7 +732,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             router_id = coalesce(excluded.router_id, model_provider_instances.router_id),
             label = case when $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at)
                 then excluded.label else model_provider_instances.label end,
-            family = case when $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at)
+            family = case when $14 and $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at)
                 then excluded.family else model_provider_instances.family end,
             mode = case when $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at)
                 then excluded.mode else model_provider_instances.mode end,
@@ -730,7 +742,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                 then excluded.health else model_provider_instances.health end,
             status_message = case when $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at)
                 then excluded.status_message else model_provider_instances.status_message end,
-            capabilities = case when $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at) and jsonb_array_length(excluded.capabilities) > 0
+            capabilities = case when $14 and $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at) and jsonb_array_length(excluded.capabilities) > 0
                 then excluded.capabilities else model_provider_instances.capabilities end,
             evidence_kinds = case when $13 and (model_provider_instances.last_observed_at is null or excluded.last_observed_at >= model_provider_instances.last_observed_at) and jsonb_array_length(excluded.evidence_kinds) > 0
                 then excluded.evidence_kinds else model_provider_instances.evidence_kinds end,
@@ -752,6 +764,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     .bind(batch.collected_at)
     .bind(reset_routing_namespace)
     .bind(admit_descriptor_telemetry)
+    .bind(collector_authority.can_modify_routing_or_capabilities)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -930,7 +943,8 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     // A274 + A278 + A284: when an accepted descriptor observation changes `family`, reconcile
     // excluded lanes and widening certification via the shared helper and refresh
     // `existing_routing` so the routing merge below never writes back pre-prune state.
-    if let Some(prev_fam) = prev_provider_family.as_deref()
+    if collector_authority.can_modify_routing_or_capabilities
+        && let Some(prev_fam) = prev_provider_family.as_deref()
         && prev_fam != effective_provider_family
     {
         reconcile_provider_family_change(&mut tx, provider_id, prev_fam, &effective_provider_family).await?;
@@ -976,7 +990,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     // `preferences_revision`), withheld (`routing_status = None`) batches on routed providers,
     // stale observations from an old router, pre-upgrade unverified publishers, and unobserved
     // preferences (A50, A57, A70, A114, A119, A121, A122, A142).
-    let update_preferred = if stale_old_router || ignore_anonymous_routing {
+    let update_preferred = if stale_old_router || ignore_anonymous_routing || !collector_authority.can_modify_routing_or_capabilities {
         false
     } else {
         match &batch.routing_status {
@@ -1156,6 +1170,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
              on conflict (provider_id, id) do update set
                 source_account_id = excluded.source_account_id,
                 lane = case
+                    when not $46 then model_accounts.lane
                     when $45 then null
                     when model_accounts.source_account_id <> excluded.source_account_id then excluded.lane
                     else case coalesce(excluded.lane, model_accounts.lane)
@@ -1191,7 +1206,8 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                 is_active = excluded.is_active,
                 is_preferred = case when $44 or model_accounts.source_account_id <> excluded.source_account_id
                                     then excluded.is_preferred else model_accounts.is_preferred end,
-                is_next_pick = excluded.is_next_pick,
+                is_next_pick = case when $46 or model_accounts.source_account_id <> excluded.source_account_id
+                                    then excluded.is_next_pick else model_accounts.is_next_pick end,
                 enrollment_state = excluded.enrollment_state,
                 host = case when model_accounts.source_account_id = excluded.source_account_id
                             then coalesce(excluded.host, model_accounts.host) else excluded.host end,
@@ -1204,7 +1220,8 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                                     then greatest(excluded.last_used_at, model_accounts.last_used_at) else excluded.last_used_at end,
                 last_observed_at = case when model_accounts.source_account_id = excluded.source_account_id
                                         then greatest(model_accounts.last_observed_at, excluded.last_observed_at) else excluded.last_observed_at end,
-                capabilities = excluded.capabilities,
+                capabilities = case when $46 or model_accounts.source_account_id <> excluded.source_account_id
+                                    then excluded.capabilities else model_accounts.capabilities end,
                 success_count = case when model_accounts.source_account_id = excluded.source_account_id
                                      then greatest(model_accounts.success_count, excluded.success_count) else excluded.success_count end,
                 failure_count = case when model_accounts.source_account_id = excluded.source_account_id
@@ -1252,6 +1269,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                and (model_accounts.observation_batch_at is null or excluded.observation_batch_at >= model_accounts.observation_batch_at)
                and (model_accounts.publisher_host is null or
                     (model_accounts.publisher_host, model_accounts.publisher_user) = (excluded.publisher_host, excluded.publisher_user))
+               and ($46 or model_accounts.source_account_id = excluded.source_account_id)
              returning lane",
         )
         .bind(&acct.id)
@@ -1299,6 +1317,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         .bind(canon_incoming_lane.as_deref())
         .bind(row_updates_pref_in_loop)
         .bind(clear_lane)
+        .bind(collector_authority.can_modify_routing_or_capabilities)
         .fetch_optional(&mut *tx)
         .await?;
             // R51.6 + R52.5 + R60.3: when a pushed publisher reports `acct`, adopt/repair ownership
@@ -1455,8 +1474,9 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                     if max_incoming_observed_at.is_none_or(|prev| obs_at > prev) {
                         max_incoming_observed_at = Some(obs_at);
                     }
-                    insert_quota_sample(&mut tx, provider_id, &acct.id, win, obs_at).await?;
-                    samples_inserted += 1;
+                    if insert_quota_sample(&mut tx, provider_id, &acct.id, win, obs_at).await? {
+                        samples_inserted += 1;
+                    }
                     incoming_keys.push(win.window_key.clone());
                     incoming_scopes.push(quota_window_scope_key(win));
                 }
@@ -1501,7 +1521,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     // AFTER the upsert loop from each account's net transition (`initial_prev_lane -> final_stored_lane`),
     // attributing the clearance to that transition's own `source_account_id`.
     let mut accounts_cleared_in_this_batch: BTreeSet<String> = BTreeSet::new();
-    if !reset_routing_namespace {
+    if !reset_routing_namespace && collector_authority.can_modify_routing_or_capabilities {
         for (acct_id, initial_prev_lane, final_stored_lane, acct_src) in &accepted_lane_transitions {
             if let Some(old_lane) = initial_prev_lane.as_deref()
                 && final_stored_lane.as_deref() != Some(old_lane)
@@ -1539,6 +1559,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     // subsequent delayed polls.
     let mut pre_reconcile_lane_cleared_at: Option<BTreeMap<String, i64>> = None;
     if !reset_routing_namespace
+        && collector_authority.can_modify_routing_or_capabilities
         && (!accepted_lane_transitions.is_empty() || (!accepted_omitted_lane_accounts.is_empty() && !update_account_pref_in_loop))
     {
         let mut applied_after_reconcile: BTreeMap<String, String> = BTreeMap::new();
@@ -1713,8 +1734,11 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     // Capture use from legacy snapshots too, before inventory pruning removes the evidence.
     // A271 + A285: canonicalize alias lanes in SQL and capture usage whenever EITHER
     // `routing_status` is present OR a complete inventory push is about to prune missing accounts.
-    let will_prune_inventory =
-        !skip_stale_publisher_telemetry && batch.account_inventory_complete && publisher.is_some() && source_publisher.is_some();
+    let will_prune_inventory = !skip_stale_publisher_telemetry
+        && collector_authority.can_modify_routing_or_capabilities
+        && batch.account_inventory_complete
+        && publisher.is_some()
+        && source_publisher.is_some();
     let account_usage = if batch.routing_status.is_some() || will_prune_inventory {
         sqlx::query_as::<_, (Option<String>, String, DateTime<Utc>)>(
             "select distinct on (canon_lane) canon_lane, id, last_used_at
@@ -1744,7 +1768,10 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
     };
     let mut pruned_ids_in_this_batch: BTreeSet<String> = BTreeSet::new();
     if !skip_stale_publisher_telemetry {
-        if let (Some((host, user)), Some(source_publisher)) = (publisher.filter(|_| batch.account_inventory_complete), source_publisher) {
+        if let (Some((host, user)), Some(source_publisher)) = (
+            publisher.filter(|_| batch.account_inventory_complete && collector_authority.can_modify_routing_or_capabilities),
+            source_publisher,
+        ) {
             let ids: Vec<_> = batch.accounts.iter().map(|a| a.id.as_str()).collect();
             let source_ids: Vec<_> = batch.accounts.iter().map(|a| a.source_account_id.as_str()).collect();
             let pruned_ids: Vec<String> = sqlx::query_scalar(
@@ -1957,6 +1984,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             // while preserving unaffected field revision floors when locally clearing
             // `preferred_account_id`, and record lane transition floors for subsequent delayed polls.
             if !reset_routing_namespace
+                && collector_authority.can_modify_routing_or_capabilities
                 && !pruned_ids.is_empty()
                 && let Some((
                     policy_val,
@@ -2099,8 +2127,9 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             {
                 continue;
             }
-            insert_quota_sample(&mut tx, provider_id, &sample.account_id, &sample.window, sample.observed_at).await?;
-            samples_inserted += 1;
+            if insert_quota_sample(&mut tx, provider_id, &sample.account_id, &sample.window, sample.observed_at).await? {
+                samples_inserted += 1;
+            }
         }
 
         // R48.9 + R49.8 + R62.2 + R62.4 + R63.2 + R63.3: rank BOTH inline
@@ -3621,7 +3650,7 @@ async fn insert_quota_sample(
     account_id: &str,
     win: &QuotaWindow,
     observed_at: DateTime<Utc>,
-) -> DResult<i64> {
+) -> DResult<bool> {
     let kind = serde_json::to_value(win.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "custom".into());
     let unit = serde_json::to_value(win.unit).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "percent".into());
     let cadence = serde_json::to_value(win.cadence).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "unknown".into());
@@ -3636,20 +3665,39 @@ async fn insert_quota_sample(
     let scope_model = win.scope_model.as_deref().map(trim_quota_scope).filter(|s| !s.is_empty());
     let scope_model_key = quota_window_scope_key(win);
     let sanitized_error = win.error_reason.as_deref().map(sanitize_provider_error);
+    let duration_mins = win.window_duration_mins.map(|v| v as i32);
 
-    let sample_id: i64 = sqlx::query_scalar(
-        "insert into model_quota_samples
-            (provider_id, account_id, window_key, label, kind, unit, used_percent, remaining_percent,
-             used_amount, limit_amount, currency, resets_at, window_duration_mins, cadence, scope_model,
-             status, observation_state, observed_at, stale, error_reason)
-         values ($1, $2, $3, $4, $5, $6, $7, $8,
-                 $9, $10, $11, $12, $13, $14, $15,
-                 $16, $17, $18, $19, $20)
-         returning id",
+    let already_recorded: bool = sqlx::query_scalar(
+        "select exists(
+            select 1 from model_quota_latest
+             where provider_id = $1
+               and account_id = $2
+               and window_key = $3
+               and scope_model_key = $4
+               and observed_at = $5
+               and label = $6
+               and kind = $7
+               and unit = $8
+               and used_percent is not distinct from $9
+               and remaining_percent is not distinct from $10
+               and used_amount is not distinct from $11
+               and limit_amount is not distinct from $12
+               and currency is not distinct from $13
+               and resets_at is not distinct from $14
+               and window_duration_mins is not distinct from $15
+               and cadence = $16
+               and scope_model is not distinct from $17
+               and status = $18
+               and observation_state = $19
+               and stale = $20
+               and error_reason is not distinct from $21
+        )",
     )
     .bind(provider_id)
     .bind(account_id)
     .bind(&win.window_key)
+    .bind(&scope_model_key)
+    .bind(observed_at)
     .bind(&win.label)
     .bind(&kind)
     .bind(&unit)
@@ -3659,16 +3707,106 @@ async fn insert_quota_sample(
     .bind(win.limit_amount)
     .bind(&win.currency)
     .bind(win.resets_at)
-    .bind(win.window_duration_mins.map(|v| v as i32))
+    .bind(duration_mins)
     .bind(&cadence)
     .bind(scope_model)
     .bind(&status)
     .bind(&obs_state)
-    .bind(observed_at)
     .bind(win.stale)
     .bind(&sanitized_error)
     .fetch_one(&mut *tx)
     .await?;
+    if already_recorded {
+        return Ok(false);
+    }
+
+    let existing_sample_id: Option<i64> = sqlx::query_scalar(
+        "select id from model_quota_samples
+          where provider_id = $1
+            and account_id = $2
+            and window_key = $3
+            and coalesce(scope_model, '') = $4
+            and observed_at = $5
+            and label = $6
+            and kind = $7
+            and unit = $8
+            and used_percent is not distinct from $9
+            and remaining_percent is not distinct from $10
+            and used_amount is not distinct from $11
+            and limit_amount is not distinct from $12
+            and currency is not distinct from $13
+            and resets_at is not distinct from $14
+            and window_duration_mins is not distinct from $15
+            and cadence = $16
+            and scope_model is not distinct from $17
+            and status = $18
+            and observation_state = $19
+            and stale = $20
+            and error_reason is not distinct from $21
+          order by id desc
+          limit 1",
+    )
+    .bind(provider_id)
+    .bind(account_id)
+    .bind(&win.window_key)
+    .bind(scope_model.unwrap_or(""))
+    .bind(observed_at)
+    .bind(&win.label)
+    .bind(&kind)
+    .bind(&unit)
+    .bind(used_pct)
+    .bind(rem_pct)
+    .bind(win.used_amount)
+    .bind(win.limit_amount)
+    .bind(&win.currency)
+    .bind(win.resets_at)
+    .bind(duration_mins)
+    .bind(&cadence)
+    .bind(scope_model)
+    .bind(&status)
+    .bind(&obs_state)
+    .bind(win.stale)
+    .bind(&sanitized_error)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let (sample_id, inserted_new) = if let Some(existing_id) = existing_sample_id {
+        (existing_id, false)
+    } else {
+        let new_id: i64 = sqlx::query_scalar(
+            "insert into model_quota_samples
+                (provider_id, account_id, window_key, label, kind, unit, used_percent, remaining_percent,
+                 used_amount, limit_amount, currency, resets_at, window_duration_mins, cadence, scope_model,
+                 status, observation_state, observed_at, stale, error_reason)
+             values ($1, $2, $3, $4, $5, $6, $7, $8,
+                     $9, $10, $11, $12, $13, $14, $15,
+                     $16, $17, $18, $19, $20)
+             returning id",
+        )
+        .bind(provider_id)
+        .bind(account_id)
+        .bind(&win.window_key)
+        .bind(&win.label)
+        .bind(&kind)
+        .bind(&unit)
+        .bind(used_pct)
+        .bind(rem_pct)
+        .bind(win.used_amount)
+        .bind(win.limit_amount)
+        .bind(&win.currency)
+        .bind(win.resets_at)
+        .bind(duration_mins)
+        .bind(&cadence)
+        .bind(scope_model)
+        .bind(&status)
+        .bind(&obs_state)
+        .bind(observed_at)
+        .bind(win.stale)
+        .bind(&sanitized_error)
+        .fetch_one(&mut *tx)
+        .await?;
+        (new_id, true)
+    };
 
     sqlx::query(
         "insert into model_quota_latest
@@ -3728,7 +3866,7 @@ async fn insert_quota_sample(
     .execute(tx)
     .await?;
 
-    Ok(sample_id)
+    Ok(inserted_new)
 }
 
 async fn upsert_reset_grant(tx: &mut sqlx::PgConnection, provider_id: &str, account_id: &str, grant: &ResetGrant) -> DResult<()> {
@@ -3765,7 +3903,64 @@ async fn upsert_reset_grant(tx: &mut sqlx::PgConnection, provider_id: &str, acco
     Ok(())
 }
 
-pub(super) async fn enforce_collector_source(hub: &Hub, actor: &Actor, host: &str, unix_user: &str) -> DResult<()> {
+fn evidence_kind_name(kind: EvidenceKind) -> &'static str {
+    match kind {
+        EvidenceKind::AccountInventory => "account_inventory",
+        EvidenceKind::QuotaWindows => "quota_windows",
+        EvidenceKind::ResetGrants => "reset_grants",
+        EvidenceKind::RequestMetadata => "request_metadata",
+        EvidenceKind::TraceEdges => "trace_edges",
+        EvidenceKind::TransformedBodies => "transformed_bodies",
+        EvidenceKind::RawWire => "raw_wire",
+    }
+}
+
+fn batch_required_evidence(batch: &ObservationBatch) -> BTreeSet<EvidenceKind> {
+    let mut required: BTreeSet<EvidenceKind> = batch.evidence_kinds.iter().copied().collect();
+    if batch.account_inventory_complete || !batch.accounts.is_empty() || !batch.key_groups.is_empty() || !batch.models.is_empty() {
+        required.insert(EvidenceKind::AccountInventory);
+    }
+    if !batch.quota_samples.is_empty() || batch.accounts.iter().any(|acct| !acct.windows.is_empty()) {
+        required.insert(EvidenceKind::QuotaWindows);
+    }
+    if !batch.reset_grants.is_empty() || batch.accounts.iter().any(|acct| acct.reset_grant.is_some()) {
+        required.insert(EvidenceKind::ResetGrants);
+    }
+    if !batch.proxy_logs.is_empty() || batch.routing_status.as_ref().is_some_and(|rs| !rs.recent_logs.is_empty()) {
+        required.insert(EvidenceKind::RequestMetadata);
+    }
+    required
+}
+
+fn parse_grant_list(principal: &str, field: &str, value: Value) -> DResult<Vec<String>> {
+    serde_json::from_value::<Vec<String>>(value)
+        .map_err(|_| DomainError::Forbidden(format!("collector {principal} has malformed {field} grant")))
+}
+
+fn is_unrestricted_grant(allowed: &[String]) -> bool {
+    allowed.is_empty() || (allowed.len() == 1 && allowed[0] == "*")
+}
+
+fn enforce_evidence_kinds(principal: &str, allowed: &[String], required_evidence: &BTreeSet<EvidenceKind>) -> DResult<()> {
+    if is_unrestricted_grant(allowed) {
+        return Ok(());
+    }
+    for kind in required_evidence {
+        let name = evidence_kind_name(*kind);
+        if !allowed.iter().any(|item| item == name) {
+            return Err(DomainError::Forbidden(format!("collector {principal} is not granted evidence kind {name}")));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn enforce_collector_source(
+    hub: &Hub,
+    actor: &Actor,
+    host: &str,
+    unix_user: &str,
+    required_evidence: &BTreeSet<EvidenceKind>,
+) -> DResult<()> {
     if actor.principal.role == contracts::Role::Operator {
         return Ok(());
     }
@@ -3776,46 +3971,73 @@ pub(super) async fn enforce_collector_source(hub: &Hub, actor: &Actor, host: &st
     if !has_any_grant {
         return Ok(());
     }
-    let exists: bool =
-        sqlx::query_scalar("select exists(select 1 from model_source_grants where principal_name = $1 and host = $2 and unix_user = $3)")
-            .bind(&actor.principal.name)
-            .bind(host)
-            .bind(unix_user)
-            .fetch_one(&hub.db)
-            .await?;
-    if !exists {
-        return Err(DomainError::Forbidden(format!("collector {} is not granted scope for {unix_user}@{host}", actor.principal.name)));
-    }
-    Ok(())
-}
-
-pub(super) async fn enforce_collector_scope(hub: &Hub, actor: &Actor, host: &str, unix_user: &str, provider_id: &str) -> DResult<()> {
-    if actor.principal.role == contracts::Role::Operator {
-        return Ok(());
-    }
     let grant: Option<(Value,)> =
-        sqlx::query_as("select provider_ids from model_source_grants where principal_name = $1 and host = $2 and unix_user = $3")
+        sqlx::query_as("select evidence_kinds from model_source_grants where principal_name = $1 and host = $2 and unix_user = $3")
             .bind(&actor.principal.name)
             .bind(host)
             .bind(unix_user)
             .fetch_optional(&hub.db)
             .await?;
+    let Some((evidence_json,)) = grant else {
+        return Err(DomainError::Forbidden(format!("collector {} is not granted scope for {unix_user}@{host}", actor.principal.name)));
+    };
+    let allowed_evidence = parse_grant_list(&actor.principal.name, "evidence_kinds", evidence_json)?;
+    enforce_evidence_kinds(&actor.principal.name, &allowed_evidence, required_evidence)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CollectorAuthority {
+    pub(super) can_modify_routing_or_capabilities: bool,
+}
+
+pub(super) async fn enforce_collector_scope(
+    hub: &Hub,
+    actor: &Actor,
+    host: &str,
+    unix_user: &str,
+    provider_id: &str,
+    required_evidence: &BTreeSet<EvidenceKind>,
+    claims_routing: bool,
+) -> DResult<CollectorAuthority> {
+    if actor.principal.role == contracts::Role::Operator {
+        return Ok(CollectorAuthority { can_modify_routing_or_capabilities: true });
+    }
+    let grant: Option<(Value, Value, bool)> = sqlx::query_as(
+        "select provider_ids, evidence_kinds, can_claim_operations
+         from model_source_grants
+         where principal_name = $1 and host = $2 and unix_user = $3",
+    )
+    .bind(&actor.principal.name)
+    .bind(host)
+    .bind(unix_user)
+    .fetch_optional(&hub.db)
+    .await?;
     // If explicit source grants exist for this collector principal, enforce them strictly.
     let has_any_grant: bool = sqlx::query_scalar("select exists(select 1 from model_source_grants where principal_name = $1)")
         .bind(&actor.principal.name)
         .fetch_one(&hub.db)
         .await?;
     if !has_any_grant {
-        return Ok(());
+        return Ok(CollectorAuthority { can_modify_routing_or_capabilities: true });
     }
-    let Some((providers_json,)) = grant else {
+    let Some((providers_json, evidence_json, can_claim_operations)) = grant else {
         return Err(DomainError::Forbidden(format!("collector {} is not granted scope for {unix_user}@{host}", actor.principal.name)));
     };
-    let allowed: Vec<String> = serde_json::from_value(providers_json).unwrap_or_default();
-    if !allowed.is_empty() && !allowed.iter().any(|p| p == provider_id || p == "*") {
+    let allowed = parse_grant_list(&actor.principal.name, "provider_ids", providers_json)?;
+    if !is_unrestricted_grant(&allowed) && (provider_id == "*" || !allowed.iter().any(|p| p == provider_id)) {
         return Err(DomainError::Forbidden(format!("collector {} is not granted provider {provider_id}", actor.principal.name)));
     }
-    Ok(())
+    let allowed_evidence = parse_grant_list(&actor.principal.name, "evidence_kinds", evidence_json)?;
+    let evidence_restricted = !is_unrestricted_grant(&allowed_evidence);
+    enforce_evidence_kinds(&actor.principal.name, &allowed_evidence, required_evidence)?;
+    let can_modify_routing_or_capabilities = !evidence_restricted || can_claim_operations;
+    if claims_routing && !can_modify_routing_or_capabilities {
+        return Err(DomainError::Forbidden(format!(
+            "collector {} is not granted routing or capability claims for {provider_id}",
+            actor.principal.name
+        )));
+    }
+    Ok(CollectorAuthority { can_modify_routing_or_capabilities })
 }
 
 // ── Read Models & Pool / Forecast Computations ──────────────────────────────
@@ -9932,7 +10154,17 @@ pub async fn get_operation(hub: &Hub, actor: &Actor, op_id: Uuid) -> DResult<Pro
                             where g.principal_name = $4 and g.can_claim_operations
                               and (o.target_host = g.host or (o.target_host is null and o.claimed_by = $3))
                               and (o.target_user = g.unix_user or (o.target_user is null and o.claimed_by = $3))
-                              and (g.provider_ids = '[]'::jsonb or g.provider_ids ? '*' or g.provider_ids ? o.provider_id)
+                              and case
+                                  when jsonb_typeof(g.provider_ids) <> 'array' then false
+                                  when exists (
+                                      select 1 from jsonb_array_elements(g.provider_ids) elem where jsonb_typeof(elem) <> 'string'
+                                  ) then false
+                                  else (
+                                      g.provider_ids = '[]'::jsonb
+                                      or g.provider_ids = '[\"*\"]'::jsonb
+                                      or (o.provider_id <> '*' and g.provider_ids ? o.provider_id)
+                                  )
+                              end
                         )
                         or (o.claimed_by = $3 and not exists (
                             select 1 from model_source_grants g where g.principal_name = $4
@@ -9958,7 +10190,12 @@ pub async fn get_operation(hub: &Hub, actor: &Actor, op_id: Uuid) -> DResult<Pro
 /// the provider (or mismatched against the claiming worker's `router_id`) are never claimed (A134).
 pub async fn claim_operations(hub: &Hub, actor: &Actor, input: ClaimOperationsIn) -> DResult<Vec<ProviderOperation>> {
     actor.require(OPERATOR_OR_COLLECTOR)?;
-    let effective_providers = enforce_collector_claim_scope(hub, actor, &input.host, &input.unix_user, &input.provider_ids).await?;
+    let claim_scope = enforce_collector_claim_scope(hub, actor, &input.host, &input.unix_user, &input.provider_ids).await?;
+    let (unrestricted_providers, effective_providers) = match claim_scope {
+        ClaimProviderScope::Unrestricted => (true, Vec::new()),
+        ClaimProviderScope::Only(providers) if providers.is_empty() => return Ok(Vec::new()),
+        ClaimProviderScope::Only(providers) => (false, providers),
+    };
     let limit = input.limit.clamp(1, 50) as i64;
     let rows: Vec<Value> = sqlx::query_scalar(
         "with picked as (
@@ -9975,7 +10212,7 @@ pub async fn claim_operations(hub: &Hub, actor: &Actor, input: ClaimOperationsIn
               )
               and (o.target_host is null or o.target_host = $1)
               and (o.target_user is null or o.target_user = $2)
-              and (cardinality($3::text[]) = 0 or o.provider_id = any($3))
+              and ($7 or o.provider_id = any($3))
               and (
                   (
                       $6::text is null
@@ -10032,9 +10269,15 @@ pub async fn claim_operations(hub: &Hub, actor: &Actor, input: ClaimOperationsIn
     .bind(limit)
     .bind(actor.name())
     .bind(&input.router_id)
+    .bind(unrestricted_providers)
     .fetch_all(&hub.db)
     .await?;
     crate::decode(rows)
+}
+
+enum ClaimProviderScope {
+    Unrestricted,
+    Only(Vec<String>),
 }
 
 async fn enforce_collector_claim_scope(
@@ -10043,16 +10286,23 @@ async fn enforce_collector_claim_scope(
     host: &str,
     unix_user: &str,
     requested_providers: &[String],
-) -> DResult<Vec<String>> {
+) -> DResult<ClaimProviderScope> {
+    let requested_scope = || {
+        if requested_providers.is_empty() {
+            ClaimProviderScope::Unrestricted
+        } else {
+            ClaimProviderScope::Only(requested_providers.to_vec())
+        }
+    };
     if actor.principal.role == contracts::Role::Operator {
-        return Ok(requested_providers.to_vec());
+        return Ok(requested_scope());
     }
     let has_any_grant: bool = sqlx::query_scalar("select exists(select 1 from model_source_grants where principal_name = $1)")
         .bind(&actor.principal.name)
         .fetch_one(&hub.db)
         .await?;
     if !has_any_grant {
-        return Ok(requested_providers.to_vec());
+        return Ok(requested_scope());
     }
     let grant: Option<(Value, bool)> = sqlx::query_as(
         "select provider_ids, can_claim_operations from model_source_grants
@@ -10072,19 +10322,20 @@ async fn enforce_collector_claim_scope(
             actor.principal.name
         )));
     }
-    let allowed: Vec<String> = serde_json::from_value(providers_json).unwrap_or_default();
-    if allowed.is_empty() || allowed.iter().any(|p| p == "*") {
-        return Ok(requested_providers.to_vec());
+    let allowed = parse_grant_list(&actor.principal.name, "provider_ids", providers_json)?;
+    if is_unrestricted_grant(&allowed) {
+        return Ok(requested_scope());
     }
+    let concrete: Vec<String> = allowed.into_iter().filter(|p| p != "*").collect();
     if requested_providers.is_empty() {
-        return Ok(allowed);
+        return Ok(ClaimProviderScope::Only(concrete));
     }
     for req in requested_providers {
-        if !allowed.iter().any(|a| a == req) {
+        if !concrete.iter().any(|a| a == req) {
             return Err(DomainError::Forbidden(format!("collector {} is not granted provider {req}", actor.principal.name)));
         }
     }
-    Ok(requested_providers.to_vec())
+    Ok(ClaimProviderScope::Only(requested_providers.to_vec()))
 }
 
 fn is_config_mutation_kind(command_kind: &str) -> bool {
