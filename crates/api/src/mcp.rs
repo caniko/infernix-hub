@@ -1052,7 +1052,7 @@ fn provider_quota_tool(hub: HubClient) -> ToolRoute<()> {
             "Quota windows, pool capacity, past windows, and drain forecasts for one model provider.",
             schema(
                 json!({
-                    "provider_id": {"type": "string", "description": "Model provider id (e.g. claude, antigravity, opencode)."},
+                    "provider_id": {"type": "string", "description": "Model provider id (e.g. claude, antigravity, openai, opencode-go)."},
                     "account_id": {"type": "string", "description": "Optional account id to drill down into."},
                     "range_hours": {"type": "integer", "description": "Optional lookback range in hours (default 48)."}
                 }),

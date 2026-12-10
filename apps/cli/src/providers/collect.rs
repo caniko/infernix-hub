@@ -22,8 +22,12 @@ use reqwest::{Client, Method, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const PROVIDERS: [(&str, &str, &str); 3] =
-    [("claude", "Claude", "claude-code"), ("antigravity", "Antigravity", "google"), ("opencode", "OpenCode", "openai")];
+const PROVIDERS: [(&str, &str, &str); 4] = [
+    ("claude", "Claude", "claude-code"),
+    ("antigravity", "Antigravity", "google"),
+    ("openai", "OpenAI", "openai"),
+    ("opencode-go", "OpenCode Go", "opencode-go"),
+];
 const REFRESH: ProviderCapability = ProviderCapability::RefreshQuota;
 const OVERRIDE: ProviderCapability = ProviderCapability::SetPoolOverride;
 const MAX_INPUT: u64 = 2 * 1024 * 1024;
@@ -365,17 +369,22 @@ impl Collector {
                 }
                 Vec::new()
             }
-            "opencode" => {
+            "opencode-go" => {
+                let data = env::var_os("XDG_DATA_HOME").map_or_else(|| self.home.join(".local/share"), PathBuf::from);
+                let code = self.credential_json(&data.join("opencode/auth.json"));
+                let Some(key) = str_field(&code["opencode-go"]["key"]) else { return Vec::new() };
+                let mut a = self.local_account(provider, "go", "OpenCode Go");
+                a.lane = Some("opencode-go".into());
+                a.lane_observed = true;
+                record(&mut a, probe_opencode_go_usage(&self.http, key).await);
+                vec![a]
+            }
+            "openai" => {
                 let data = env::var_os("XDG_DATA_HOME").map_or_else(|| self.home.join(".local/share"), PathBuf::from);
                 let code = self.credential_json(&data.join("opencode/auth.json"));
                 let codex_dir = env::var_os("CODEX_HOME").map_or_else(|| self.home.join(".codex"), PathBuf::from);
                 let codex = self.credential_json(&codex_dir.join("auth.json"));
                 let mut accounts = Vec::new();
-                if let Some(key) = str_field(&code["opencode-go"]["key"]) {
-                    let mut a = self.local_account(provider, "go", "OpenCode Go");
-                    record(&mut a, probe_opencode_go_usage(&self.http, key).await);
-                    accounts.push(a);
-                }
                 let identities = [
                     (
                         "openai",
@@ -388,6 +397,8 @@ impl Collector {
                 for (source, label, token, id) in identities {
                     let Some(token) = token else { continue };
                     let mut a = self.local_account(provider, source, label);
+                    a.lane = Some("codex".into());
+                    a.lane_observed = true;
                     let result = probe_chatgpt_wham_usage(&self.http, token, id).await.map(|(plan, windows, grant)| {
                         a.plan = plan;
                         a.reset_grant = grant;
@@ -404,7 +415,7 @@ impl Collector {
     }
 
     async fn batch(&self, provider: &str, label: &str, service: &str, proxy: &ProxyInventory) -> Option<ObservationBatch> {
-        if matches!(provider, "antigravity" | "opencode") && (proxy.hub_sync_configured || proxy.unavailable) {
+        if matches!(provider, "antigravity" | "openai" | "opencode-go") && (proxy.hub_sync_configured || proxy.unavailable) {
             return None;
         }
         let now = Utc::now();
@@ -412,7 +423,7 @@ impl Collector {
         let proxy_accounts = self.proxy_accounts(provider, &proxy.credentials, now);
         // A reachable proxy inventory already represents the pooled accounts;
         // the catalogue and local files can describe the same accounts under other IDs.
-        let proxy_owns_accounts = matches!(provider, "antigravity" | "opencode") && !proxy_accounts.is_empty();
+        let proxy_owns_accounts = matches!(provider, "antigravity" | "openai" | "opencode-go") && !proxy_accounts.is_empty();
         let mut accounts = BTreeMap::new();
         if !proxy_owns_accounts && let Some(entry) = self.catalog.services.get(service) {
             for (id, entry) in &entry.accounts {
@@ -518,16 +529,8 @@ impl Collector {
         if let Some(raw_id) = str_field(&row["id"]).or_else(|| str_field(&row["name"])) {
             let raw_prov = str_field(&row["provider"]).or_else(|| str_field(&row["type"]));
             let raw_lane = str_field(&row["lane"]);
-            // R57.4: synthesize ONLY the actual native proxy `Account::hub_id()` short alias
-            // (`Lane::family():<id>`, where Codex/OpenCode-Go use `"opencode"`, never `"codex"`),
-            // matching `Pool::find` and `SpillwayProxyProvider::row_native_short_alias_prefix`.
-            let lane_to_family = |name: &str| match name {
-                "claude" | "anthropic" => Some("claude"),
-                "antigravity" | "google" | "gemini" => Some("antigravity"),
-                "opencode" | "opencode-go" | "go" | "codex" | "openai" | "openai_compat" => Some("opencode"),
-                _ => None,
-            };
-            if let Some(prefix) = raw_lane.and_then(lane_to_family).or_else(|| raw_prov.and_then(lane_to_family)) {
+            // Only synthesize the native alias accepted by Pool::find.
+            if let Some(prefix) = raw_lane.and_then(lane_provider_family).or_else(|| raw_prov.and_then(lane_provider_family)) {
                 out.push(format!("{prefix}:{raw_id}"));
                 if str_field(&row["hub_id"]).is_none() {
                     out.push(format!("{prefix}:{}:{}:{raw_id}", self.host, self.user));
@@ -897,9 +900,6 @@ impl Collector {
         {
             return Err(failed("Account lane does not belong to provider"));
         }
-        if provider == "opencode" && effective_lane.is_none() {
-            return Err(failed("Account lane could not be determined"));
-        }
         Ok((index, effective_lane))
     }
 
@@ -913,7 +913,7 @@ impl Collector {
             return Err(failed("Operation targets a different session"));
         }
         let proxy = self.proxy_inventory().await.map_err(|_| failed("Could not read local proxy inventory"))?;
-        if matches!(provider, "antigravity" | "opencode") && proxy.hub_sync_configured {
+        if matches!(provider, "antigravity" | "openai" | "opencode-go") && proxy.hub_sync_configured {
             return Err(failed("Provider operations are owned by the native proxy"));
         }
         match &op.command {
@@ -959,7 +959,7 @@ impl Collector {
                 self.proxy_request(
                     Method::PUT,
                     "routing/preferred-auth",
-                    Some(json!({"provider": effective_lane.as_deref().unwrap_or(provider), "auth_index": index})),
+                    Some(json!({"provider": effective_lane.as_deref().or_else(|| canonical_routing_lane(provider)).unwrap_or(provider), "auth_index": index})),
                 )
                 .await
                 .map_err(|_| ambiguous)?;
@@ -1016,9 +1016,7 @@ struct CliAccountLaneAgg {
 impl CliAccountLaneAgg {
     fn observe(&mut self, provider: &str, row: &Value) -> Result<(), &'static str> {
         let (row_lane, _) = proxy_row_lane(provider, row)?;
-        if let Some(declared) = proxy_family(provider, row)
-            && !declared.eq_ignore_ascii_case("opencode")
-        {
+        if let Some(declared) = proxy_family(provider, row) {
             self.declared_child_lanes.insert(canonical_cli_lane(declared));
         }
         if row.get("lane").is_some_and(Value::is_null) {
@@ -1063,12 +1061,7 @@ fn canonical_cli_lane(name: &str) -> String {
 }
 
 fn cli_lane_belongs_to_provider(provider: &str, lane: &str) -> bool {
-    match provider {
-        "claude" => lane == "claude",
-        "antigravity" => lane == "antigravity",
-        "opencode" => matches!(lane, "opencode-go" | "codex"),
-        _ => false,
-    }
+    lane_belongs_to_provider(provider, lane)
 }
 
 fn proxy_row_lane(provider: &str, row: &Value) -> Result<(Option<String>, bool), &'static str> {
@@ -1084,29 +1077,20 @@ fn proxy_row_lane(provider: &str, row: &Value) -> Result<(Option<String>, bool),
             return Err("Account lane does not belong to provider");
         }
         if let Some(declared) = proxy_family(provider, row)
-            && !declared.eq_ignore_ascii_case("opencode")
             && canonical_cli_lane(declared) != lane
         {
             return Err("Account lane contradicts declared provider");
         }
         return Ok((Some(lane), true));
     }
-    // R44.8: an umbrella `"opencode"` declaration without an explicit `"lane"` does not
-    // distinguish Codex from Go; mirror Spillway and leave its lane unknown instead of guessing.
-    let declared = proxy_family(provider, row);
-    let lane = declared.filter(|d| !d.eq_ignore_ascii_case("opencode")).map(canonical_cli_lane);
+    let lane = proxy_family(provider, row).map(canonical_cli_lane);
     let observed = lane.is_some();
     Ok((lane, observed))
 }
 
 fn proxy_family<'a>(provider: &str, row: &'a Value) -> Option<&'a str> {
     let family = str_field(&row["provider"]).or_else(|| str_field(&row["type"]))?;
-    match (provider, family) {
-        ("claude", "claude") | ("antigravity", "antigravity") | ("opencode", "opencode" | "opencode-go" | "openai" | "codex") => {
-            Some(family)
-        }
-        _ => None,
-    }
+    (lane_provider_family(family) == Some(provider)).then_some(family)
 }
 
 fn record(account: &mut ModelAccount, result: Result<Vec<QuotaWindow>, String>) {
@@ -1149,10 +1133,10 @@ mod tests {
         });
         let native = ProxyInventory::from_response(json!({"credentials":credentials,"hub_sync_configured":true})).unwrap();
         assert!(collector.batch("antigravity", "Antigravity", "google", &native).await.is_none());
-        assert!(collector.batch("opencode", "OpenCode", "openai", &native).await.is_none());
+        assert!(collector.batch("openai", "OpenAI", "openai", &native).await.is_none());
         let unavailable = ProxyInventory { unavailable: true, ..ProxyInventory::default() };
         assert!(collector.batch("antigravity", "Antigravity", "google", &unavailable).await.is_none());
-        assert!(collector.batch("opencode", "OpenCode", "openai", &unavailable).await.is_none());
+        assert!(collector.batch("openai", "OpenAI", "openai", &unavailable).await.is_none());
         let external = ProxyInventory::from_response(json!({"credentials":credentials})).unwrap();
         let accounts = collector.batch("antigravity", "Antigravity", "google", &external).await.unwrap().accounts;
         assert_eq!(accounts.len(), 6);
@@ -1215,24 +1199,23 @@ mod tests {
             json!({"id": "c1", "auth_index": "idx-1", "provider": "codex", "lane": null}),
             json!({"id": "c2", "auth_index": "idx-2", "provider": "codex"}),
         ];
-        let accounts = collector.proxy_accounts("opencode", &rows, Utc::now());
+        let accounts = collector.proxy_accounts("openai", &rows, Utc::now());
         assert_eq!(accounts.len(), 2);
         assert_eq!(accounts[0].lane, None, "A310: explicit lane:null must not fall back to provider inference");
         assert!(accounts[0].lane_observed, "A310: explicit lane:null must set lane_observed=true");
         assert_eq!(accounts[1].lane.as_deref(), Some("codex"));
         assert!(accounts[1].lane_observed);
-        // A314: multi-lane override dispatch must use the same lane resolution and reject when no
-        // target lane is established on an explicit-null row.
-        let err = collector.resolve_pool_override_target("opencode", &rows, &accounts[0].id, None);
-        assert!(err.is_err(), "A314: unscoped opencode override on explicit lane:null row must reject, got {err:?}");
-        let ok = collector.resolve_pool_override_target("opencode", &rows, &accounts[1].id, None).unwrap();
+        // Explicit null stays unobserved by the router; dispatch can use the single family lane.
+        let laneless = collector.resolve_pool_override_target("openai", &rows, &accounts[0].id, None).unwrap();
+        assert_eq!(laneless, ("idx-1".into(), None));
+        let ok = collector.resolve_pool_override_target("openai", &rows, &accounts[1].id, None).unwrap();
         assert_eq!(ok, ("idx-2".into(), Some("codex".into())));
 
         // R43.9: foreign/contradictory lane `{provider:"codex", lane:"claude"}` must be rejected
         // before dispatch and omitted from collection.
         let foreign_rows = vec![json!({"id": "bad", "auth_index": "idx-bad", "provider": "codex", "lane": "claude"})];
-        assert!(collector.proxy_accounts("opencode", &foreign_rows, Utc::now()).is_empty());
-        let foreign_err = collector.resolve_pool_override_target("opencode", &foreign_rows, "opencode:host-a:operator:bad", None);
+        assert!(collector.proxy_accounts("openai", &foreign_rows, Utc::now()).is_empty());
+        let foreign_err = collector.resolve_pool_override_target("openai", &foreign_rows, "openai:host-a:operator:bad", None);
         assert!(foreign_err.is_err(), "R43.9: foreign lane row must reject before PUT");
 
         // R43.10: duplicate rows with the same Hub ID and differing `auth_index` values must be
@@ -1241,8 +1224,8 @@ mod tests {
             json!({"id": "dup", "auth_index": "idx-a", "provider": "codex"}),
             json!({"id": "dup", "auth_index": "idx-b", "provider": "codex"}),
         ];
-        assert!(collector.proxy_accounts("opencode", &dup_rows, Utc::now()).is_empty());
-        let dup_err = collector.resolve_pool_override_target("opencode", &dup_rows, "opencode:host-a:operator:dup", None);
+        assert!(collector.proxy_accounts("openai", &dup_rows, Utc::now()).is_empty());
+        let dup_err = collector.resolve_pool_override_target("openai", &dup_rows, "openai:host-a:operator:dup", None);
         assert!(dup_err.is_err(), "R43.10: duplicate Hub ID with different auth_index must reject as ambiguous");
 
         // R44.6: distinct IDs A and B sharing one `auth_index` must be rejected by both dispatch
@@ -1251,8 +1234,8 @@ mod tests {
             json!({"id": "acct-a", "auth_index": "idx-shared", "provider": "codex"}),
             json!({"id": "acct-b", "auth_index": "idx-shared", "provider": "codex"}),
         ];
-        assert!(collector.proxy_accounts("opencode", &shared_idx_rows, Utc::now()).is_empty());
-        let shared_err = collector.resolve_pool_override_target("opencode", &shared_idx_rows, "opencode:host-a:operator:acct-b", None);
+        assert!(collector.proxy_accounts("openai", &shared_idx_rows, Utc::now()).is_empty());
+        let shared_err = collector.resolve_pool_override_target("openai", &shared_idx_rows, "openai:host-a:operator:acct-b", None);
         assert!(shared_err.is_err(), "R44.6: shared auth_index across distinct IDs must reject before PUT");
 
         // R44.7: mixed-switchability duplicate rows (same ID, index, lane, one disabled/api-key)
@@ -1262,22 +1245,26 @@ mod tests {
             json!({"id": "mix", "auth_index": "idx-mix", "provider": "codex", "disabled": false}),
         ];
         assert!(
-            collector.proxy_accounts("opencode", &mixed_rows, Utc::now()).is_empty(),
+            collector.proxy_accounts("openai", &mixed_rows, Utc::now()).is_empty(),
             "R44.7: mixed-switchability duplicate must be omitted from collection"
         );
-        assert!(collector.resolve_pool_override_target("opencode", &mixed_rows, "opencode:host-a:operator:mix", None).is_err());
+        assert!(collector.resolve_pool_override_target("openai", &mixed_rows, "openai:host-a:operator:mix", None).is_err());
 
-        // R44.8: lone umbrella `{provider:"opencode", id:"X", auth_index:"i"}` without `lane`
-        // must keep `lane = None` and reject unscoped multi-lane override instead of guessing Go.
-        let umbrella_rows = vec![json!({"id": "u1", "auth_index": "idx-u1", "provider": "opencode"})];
-        let umbrella_accts = collector.proxy_accounts("opencode", &umbrella_rows, Utc::now());
-        assert_eq!(umbrella_accts.len(), 1);
-        assert_eq!(umbrella_accts[0].lane, None, "R44.8: umbrella opencode row without lane must not guess opencode-go");
-        assert!(!umbrella_accts[0].lane_observed);
-        assert!(
-            collector.resolve_pool_override_target("opencode", &umbrella_rows, &umbrella_accts[0].id, None).is_err(),
-            "R44.8: unscoped override on umbrella opencode row must reject"
-        );
+        // Either family routes an unannotated inventory row to its own canonical lane.
+        let rows = vec![
+            json!({"id": "u1", "auth_index": "idx-u1", "provider": "openai"}),
+            json!({"id": "u2", "auth_index": "idx-u2", "provider": "opencode-go"}),
+        ];
+        for (provider, id, index, lane) in [("openai", "u1", "idx-u1", "codex"), ("opencode-go", "u2", "idx-u2", "opencode-go")] {
+            let accounts = collector.proxy_accounts(provider, &rows, Utc::now());
+            assert_eq!(accounts.len(), 1);
+            assert_eq!(accounts[0].id, format!("{provider}:host-a:operator:{id}"));
+            assert_eq!(accounts[0].lane.as_deref(), Some(lane));
+            assert_eq!(
+                collector.resolve_pool_override_target(provider, &rows, &accounts[0].id, None).unwrap(),
+                (index.into(), Some(lane.into()))
+            );
+        }
 
         // R45.1: A(auth_index=K) colliding with B(id=K, auth_index=J) must be rejected because
         // Pool::find resolves account IDs before auth_index; B remains safely switchable via J.
@@ -1285,15 +1272,15 @@ mod tests {
             json!({"id": "acct-a", "auth_index": "key-k", "provider": "codex"}),
             json!({"id": "key-k", "auth_index": "key-j", "provider": "codex"}),
         ];
-        let id_collide_accts = collector.proxy_accounts("opencode", &id_collide_rows, Utc::now());
+        let id_collide_accts = collector.proxy_accounts("openai", &id_collide_rows, Utc::now());
         assert_eq!(id_collide_accts.len(), 1, "R45.1: colliding acct-a must be omitted while B remains");
-        assert_eq!(id_collide_accts[0].id, "opencode:host-a:operator:key-k");
+        assert_eq!(id_collide_accts[0].id, "openai:host-a:operator:key-k");
         assert!(
-            collector.resolve_pool_override_target("opencode", &id_collide_rows, "opencode:host-a:operator:acct-a", None).is_err(),
+            collector.resolve_pool_override_target("openai", &id_collide_rows, "openai:host-a:operator:acct-a", None).is_err(),
             "R45.1: override targeting acct-a whose auth_index equals B's id must reject"
         );
         assert_eq!(
-            collector.resolve_pool_override_target("opencode", &id_collide_rows, "opencode:host-a:operator:key-k", None).unwrap(),
+            collector.resolve_pool_override_target("openai", &id_collide_rows, "openai:host-a:operator:key-k", None).unwrap(),
             ("key-j".into(), Some("codex".into())),
             "R45.1: non-colliding B must remain switchable via key-j"
         );
@@ -1305,26 +1292,26 @@ mod tests {
             json!({"id": "c-bad", "auth_index": "idx-cbad", "provider": "opencode-go", "lane": null}),
         ];
         assert!(
-            collector.proxy_accounts("opencode", &contra_null_rows, Utc::now()).is_empty(),
+            collector.proxy_accounts("openai", &contra_null_rows, Utc::now()).is_empty(),
             "R45.11: contradictory child providers with lane:null must be omitted from collection"
         );
         assert!(
-            collector.resolve_pool_override_target("opencode", &contra_null_rows, "opencode:host-a:operator:c-bad", Some("codex")).is_err(),
+            collector.resolve_pool_override_target("openai", &contra_null_rows, "openai:host-a:operator:c-bad", Some("codex")).is_err(),
             "R45.11: contradictory child providers with lane:null must reject dispatch even with caller lane"
         );
 
-        // R45.12: valid umbrella + child pair (`provider:"opencode"` + `provider:"codex"`, no lane)
+        // R45.12: valid umbrella + child pair (`provider:"openai"` + `provider:"codex"`, no lane)
         // must be accepted by BOTH collection and dispatch with unified lane `"codex"`.
         let umbrella_child_rows = vec![
-            json!({"id": "pair-1", "auth_index": "idx-pair", "provider": "opencode"}),
+            json!({"id": "pair-1", "auth_index": "idx-pair", "provider": "openai"}),
             json!({"id": "pair-1", "auth_index": "idx-pair", "provider": "codex"}),
         ];
-        let pair_accts = collector.proxy_accounts("opencode", &umbrella_child_rows, Utc::now());
+        let pair_accts = collector.proxy_accounts("openai", &umbrella_child_rows, Utc::now());
         assert_eq!(pair_accts.len(), 1, "R45.12: umbrella+child pair must collect as one account");
         assert_eq!(pair_accts[0].lane.as_deref(), Some("codex"), "R45.12: umbrella+child pair must resolve lane=codex");
         assert!(pair_accts[0].lane_observed);
         assert_eq!(
-            collector.resolve_pool_override_target("opencode", &umbrella_child_rows, &pair_accts[0].id, None).unwrap(),
+            collector.resolve_pool_override_target("openai", &umbrella_child_rows, &pair_accts[0].id, None).unwrap(),
             ("idx-pair".into(), Some("codex".into())),
             "R45.12: umbrella+child pair must dispatch cleanly to codex"
         );
@@ -1335,28 +1322,28 @@ mod tests {
             json!({"id": "acct-a", "auth_index": "enr-k", "provider": "codex"}),
             json!({"id": "acct-b", "auth_index": "idx-b", "enrollment": "enr-k", "provider": "codex"}),
         ];
-        let enroll_accts = collector.proxy_accounts("opencode", &enroll_collide_rows, Utc::now());
+        let enroll_accts = collector.proxy_accounts("openai", &enroll_collide_rows, Utc::now());
         assert_eq!(enroll_accts.len(), 1, "R46.1: enrollment-colliding acct-a must be omitted");
-        assert_eq!(enroll_accts[0].id, "opencode:host-a:operator:acct-b");
+        assert_eq!(enroll_accts[0].id, "openai:host-a:operator:acct-b");
         assert!(
-            collector.resolve_pool_override_target("opencode", &enroll_collide_rows, "opencode:host-a:operator:acct-a", None).is_err(),
+            collector.resolve_pool_override_target("openai", &enroll_collide_rows, "openai:host-a:operator:acct-a", None).is_err(),
             "R46.1: override targeting acct-a whose auth_index equals B's enrollment must reject"
         );
         assert!(
-            collector.resolve_refresh_indices("opencode", &enroll_collide_rows, Some("opencode:host-a:operator:acct-a")).is_err(),
+            collector.resolve_refresh_indices("openai", &enroll_collide_rows, Some("openai:host-a:operator:acct-a")).is_err(),
             "R46.2: targeted refresh of colliding acct-a must reject before POST"
         );
         assert_eq!(
-            collector.resolve_refresh_indices("opencode", &enroll_collide_rows, None).unwrap(),
+            collector.resolve_refresh_indices("openai", &enroll_collide_rows, None).unwrap(),
             vec!["idx-b".to_owned()],
             "R46.2: bulk refresh must probe only non-colliding acct-b once"
         );
         assert!(
-            collector.resolve_refresh_indices("opencode", &id_collide_rows, Some("opencode:host-a:operator:acct-a")).is_err(),
+            collector.resolve_refresh_indices("openai", &id_collide_rows, Some("openai:host-a:operator:acct-a")).is_err(),
             "R46.2: targeted refresh of ID-colliding acct-a must reject before POST"
         );
         assert_eq!(
-            collector.resolve_refresh_indices("opencode", &id_collide_rows, None).unwrap(),
+            collector.resolve_refresh_indices("openai", &id_collide_rows, None).unwrap(),
             vec!["key-j".to_owned()],
             "R46.2: bulk refresh with ID collision must not probe B twice"
         );
@@ -1364,15 +1351,15 @@ mod tests {
         // R46.8: umbrella row omitting `preferred` + child row with `preferred: false` must
         // yield `is_preferred: false, is_preferred_observed: true` in BOTH row orders.
         let pref_order_1 = vec![
-            json!({"id": "p8", "auth_index": "idx-p8", "provider": "opencode"}),
+            json!({"id": "p8", "auth_index": "idx-p8", "provider": "openai"}),
             json!({"id": "p8", "auth_index": "idx-p8", "provider": "codex", "preferred": false}),
         ];
         let pref_order_2 = vec![
             json!({"id": "p8", "auth_index": "idx-p8", "provider": "codex", "preferred": false}),
-            json!({"id": "p8", "auth_index": "idx-p8", "provider": "opencode"}),
+            json!({"id": "p8", "auth_index": "idx-p8", "provider": "openai"}),
         ];
         for rows in [&pref_order_1, &pref_order_2] {
-            let accts = collector.proxy_accounts("opencode", rows, Utc::now());
+            let accts = collector.proxy_accounts("openai", rows, Utc::now());
             assert_eq!(accts.len(), 1);
             assert!(
                 !accts[0].is_preferred && accts[0].is_preferred_observed,
@@ -1391,7 +1378,7 @@ mod tests {
         // R52.7: compatible duplicate proxy rows merge windows, status, scope_model, and
         // tier_multiplier deterministically regardless of row order!
         let r52_row_a = json!({
-            "id": "m52", "auth_index": "idx-m52", "provider": "opencode", "tier_multiplier": 5.0,
+            "id": "m52", "auth_index": "idx-m52", "provider": "openai", "tier_multiplier": 5.0,
             "windows": [
                 {"key": "weekly", "label": "Weekly", "used_percent": 30.0, "duration_seconds": 604800, "status": "allowed"},
                 {"key": "model_cap", "label": "Model A", "used_percent": 10.0, "scoped": true, "scope_model": "model-a"}
@@ -1405,8 +1392,8 @@ mod tests {
                 {"key": "model_cap", "label": "Model B", "used_percent": 40.0, "scoped": true, "scope_model": "model-b"}
             ]
         });
-        let merged_1 = collector.proxy_accounts("opencode", &[r52_row_a.clone(), r52_row_b.clone()], Utc::now());
-        let merged_2 = collector.proxy_accounts("opencode", &[r52_row_b, r52_row_a], Utc::now());
+        let merged_1 = collector.proxy_accounts("openai", &[r52_row_a.clone(), r52_row_b.clone()], Utc::now());
+        let merged_2 = collector.proxy_accounts("openai", &[r52_row_b, r52_row_a], Utc::now());
         assert_eq!(merged_1.len(), 1);
         assert_eq!(merged_1, merged_2, "R52.7: CLI proxy_accounts merge must be strictly order-independent");
         let win_keys: Vec<(&str, Option<&str>, QuotaStatus)> =
@@ -1440,8 +1427,8 @@ mod tests {
             "last_error": {"kind": "other", "source": "inference", "message": "oops", "occurred_at": now, "consecutive_count": 1, "backoff_until": future_backoff},
             "windows": []
         });
-        let m53_1 = collector.proxy_accounts("opencode", &[r53_row_a.clone(), r53_row_b.clone()], now);
-        let m53_2 = collector.proxy_accounts("opencode", &[r53_row_b, r53_row_a], now);
+        let m53_1 = collector.proxy_accounts("openai", &[r53_row_a.clone(), r53_row_b.clone()], now);
+        let m53_2 = collector.proxy_accounts("openai", &[r53_row_b, r53_row_a], now);
         assert_eq!(m53_1, m53_2, "R53.9: duplicate errors and explicit labels must merge identically in both row orders");
         assert_eq!(m53_1[0].status, AccountStatus::Error, "R53.9: error with future backoff_until must win and block routing");
         assert_eq!(m53_1[0].display_name, "Local proxy account", "R53.9: explicit label must not be treated as fallback default");
@@ -1457,7 +1444,7 @@ mod tests {
                 {"key": "weekly", "label": " \t", "used_percent": 30.0, "scoped": true}
             ]
         });
-        let m55_8 = collector.proxy_accounts("opencode", &[r55_8_row], now);
+        let m55_8 = collector.proxy_accounts("openai", &[r55_8_row], now);
         let s55_8: Vec<(Option<&str>, &str)> = m55_8[0].windows.iter().map(|w| (w.scope_model.as_deref(), w.label.as_str())).collect();
         assert!(
             s55_8.contains(&(Some("\u{00a0}model-a"), "\u{00a0}Model A")) && s55_8.contains(&(Some("model-a"), "Model A")),
@@ -1469,18 +1456,18 @@ mod tests {
         assert_eq!(quota_window_scope_key(blank_cli), "", "R56.6: CLI collector must preserve empty scope key");
 
         // R57.4: CLI collector must match Spillway/Pool::find on native short aliases — `codex:x`
-        // does NOT collide with Codex row `x` (whose native alias is `opencode:x`), so `cx-short`
-        // is accepted while `cx-collide` (`opencode:x`) is rejected as ambiguous!
+        // does NOT collide with Codex row `x` (whose native alias is `openai:x`), so `cx-short`
+        // is accepted while `cx-collide` (`openai:x`) is rejected as ambiguous!
         let r57_4_rows = vec![
             json!({"id": "cx-short", "auth_index": "codex:x", "provider": "codex", "windows": []}),
-            json!({"id": "cx-collide", "auth_index": "opencode:x", "provider": "codex", "windows": []}),
-            json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:host-a:operator:x", "provider": "codex", "windows": []}),
+            json!({"id": "cx-collide", "auth_index": "openai:x", "provider": "codex", "windows": []}),
+            json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:host-a:operator:x", "provider": "codex", "windows": []}),
         ];
-        let m57_4 = collector.proxy_accounts("opencode", &r57_4_rows, now);
+        let m57_4 = collector.proxy_accounts("openai", &r57_4_rows, now);
         let ids57_4: Vec<&str> = m57_4.iter().map(|a| a.source_account_id.as_str()).collect();
         assert!(
             ids57_4.contains(&"host-a:operator:cx-short") && !ids57_4.contains(&"host-a:operator:cx-collide"),
-            "R57.4: CLI collector must accept cx-short (codex:x) and reject cx-collide (opencode:x), got {:?}",
+            "R57.4: CLI collector must accept cx-short (codex:x) and reject cx-collide (openai:x), got {:?}",
             ids57_4
         );
 

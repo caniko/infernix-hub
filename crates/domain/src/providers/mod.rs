@@ -1465,24 +1465,27 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                     .await?;
             }
 
-            if !acct.windows.is_empty() {
-                let mut max_incoming_observed_at: Option<DateTime<Utc>> = None;
-                let mut incoming_keys: Vec<String> = Vec::with_capacity(acct.windows.len());
-                let mut incoming_scopes: Vec<String> = Vec::with_capacity(acct.windows.len());
-                for win in &acct.windows {
-                    let obs_at = win.observed_at.unwrap_or(batch.collected_at);
-                    if max_incoming_observed_at.is_none_or(|prev| obs_at > prev) {
-                        max_incoming_observed_at = Some(obs_at);
-                    }
-                    if insert_quota_sample(&mut tx, provider_id, &acct.id, win, obs_at).await? {
-                        samples_inserted += 1;
-                    }
-                    incoming_keys.push(win.window_key.clone());
-                    incoming_scopes.push(quota_window_scope_key(win));
+            // Only a healthy proxy snapshot can say that an omitted bucket is disabled.
+            let reconcile_windows = source_publisher == Some("fleetix-agent-proxy")
+                && acct.last_error.is_none()
+                && acct.status != AccountStatus::Error
+                && acct.status_message.as_deref() != Some("quota probe failed")
+                && !acct.windows.iter().any(|win| win.observation_state == QuotaObservationState::ProbeFailed);
+            let mut cutoff = if reconcile_windows { acct.last_observed_at } else { None };
+            for win in &acct.windows {
+                let obs_at = win.observed_at.unwrap_or(batch.collected_at);
+                if reconcile_windows {
+                    cutoff = Some(cutoff.map_or(obs_at, |prev| prev.max(obs_at)));
                 }
-                if let Some(max_obs) = max_incoming_observed_at {
-                    sqlx::query(
-                        "delete from model_quota_latest m
+                if insert_quota_sample(&mut tx, provider_id, &acct.id, win, obs_at).await? {
+                    samples_inserted += 1;
+                }
+            }
+            if let Some(cutoff) = cutoff {
+                let incoming_keys: Vec<_> = acct.windows.iter().map(|win| win.window_key.as_str()).collect();
+                let incoming_scopes: Vec<_> = acct.windows.iter().map(quota_window_scope_key).collect();
+                sqlx::query(
+                    "delete from model_quota_latest m
                      where m.provider_id = $1
                        and m.account_id = $2
                        and m.observed_at <= $3
@@ -1492,15 +1495,14 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                            where incoming.window_key = m.window_key
                              and incoming.scope_model_key = m.scope_model_key
                        )",
-                    )
-                    .bind(provider_id)
-                    .bind(&acct.id)
-                    .bind(max_obs)
-                    .bind(&incoming_keys)
-                    .bind(&incoming_scopes)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                )
+                .bind(provider_id)
+                .bind(&acct.id)
+                .bind(cutoff)
+                .bind(&incoming_keys)
+                .bind(&incoming_scopes)
+                .execute(&mut *tx)
+                .await?;
             }
             if let Some(grant) = &acct.reset_grant {
                 candidate_reset_grants.push((acct.id.as_str(), acct.source_account_id.as_str(), grant));
@@ -1779,68 +1781,79 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                  delete from model_accounts
                  where provider_id = $1
                    and id <> all($6)
-                   and not (id = provider_id || ':' || source_account_id and source_account_id = any($8))
-                   and not (
-                       id = provider_id || ':' || source_account_id
-                       and exists (
-                           select 1 from model_accounts other
-                           where other.provider_id = model_accounts.provider_id
-                             and other.source_account_id = model_accounts.source_account_id
-                             and other.id <> model_accounts.id
-                             and other.publisher_host is not null
-                             and (other.publisher_host, other.publisher_user, coalesce(other.source_publisher, ''))
-                                 <> ($2, $3, $4)
-                       )
-                   )
                    and (
-                       (publisher_host = $2 and publisher_user = $3
-                        and source_publisher = $4 and observation_batch_at <= $5)
-                       or ($4 = 'fleetix-agent-proxy'
-                           and host = $2 and unix_user = $3
-                           and (source_publisher is null or observation_batch_at is null)
-                           and (observation_batch_at is null or observation_batch_at <= $5)
-                           and (source_account_id like 'proxy:%' or source_account_id like 'local-%'))
-                       or (publisher_host is null and publisher_user is null
-                           and (observation_batch_at is null or observation_batch_at <= $5)
-                           and exists (
-                               select 1 from provider_account_prunes p
-                               where p.provider_id = model_accounts.provider_id
-                                 and p.account_id = model_accounts.id
-                                 and (p.source_account_id = '' or p.source_account_id = model_accounts.source_account_id)
-                                 and p.publisher_host = $2
-                                 and p.publisher_user = $3
-                                 and p.source_publisher = $4
-                           ))
-                       or (publisher_host is null and publisher_user is null
-                           and source_publisher = 'spillway-proxy'
-                           and id = provider_id || ':' || source_account_id
-                           and source_account_id <> all($8)
-                           and (observation_batch_at is null or observation_batch_at <= $5)
+                       ($4 = 'fleetix-agent-proxy'
+                        and provider_id in ('antigravity', 'openai', 'opencode-go')
+                        and cardinality($6) > 0
+                        and (source_publisher is null or source_publisher = 'fleetix-cli-collector')
+                        and (observation_batch_at is null or observation_batch_at <= $5)
+                        and (last_observed_at is null or last_observed_at <= $5)
+                        and case when id = provider_id || ':' || source_account_id and lane is null then
+                            (host is null or host = $2)
+                            and (unix_user is null or unix_user = $3)
+                            and (publisher_host is null or (publisher_host = $2 and (publisher_user is null or publisher_user = $3)))
+                        else (publisher_host = $2 and publisher_user = $3) or (host = $2 and unix_user = $3)
+                        end)
+                       or (
+                           not (id = provider_id || ':' || source_account_id and source_account_id = any($8))
+                           and not (
+                               id = provider_id || ':' || source_account_id
+                               and exists (
+                                   select 1 from model_accounts other
+                                   where other.provider_id = model_accounts.provider_id
+                                     and other.source_account_id = model_accounts.source_account_id
+                                     and other.id <> model_accounts.id
+                                     and other.publisher_host is not null
+                                     and (other.publisher_host, other.publisher_user, coalesce(other.source_publisher, ''))
+                                         <> ($2, $3, $4)
+                               )
+                           )
                            and (
-                               exists (
-                                   select 1 from model_accounts native
-                                   where native.provider_id = model_accounts.provider_id
-                                     and native.source_account_id = model_accounts.source_account_id
-                                     and native.id <> model_accounts.id
-                                     and native.publisher_host = $2
-                                     and native.publisher_user = $3
-                                     and native.source_publisher = $4
-                               )
-                               or exists (
-                                   select 1 from provider_account_prunes p
-                                   where p.provider_id = model_accounts.provider_id
-                                     and (
-                                         p.source_account_id = model_accounts.source_account_id
-                                         or (
-                                             p.source_account_id = ''
-                                             and p.account_id = $1 || ':' || $2 || ':' || $3 || ':' || model_accounts.source_account_id
-                                         )
-                                     )
-                                     and p.publisher_host = $2
-                                     and p.publisher_user = $3
-                                     and p.source_publisher = $4
-                               )
-                           ))
+                               (publisher_host = $2 and publisher_user = $3
+                                and source_publisher = $4 and observation_batch_at <= $5)
+                               or (publisher_host is null and publisher_user is null
+                                   and (observation_batch_at is null or observation_batch_at <= $5)
+                                   and exists (
+                                       select 1 from provider_account_prunes p
+                                       where p.provider_id = model_accounts.provider_id
+                                         and p.account_id = model_accounts.id
+                                         and (p.source_account_id = '' or p.source_account_id = model_accounts.source_account_id)
+                                         and p.publisher_host = $2
+                                         and p.publisher_user = $3
+                                         and p.source_publisher = $4
+                                   ))
+                               or (publisher_host is null and publisher_user is null
+                                   and source_publisher = 'spillway-proxy'
+                                   and id = provider_id || ':' || source_account_id
+                                   and source_account_id <> all($8)
+                                   and (observation_batch_at is null or observation_batch_at <= $5)
+                                   and (
+                                       exists (
+                                           select 1 from model_accounts native
+                                           where native.provider_id = model_accounts.provider_id
+                                             and native.source_account_id = model_accounts.source_account_id
+                                             and native.id <> model_accounts.id
+                                             and native.publisher_host = $2
+                                             and native.publisher_user = $3
+                                             and native.source_publisher = $4
+                                       )
+                                       or exists (
+                                           select 1 from provider_account_prunes p
+                                           where p.provider_id = model_accounts.provider_id
+                                             and (
+                                                 p.source_account_id = model_accounts.source_account_id
+                                                 or (
+                                                     p.source_account_id = ''
+                                                     and p.account_id = $1 || ':' || $2 || ':' || $3 || ':' || model_accounts.source_account_id
+                                                 )
+                                             )
+                                             and p.publisher_host = $2
+                                             and p.publisher_user = $3
+                                             and p.source_publisher = $4
+                                       )
+                                   ))
+                           )
+                       )
                    )
                  returning id, lane, source_account_id
              ),
@@ -3241,9 +3254,8 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
                         }
                     }
                 } else if incoming_applied.keys().all(|l| lane_belongs_to_provider(&batch.provider_family, l)) {
-                    // A290 + A322: delayed narrow-family poll (e.g. `opencode-go` poll after widening to
-                    // `opencode`): merge ONLY lanes covered by the reporting family without
-                    // touching uncovered lanes or certifying provider-wide `preferences_revision`.
+                    // A290 + A322: a delayed poll can merge only the reporting family's lanes
+                    // without touching uncovered lanes or certifying provider-wide preferences.
                     let covered_lanes: Vec<&str> = canonical_lanes_for_family(&effective_provider_family)
                         .into_iter()
                         .filter(|l| lane_belongs_to_provider(&batch.provider_family, l))
@@ -4302,6 +4314,61 @@ pub async fn get_logs(hub: &Hub, actor: &Actor, provider_id: &str) -> DResult<Ve
     Ok(view.recent_logs)
 }
 
+// Share the chart's scope normalization and newest-write deduplication with both SQL analyses.
+macro_rules! quota_history_sql {
+    () => {
+        r"with normalized as (
+            select id, provider_id, account_id, window_key, kind, label, unit,
+                   nullif(btrim(scope_model, E' \t\n\r\f'), '') as scope_model,
+                   used_percent, remaining_percent, used_amount, limit_amount, resets_at,
+                   window_duration_mins, cadence, status, observation_state, observed_at, recorded_at, stale, error_reason
+            from model_quota_samples
+            where provider_id = $1 and observed_at between $2 and $3
+              and ($4::text is null or account_id = $4)
+              and ($5::text is null or window_key = $5)
+              and ($6::text[] is null or account_id = any($6))
+        ), keyed as (
+            select *, case
+                when left(scope_model, 1) = '~' then '~' || scope_model
+                when scope_model is not null then scope_model
+                when kind = 'model_scoped' and nullif(btrim(label, E' \t\n\r\f'), '') is not null then
+                    '~L:' || btrim(label, E' \t\n\r\f')
+                else ''
+            end as scope_key
+            from normalized
+        ), deduped as (
+            select distinct on (account_id, window_key, scope_key, observed_at) *
+            from keyed
+            order by account_id, window_key, scope_key, observed_at, id desc
+        )"
+    };
+}
+
+// Keep these expressions in sync with sample_percent_used and reset_boundary_crossed.
+macro_rules! quota_used_sql {
+    () => {
+        "case when unit = 'percent' and observation_state in ('measured', 'stale_last_good') then
+             coalesce(
+                 case when abs(used_percent) < 'Infinity'::float8 then greatest(0.0, least(100.0, used_percent)) end,
+                 case when abs(remaining_percent) < 'Infinity'::float8 then greatest(0.0, least(100.0, 100.0 - remaining_percent)) end
+             )
+         end"
+    };
+}
+
+macro_rules! quota_reset_sql {
+    () => {
+        "coalesce(
+             abs(extract(epoch from resets_at - prev_reset)) > 300
+             or (prev_reset is not null and resets_at is null
+                 and (prev_reset <= observed_at or (prev_used > 0.0 and used <= 1.0 and used < prev_used)))
+             or (prev_used >= 10.0 and used + 15.0 < prev_used)
+             or (prev_reset <= observed_at and prev_used > 0.0 and used + 1.0 < prev_used),
+             false
+         )"
+    };
+}
+
 pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: QuotaQuery) -> DResult<ProviderQuotaReport> {
     const HISTORY_LIMIT: usize = 4000;
 
@@ -4317,50 +4384,10 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
     let horizon_hours = query.horizon_hours.unwrap_or(12).clamp(1, 168);
     let since = as_of - Duration::hours(range_hours as i64);
 
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "select to_jsonb(s) from (
-            select distinct on (
-                account_id,
-                window_key,
-                case
-                    when nullif(btrim(coalesce(scope_model, ''), E' \\t\\n\\r\\f'), '') is not null then
-                        case when left(btrim(scope_model, E' \\t\\n\\r\\f'), 1) = '~'
-                             then '~' || btrim(scope_model, E' \\t\\n\\r\\f')
-                             else btrim(scope_model, E' \\t\\n\\r\\f') end
-                    when kind = 'model_scoped' and nullif(btrim(coalesce(label, ''), E' \\t\\n\\r\\f'), '') is not null then
-                        '~L:' || btrim(label, E' \\t\\n\\r\\f')
-                    else ''
-                end,
-                observed_at
-            )
-                   id, provider_id, account_id, window_key,
-                   nullif(btrim(coalesce(scope_model, ''), E' \\t\\n\\r\\f'), '') as scope_model, label, kind, unit,
-                   used_percent, remaining_percent, used_amount, limit_amount,
-                   resets_at, window_duration_mins, cadence, status, observation_state,
-                   observed_at, recorded_at, stale, error_reason
-            from model_quota_samples
-            where provider_id = $1
-              and observed_at between $2 and $3
-              and ($4::text is null or account_id = $4)
-              and ($5::text is null or window_key = $5)
-              and ($6::text[] is null or account_id = any($6))
-            order by account_id,
-                     window_key,
-                     case
-                         when nullif(btrim(coalesce(model_quota_samples.scope_model, ''), E' \\t\\n\\r\\f'), '') is not null then
-                             case when left(btrim(model_quota_samples.scope_model, E' \\t\\n\\r\\f'), 1) = '~'
-                                  then '~' || btrim(model_quota_samples.scope_model, E' \\t\\n\\r\\f')
-                                  else btrim(model_quota_samples.scope_model, E' \\t\\n\\r\\f') end
-                         when model_quota_samples.kind = 'model_scoped' and nullif(btrim(coalesce(model_quota_samples.label, ''), E' \\t\\n\\r\\f'), '') is not null then
-                             '~L:' || btrim(model_quota_samples.label, E' \\t\\n\\r\\f')
-                         else ''
-                     end,
-                     observed_at,
-                     id desc
-         ) s
-         order by s.observed_at desc, s.id desc
-         limit $7",
-    )
+    let rows: Vec<Value> = sqlx::query_scalar(concat!(
+        quota_history_sql!(),
+        " select to_jsonb(s) - 'scope_key' from deduped s order by observed_at desc, id desc limit $7"
+    ))
     .bind(provider_id)
     .bind(since)
     .bind(as_of)
@@ -4399,10 +4426,74 @@ pub async fn quota_report(hub: &Hub, actor: &Actor, provider_id: &str, query: Qu
     if let Some(target_window) = &query.window_key {
         forecasts.retain(|forecast| forecast.window_key == *target_window);
     }
-    let past_windows = compute_past_windows(&samples);
+    let past_windows = quota_past_windows(&hub.db, provider_id, since, as_of, &query, routed.as_deref()).await?;
     let pools = compute_pools(provider_id, &accounts, &forecasts, as_of);
 
     Ok(ProviderQuotaReport { provider: desc, accounts, pools, samples, history_truncated, past_windows, forecasts, as_of })
+}
+
+async fn quota_past_windows(
+    db: &sqlx::PgPool,
+    provider_id: &str,
+    since: DateTime<Utc>,
+    as_of: DateTime<Utc>,
+    query: &QuotaQuery,
+    routed: Option<&[String]>,
+) -> DResult<Vec<PastWindowSummary>> {
+    let rows: Vec<sqlx::types::Json<PastWindowSummary>> = sqlx::query_scalar(concat!(
+        quota_history_sql!(),
+        ", usage as (
+            select account_id, window_key, scope_key, scope_model, label, observed_at, resets_at, ",
+        quota_used_sql!(),
+        " as used from deduped
+        ), paired as (
+            select *, lag(resets_at) over series as prev_reset, lag(used) over series as prev_used
+            from usage where used is not null
+            window series as (partition by account_id, window_key, scope_key order by observed_at)
+        ), segmented as (
+            select *, sum((prev_used is not null and ",
+        quota_reset_sql!(),
+        ")::int) over (
+                partition by account_id, window_key, scope_key order by observed_at
+            ) as segment
+            from paired
+        ), summaries as (
+            select distinct on (account_id, window_key, scope_key, segment)
+                   account_id, window_key, scope_key, segment, scope_model, label,
+                   observed_at as started_at, last_value(observed_at) over frame as last_observed_at,
+                   last_value(resets_at) over frame as last_reset,
+                   max(used) over frame as peak_used_percent,
+                   min(observed_at) filter (where used >= 99.5) over frame as exhausted_at,
+                   count(*) over frame as sample_count
+            from segmented
+            window frame as (
+                partition by account_id, window_key, scope_key, segment order by observed_at
+                rows between unbounded preceding and unbounded following
+            )
+            order by account_id, window_key, scope_key, segment, observed_at
+        ), completed as (
+            select *, lead(started_at) over (partition by account_id, window_key, scope_key order by segment) as next_seen
+            from summaries
+        )
+        select to_jsonb(s) from (
+            select account_id, window_key, scope_model, label, started_at,
+                   coalesce(last_reset, last_observed_at) as ended_at,
+                   peak_used_percent, 100.0 - peak_used_percent as min_remaining_percent, exhausted_at,
+                   coalesce(next_seen + interval '10 minutes' < last_reset, false) as early_replaced,
+                   started_at as first_observed_at, last_observed_at, sample_count
+            from completed where next_seen is not null
+            order by ended_at desc, account_id collate \"C\", window_key collate \"C\", scope_key collate \"C\", segment
+        ) s"
+    ))
+    .bind(provider_id)
+    .bind(since)
+    .bind(as_of)
+    .bind(&query.account_id)
+    .bind(&query.window_key)
+    .bind(routed)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.0).collect())
 }
 
 type ForecastKey = (String, String, String);
@@ -4435,52 +4526,26 @@ async fn quota_forecast_inputs(
         elapsed_seconds: i64,
     }
 
-    let rows = sqlx::query_as::<_, Row>(
-        r"with normalized as (
-            select id, account_id, window_key, kind,
-                   nullif(btrim(coalesce(scope_model, ''), E' \t\n\r\f'), '') as scope_model,
-                   nullif(btrim(label, E' \t\n\r\f'), '') as label,
-                   unit, observation_state, used_percent, remaining_percent, resets_at, observed_at
-            from model_quota_samples
-            where provider_id = $1 and observed_at between $2 and $3
-              and ($4::text is null or account_id = $4)
-              and ($5::text[] is null or account_id = any($5))
-        ), keyed as (
-            select *, case
-                when left(scope_model, 1) = '~' then '~' || scope_model
-                when scope_model is not null then scope_model
-                when kind = 'model_scoped' and label is not null then '~L:' || label
-                else ''
-            end as scope_key
-            from normalized
-        ), deduped as (
-            select distinct on (account_id, window_key, scope_key, observed_at) *
-            from keyed
-            order by account_id, window_key, scope_key, observed_at, id desc
-        ), eligible as (
-            select account_id, window_key, scope_key, scope_model, resets_at, observed_at,
-                   case when unit = 'percent' and observation_state in ('measured', 'stale_last_good') then
-                       coalesce(
-                           case when abs(used_percent) < 'Infinity'::float8 then used_percent end,
-                           case when abs(remaining_percent) < 'Infinity'::float8 then 100.0 - remaining_percent end
-                       )
-                   end as used,
+    let rows = sqlx::query_as::<_, Row>(concat!(
+        quota_history_sql!(),
+        ", usage as (
+            select account_id, window_key, scope_key, scope_model, resets_at, observed_at, ",
+        quota_used_sql!(),
+        " as used,
                    case when abs(remaining_percent) < 'Infinity'::float8 then remaining_percent end as remaining
             from deduped
-        ), clamped as (
-            select account_id, window_key, scope_key, scope_model, resets_at, observed_at,
-                   case when used is not null then greatest(0.0, least(100.0, used)) end as used,
-                   greatest(0.0, least(100.0, coalesce(remaining, 100.0 - used))) as remaining
-            from eligible
         ), paired as (
             -- Keep ineligible rows in the ordering so their neighbors never form a pair.
-            select *, used - lag(used) over series as delta,
-                   trunc(extract(epoch from observed_at - lag(observed_at) over series))::bigint as seconds,
-                   abs(extract(epoch from resets_at - lag(resets_at) over series)) as reset_shift
-            from clamped
+            select *, lag(used) over series as prev_used, lag(resets_at) over series as prev_reset,
+                   trunc(extract(epoch from observed_at - lag(observed_at) over series))::bigint as seconds
+            from usage
             window series as (partition by account_id, window_key, scope_key order by observed_at)
         ), inputs as (
-            select *, delta >= 0 and seconds between 1 and 21600 and coalesce(reset_shift <= 300, true) as counts
+            select account_id, window_key, scope_key, scope_model, resets_at, observed_at, seconds, used - prev_used as delta,
+                   greatest(0.0, least(100.0, coalesce(remaining, 100.0 - used))) as remaining,
+                   used >= prev_used and seconds between 1 and 21600 and not ",
+        quota_reset_sql!(),
+        " as counts
             from paired
             where used is not null
         ), totals as (
@@ -4492,12 +4557,13 @@ async fn quota_forecast_inputs(
         select distinct on (account_id, window_key, scope_key)
                account_id, window_key, scope_key, scope_model, remaining, resets_at, positive_delta, elapsed_seconds
         from totals
-        order by account_id, window_key, scope_key, observed_at desc",
-    )
+        order by account_id, window_key, scope_key, observed_at desc"
+    ))
     .bind(provider_id)
     .bind(since)
     .bind(as_of)
     .bind(account_id)
+    .bind(None::<&str>)
     .bind(routed)
     .fetch_all(db)
     .await?;
@@ -4949,15 +5015,21 @@ fn sample_percent_used(s: &QuotaSample) -> Option<f64> {
         .flatten()
 }
 
-fn reset_boundary_crossed(prev: Option<DateTime<Utc>>, curr: Option<DateTime<Utc>>) -> bool {
-    match (prev, curr) {
-        (Some(a), Some(b)) => (if b >= a { b - a } else { a - b }) > Duration::minutes(5),
-        _ => false,
-    }
+fn reset_boundary_crossed(
+    prev_reset: Option<DateTime<Utc>>,
+    resets_at: Option<DateTime<Utc>>,
+    observed_at: DateTime<Utc>,
+    prev_used: f64,
+    used: f64,
+) -> bool {
+    let elapsed = prev_reset.is_some_and(|reset| reset <= observed_at);
+    prev_reset.zip(resets_at).is_some_and(|(prev, curr)| (curr - prev).abs() > Duration::minutes(5))
+        || (prev_reset.is_some() && resets_at.is_none() && (elapsed || (prev_used > 0.0 && used <= 1.0 && used < prev_used)))
+        || (prev_used >= 10.0 && used + 15.0 < prev_used)
+        || (elapsed && prev_used > 0.0 && used + 1.0 < prev_used)
 }
 
-/// Partition ordered quota samples into past completed windows by detecting
-/// reset boundaries (either `resets_at` shifting >5m in either direction or a sharp drop in `used_percent`).
+/// Partition ordered quota samples into completed windows using deadline and usage changes.
 pub fn compute_past_windows(samples: &[QuotaSample]) -> Vec<PastWindowSummary> {
     let mut grouped = BTreeMap::<_, Vec<_>>::new();
     for s in samples {
@@ -4976,13 +5048,10 @@ pub fn compute_past_windows(samples: &[QuotaSample]) -> Vec<PastWindowSummary> {
         for pair in series.windows(2) {
             let prev = pair[0];
             let curr = pair[1];
-            // R62.8: share exact `reset_boundary_crossed` (|b - a| > 5m) with `compute_forecasts`.
-            let reset_advanced = reset_boundary_crossed(prev.resets_at, curr.resets_at);
-            let usage_dropped = match (sample_percent_used(prev), sample_percent_used(curr)) {
-                (Some(a), Some(b)) => a >= 10.0 && b + 15.0 < a,
-                _ => false,
-            };
-            if reset_advanced || usage_dropped {
+            if sample_percent_used(prev)
+                .zip(sample_percent_used(curr))
+                .is_some_and(|(old, used)| reset_boundary_crossed(prev.resets_at, curr.resets_at, curr.observed_at, old, used))
+            {
                 if let Some(summary) = summarize_segment(&segment, curr.observed_at) {
                     out.push(summary);
                 }
@@ -5283,7 +5352,10 @@ pub fn compute_forecasts(
                     continue;
                 };
                 let seconds = (pair[1].observed_at - pair[0].observed_at).num_seconds();
-                if (1..=21600).contains(&seconds) && u1 >= u0 && !reset_boundary_crossed(pair[0].resets_at, pair[1].resets_at) {
+                if (1..=21600).contains(&seconds)
+                    && u1 >= u0
+                    && !reset_boundary_crossed(pair[0].resets_at, pair[1].resets_at, pair[1].observed_at, u0, u1)
+                {
                     positive_delta += u1 - u0;
                     elapsed_seconds += seconds;
                 }
@@ -5544,9 +5616,67 @@ fn build_forecast(
 
 // ── Capability-Gated Typed Operations ───────────────────────────────────────
 
-fn operation_request_hash(input: &SubmitOperationIn) -> DResult<String> {
-    let cmd_json = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
-    Ok(hash_operation_command(input, cmd_json))
+// Migration 0035 retained the original request hash. Reverse only its typed
+// rewrites on a retry, then verify every part of the original request as usual.
+fn undo_split_rewrites(retry: &mut Value, original: &Value, migrated: &Value) -> bool {
+    if original == migrated {
+        return true;
+    }
+    match (retry, original, migrated) {
+        (Value::Object(retry), Value::Object(original), Value::Object(migrated)) => original.iter().all(|(key, old)| {
+            migrated.get(key).is_some_and(|new| old == new || retry.get_mut(key).is_some_and(|value| undo_split_rewrites(value, old, new)))
+        }),
+        (Value::Array(retry), Value::Array(original), Value::Array(migrated))
+            if retry.len() == original.len() && retry.len() == migrated.len() =>
+        {
+            retry.iter_mut().zip(original).zip(migrated).all(|((value, old), new)| undo_split_rewrites(value, old, new))
+        }
+        (retry, original, migrated) if retry == migrated => {
+            *retry = original.clone();
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn replayed_operation<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    provider_id: &str,
+    input: &SubmitOperationIn,
+    command: &Value,
+    req_hash: &str,
+    legacy_req_hash: Option<&str>,
+) -> DResult<Option<Uuid>> {
+    let existing: Option<(Uuid, String, Option<Value>)> =
+        sqlx::query_as("select id, request_sha256, split_intent from model_operations where provider_id = $1 and idempotency_key = $2")
+            .bind(provider_id)
+            .bind(&input.idempotency_key)
+            .fetch_optional(db)
+            .await?;
+    let Some((id, hash, split)) = existing else { return Ok(None) };
+    if req_hash == hash || legacy_req_hash == Some(hash.as_str()) {
+        return Ok(Some(id));
+    }
+    if let Some(split) = split {
+        let mut original_command = command.clone();
+        let mut original_target = json!(input.target_account_id);
+        if undo_split_rewrites(&mut original_command, &split["original_command"], &split["command"])
+            && undo_split_rewrites(&mut original_target, &split["original_target"], &split["target"])
+        {
+            let mut original = input.clone();
+            original.target_account_id = original_target.as_str().map(str::to_owned);
+            if hash_operation_command(&original, original_command.clone()) == hash {
+                return Ok(Some(id));
+            }
+            if let Ok(command) = serde_json::from_value(original_command) {
+                original.command = command;
+                if legacy_request_hash(&original).as_deref() == Some(hash.as_str()) {
+                    return Ok(Some(id));
+                }
+            }
+        }
+    }
+    Err(conflict("idempotency_conflict", "idempotency_key already used with a different command payload"))
 }
 
 fn hash_operation_command(input: &SubmitOperationIn, cmd_json: Value) -> String {
@@ -5649,23 +5779,14 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
         return Err(invalid("invalid_routing_command", "use clear_lane_override to clear a lane"));
     }
 
-    let req_hash = operation_request_hash(&input)?;
+    let request_command = serde_json::to_value(&input.command).map_err(|e| DomainError::Internal(e.to_string()))?;
+    let req_hash = hash_operation_command(&input, request_command.clone());
     let legacy_req_hash = legacy_request_hash(&input);
-    let matches_request_hash = |existing: &str| req_hash == existing || legacy_req_hash.as_deref() == Some(existing);
 
     // Idempotency check: same key + same payload returns existing intent; changed payload conflicts.
-    if let Some((existing_id, existing_hash)) = sqlx::query_as::<_, (Uuid, String)>(
-        "select id, request_sha256
-         from model_operations where provider_id = $1 and idempotency_key = $2",
-    )
-    .bind(provider_id)
-    .bind(&input.idempotency_key)
-    .fetch_optional(&hub.db)
-    .await?
+    if let Some(existing_id) =
+        replayed_operation(&hub.db, provider_id, &input, &request_command, &req_hash, legacy_req_hash.as_deref()).await?
     {
-        if !matches_request_hash(&existing_hash) {
-            return Err(conflict("idempotency_conflict", "idempotency_key already used with a different command payload"));
-        }
         return get_operation(hub, actor, existing_id).await;
     }
 
@@ -5687,19 +5808,10 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
         let current_rev = lock.shared_cas_rev;
         op_router_id = router_id.clone();
         // Recheck idempotency under the lock so concurrent identical retries return the original operation.
-        let existing = sqlx::query_as::<_, (Uuid, String)>(
-            "select id, request_sha256
-             from model_operations where provider_id = $1 and idempotency_key = $2",
-        )
-        .bind(provider_id)
-        .bind(&input.idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((existing_id, existing_hash)) = existing {
+        if let Some(existing_id) =
+            replayed_operation(&mut *tx, provider_id, &input, &request_command, &req_hash, legacy_req_hash.as_deref()).await?
+        {
             tx.commit().await?;
-            if !matches_request_hash(&existing_hash) {
-                return Err(conflict("idempotency_conflict", "idempotency_key already used with a different command payload"));
-            }
             return get_operation(hub, actor, existing_id).await;
         }
         // A134 + A150: enforce router instance identity so equal numeric revisions on different
@@ -5866,18 +5978,10 @@ pub async fn submit_operation(hub: &Hub, actor: &Actor, provider_id: &str, mut i
         }
         // Recheck idempotency under the lock so concurrent identical non-config retries return the
         // original operation instead of failing with a unique-constraint database error.
-        if let Some((existing_id, existing_hash)) = sqlx::query_as::<_, (Uuid, String)>(
-            "select id, request_sha256 from model_operations where provider_id = $1 and idempotency_key = $2",
-        )
-        .bind(provider_id)
-        .bind(&input.idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await?
+        if let Some(existing_id) =
+            replayed_operation(&mut *tx, provider_id, &input, &request_command, &req_hash, legacy_req_hash.as_deref()).await?
         {
             tx.commit().await?;
-            if !matches_request_hash(&existing_hash) {
-                return Err(conflict("idempotency_conflict", "idempotency_key already used with a different command payload"));
-            }
             return get_operation(hub, actor, existing_id).await;
         }
     }
@@ -10784,6 +10888,46 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
 mod tests {
     use super::*;
 
+    #[test]
+    fn past_windows_detect_small_resets_without_splitting_usage_noise() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let before = now - Duration::minutes(1);
+        let future = now + Duration::minutes(20);
+        let point = |id, observed_at, resets_at, used: f64| {
+            serde_json::from_value::<QuotaSample>(json!({
+                "id": id, "provider_id": "antigravity", "account_id": "pool-member",
+                "window_key": "gemini-weekly", "label": "Weekly", "kind": "weekly", "unit": "percent",
+                "remaining_percent": 100.0 - used, "resets_at": resets_at, "cadence": "unknown",
+                "status": "allowed", "observation_state": "measured", "observed_at": observed_at,
+                "recorded_at": observed_at, "stale": false,
+            }))
+            .unwrap()
+        };
+        for (old_reset, new_reset, old, used, boundary, early) in [
+            (Some(future), None, 8.0, 0.0, true, true),
+            (Some(future), None, 8.0, 1.0, true, true),
+            (Some(future), None, 8.0, 2.0, false, false),
+            (Some(future), None, 0.0, 0.0, false, false),
+            (Some(now), None, 8.0, 8.0, true, false),
+            (Some(now), Some(now), 8.0, 6.0, true, false),
+            (Some(now), Some(now), 8.0, 7.0, false, false),
+            (Some(future), Some(future), 8.0, 6.0, false, false),
+            (Some(future), Some(future - Duration::minutes(5)), 8.0, 8.0, false, false),
+            (Some(future), Some(future - Duration::minutes(6)), 8.0, 8.0, true, true),
+            (None, None, 16.0, 0.0, true, false),
+            (None, None, 15.0, 0.0, false, false),
+        ] {
+            let windows = compute_past_windows(&[point(1, before, old_reset, old), point(2, now, new_reset, used)]);
+            assert_eq!(windows.len(), usize::from(boundary), "{old_reset:?} -> {new_reset:?}, {old} -> {used}");
+            if let Some(window) = windows.first() {
+                assert_eq!(window.peak_used_percent, Some(old));
+                assert_eq!(window.ended_at, old_reset.unwrap_or(before));
+                assert_eq!(window.sample_count, 1);
+                assert_eq!(window.early_replaced, early);
+            }
+        }
+    }
+
     fn rescue_policy_batch() -> ObservationBatch {
         let mut policy = RoutingPolicy { strategy: RouteStrategy::TierAscending, ..RoutingPolicy::default() };
         policy.weekly_forecast_rescue.enabled = true;
@@ -11159,7 +11303,7 @@ mod tests {
         };
         let hub = &test_hub(db, Default::default());
         let actor = internal_operator("routing-test");
-        let provider = "opencode";
+        let provider = "openai";
         let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
         let account = |id, lane, last_used_at| {
             json!({
@@ -11168,7 +11312,7 @@ mod tests {
             })
         };
         let mut batch: ObservationBatch = serde_json::from_value(json!({
-            "provider_id": provider, "provider_label": "Native test proxy", "provider_family": "opencode",
+            "provider_id": provider, "provider_label": "Native test proxy", "provider_family": "openai",
             "source_host": "fixture-proxy", "source_user": "fixture-user", "source_publisher": "fleetix-agent-proxy",
             "collected_at": now, "account_inventory_complete": true,
             "accounts": [
@@ -11220,15 +11364,15 @@ mod tests {
         let hub = &test_hub(db, Default::default());
         let actor = internal_operator("routing-test");
         let provider = "routing-test-proxy";
-        let initial = json!({"codex":"primary","opencode-go":"go"});
-        let accounts = [("primary", "codex"), ("backup", "codex"), ("go", "opencode-go")].map(|(id, lane)| {
+        let initial = json!({"codex":"primary"});
+        let accounts = [("primary", "codex"), ("backup", "codex")].map(|(id, lane)| {
             json!({
                 "provider_id": provider, "id": id, "source_account_id": id, "display_name": id,
                 "lane": lane, "enabled": true, "is_preferred": id != "backup",
             })
         });
         let mut batch: ObservationBatch = serde_json::from_value(json!({
-            "provider_id": provider, "provider_label": "Native test proxy", "provider_family": "opencode",
+            "provider_id": provider, "provider_label": "Native test proxy", "provider_family": "openai",
             "source_host": "fixture-proxy", "source_user": "fixture-user", "source_publisher": "fleetix-agent-proxy",
             "collected_at": Utc::now(), "capabilities": ["set_pool_override"],
             "accounts": accounts,
@@ -11242,6 +11386,22 @@ mod tests {
         }))
         .unwrap();
         ingest_observations(hub, &actor, provider, batch.clone()).await.unwrap();
+        let go: ObservationBatch = serde_json::from_value(json!({
+            "provider_id": "opencode-go", "provider_label": "OpenCode Go", "provider_family": "opencode-go",
+            "source_host": "fixture-proxy", "source_user": "fixture-user", "source_publisher": "fleetix-agent-proxy",
+            "collected_at": batch.collected_at, "accounts": [{
+                "provider_id": "opencode-go", "id": "go", "source_account_id": "go", "display_name": "Go",
+                "lane": "opencode-go", "enabled": true, "is_preferred": true
+            }],
+            "routing_status": {
+                "provider_id": "opencode-go", "revision": 1, "provenance_version": 1, "clients": [], "lockouts": [], "recent_logs": [],
+                "preferences_observed": true,
+                "rolling_starter": RollingWindowStarterConfig::default(),
+                "policy": {"preferred_account_id": "go", "applied_preferred_by_lane": {"opencode-go": "go"}}
+            }
+        }))
+        .unwrap();
+        ingest_observations(hub, &actor, "opencode-go", go).await.unwrap();
         let submit_routing = |command: RoutingCommand, target_account_id: Option<String>| {
             submit_operation(
                 hub,
@@ -11301,7 +11461,7 @@ mod tests {
         assert_eq!(summary().await.unwrap().applied_preferred_by_lane["codex"], "primary");
 
         let succeeded = submit(Some("backup"), Some("codex")).await.unwrap();
-        let applied = json!({"codex":"backup","opencode-go":"go"});
+        let applied = json!({"codex":"backup"});
         report(
             succeeded.id,
             OperationStatus::Succeeded,
@@ -11313,18 +11473,13 @@ mod tests {
         .unwrap();
         let received = summary().await.unwrap();
         assert_eq!(received.applied_preferred_by_lane["codex"], "backup");
-        assert_eq!(received.accounts.iter().filter(|a| a.is_preferred).count(), 2);
+        assert_eq!(received.accounts.iter().filter(|a| a.is_preferred).count(), 1);
         assert_eq!(get_routing(hub, &actor, provider).await.unwrap().policy.preferred_account_id.as_deref(), Some("primary"));
-        assert!(received.accounts.iter().find(|a| a.id == "go").unwrap().is_preferred);
 
         batch.collected_at += chrono::Duration::seconds(1);
         for account in &mut batch.accounts {
             account.is_preferred = account.id != "primary";
-            account.last_used_at = match account.id.as_str() {
-                "primary" => Some(batch.collected_at),
-                "go" => Some(batch.collected_at - chrono::Duration::seconds(1)),
-                _ => None,
-            };
+            account.last_used_at = (account.id == "primary").then_some(batch.collected_at - chrono::Duration::seconds(1));
         }
         let routing = batch.routing_status.as_mut().unwrap();
         routing.revision = 2;
@@ -11350,10 +11505,7 @@ mod tests {
         ingest_observations(hub, &actor, provider, batch).await.unwrap();
         let after_restart = get_routing(hub, &actor, provider).await.unwrap();
         assert_eq!(after_restart.policy.last_used_account_id.as_deref(), Some("primary"));
-        assert_eq!(
-            after_restart.policy.last_used_by_lane,
-            BTreeMap::from([("codex".into(), "primary".into()), ("opencode-go".into(), "go".into())])
-        );
+        assert_eq!(after_restart.policy.last_used_by_lane, BTreeMap::from([("codex".into(), "primary".into())]));
 
         assert!(matches!(clear("anthropic").await, Err(DomainError::Invalid { code: "invalid_routing_lane", .. })));
         let mut tx = hub.db.begin().await.unwrap();
@@ -11368,7 +11520,7 @@ mod tests {
             cleared.id,
             OperationStatus::Succeeded,
             Some(json!({
-                "ok":true,"revision":3,"lane":"codex","applied_account_id":null,"applied_preferred_by_lane":{"opencode-go":"go"}
+                "ok":true,"revision":3,"lane":"codex","applied_account_id":null,"applied_preferred_by_lane":{}
             })),
         )
         .await
@@ -11376,9 +11528,10 @@ mod tests {
         let cleared = summary().await.unwrap();
         assert!(!cleared.requested_preferred_by_lane.contains_key("codex"));
         assert!(!cleared.applied_preferred_by_lane.contains_key("codex"));
-        assert_eq!(cleared.applied_preferred_by_lane["opencode-go"], "go");
+        let go = get_provider(hub, &actor, "opencode-go").await.unwrap();
+        assert_eq!(go.applied_preferred_by_lane["opencode-go"], "go");
         assert!(get_routing(hub, &actor, provider).await.unwrap().policy.preferred_account_id.is_none());
-        assert!(cleared.accounts.iter().find(|a| a.id == "go").unwrap().is_preferred);
+        assert!(go.accounts.iter().find(|a| a.id == "go").unwrap().is_preferred);
         assert_eq!(cleared.last_used_by_lane["codex"], "primary");
         hub.db.close().await;
         sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
@@ -12247,7 +12400,11 @@ mod tests {
                 target_user: None,
                 target_router_id: None,
                 command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
-                    policy: RoutingPolicy { strategy: RouteStrategy::TierAscending, ..RoutingPolicy::default() },
+                    policy: RoutingPolicy {
+                        strategy: RouteStrategy::TierAscending,
+                        omit_weekly_forecast_rescue: true,
+                        ..RoutingPolicy::default()
+                    },
                 }),
             },
         );
@@ -14130,7 +14287,12 @@ mod tests {
                 target_user: None,
                 target_router_id: None,
                 command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
-                    policy: RoutingPolicy { strategy: RouteStrategy::RoundRobin, failover_cooldown_secs: 120, ..RoutingPolicy::default() },
+                    policy: RoutingPolicy {
+                        strategy: RouteStrategy::RoundRobin,
+                        failover_cooldown_secs: 120,
+                        omit_weekly_forecast_rescue: true,
+                        ..RoutingPolicy::default()
+                    },
                 }),
             },
         )
@@ -14255,6 +14417,7 @@ mod tests {
                     policy: RoutingPolicy {
                         strategy: RouteStrategy::SoonestReset,
                         failover_cooldown_secs: 120,
+                        omit_weekly_forecast_rescue: true,
                         ..RoutingPolicy::default()
                     },
                 }),
@@ -14575,7 +14738,12 @@ mod tests {
                 target_user: None,
                 target_router_id: None,
                 command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
-                    policy: RoutingPolicy { strategy: RouteStrategy::FillFirst, failover_cooldown_secs: 120, ..RoutingPolicy::default() },
+                    policy: RoutingPolicy {
+                        strategy: RouteStrategy::FillFirst,
+                        failover_cooldown_secs: 120,
+                        omit_weekly_forecast_rescue: true,
+                        ..RoutingPolicy::default()
+                    },
                 }),
             },
         )
@@ -14618,6 +14786,7 @@ mod tests {
                     policy: RoutingPolicy {
                         strategy: RouteStrategy::SoonestReset,
                         failover_cooldown_secs: 999,
+                        omit_weekly_forecast_rescue: true,
                         ..RoutingPolicy::default()
                     },
                 }),
@@ -15008,7 +15177,11 @@ mod tests {
                 target_user: None,
                 target_router_id: None,
                 command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
-                    policy: RoutingPolicy { strategy: RouteStrategy::FillFirst, ..RoutingPolicy::default() },
+                    policy: RoutingPolicy {
+                        strategy: RouteStrategy::FillFirst,
+                        omit_weekly_forecast_rescue: true,
+                        ..RoutingPolicy::default()
+                    },
                 }),
             },
         )
@@ -15435,7 +15608,11 @@ mod tests {
                 target_user: None,
                 target_router_id: None,
                 command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
-                    policy: RoutingPolicy { strategy: RouteStrategy::SoonestReset, ..RoutingPolicy::default() },
+                    policy: RoutingPolicy {
+                        strategy: RouteStrategy::SoonestReset,
+                        omit_weekly_forecast_rescue: true,
+                        ..RoutingPolicy::default()
+                    },
                 }),
             },
         )
@@ -15718,7 +15895,7 @@ mod tests {
         for (id, family, router) in [
             ("claude", "claude", Some("router-a")),
             ("codex", "codex", Some("router-a")),
-            ("opencode", "opencode", Some("router-oc")),
+            ("openai", "openai", Some("router-oc")),
             ("antigravity", "antigravity", Some("fleetix-proxy")),
             ("standalone", "claude", None),
         ] {
@@ -16105,12 +16282,11 @@ mod tests {
             "A153: second live proxy must not prune pool"
         );
 
-        // A156: OpenCode scoped lane receipt with complete `applied_preferred_by_lane` updates BOTH lanes atomically;
-        // lane-only receipt without the map does NOT advance provider-wide `preferences_revision`.
+        // An OpenAI receipt certifies Codex, with or without a complete preference map.
         let oc_seed: ObservationBatch = serde_json::from_value(json!({
-            "provider_id": "opencode",
-            "provider_label": "opencode",
-            "provider_family": "opencode",
+            "provider_id": "openai",
+            "provider_label": "openai",
+            "provider_family": "openai",
             "source_host": "atlas",
             "source_user": "can",
             "source_publisher": "spillway-proxy",
@@ -16118,13 +16294,11 @@ mod tests {
             "router_id": "router-oc",
             "capabilities": ["set_pool_override", "clear_lane_override"],
             "accounts": [
-                {"provider_id":"opencode","id":"oc:c1","source_account_id":"c1","display_name":"c1","lane":"codex","enabled":true,"is_preferred":true},
-                {"provider_id":"opencode","id":"oc:c2","source_account_id":"c2","display_name":"c2","lane":"codex","enabled":true,"is_preferred":false},
-                {"provider_id":"opencode","id":"oc:g1","source_account_id":"g1","display_name":"g1","lane":"opencode-go","enabled":true,"is_preferred":true},
-                {"provider_id":"opencode","id":"oc:g2","source_account_id":"g2","display_name":"g2","lane":"opencode-go","enabled":true,"is_preferred":false}
+                {"provider_id":"openai","id":"oc:c1","source_account_id":"c1","display_name":"c1","lane":"codex","enabled":true,"is_preferred":true},
+                {"provider_id":"openai","id":"oc:c2","source_account_id":"c2","display_name":"c2","lane":"codex","enabled":true,"is_preferred":false},
             ],
             "routing_status": {
-                "provider_id": "opencode",
+                "provider_id": "openai",
                 "router_id": "router-oc",
                 "revision": 5,
                 "provenance_version": 1,
@@ -16144,16 +16318,16 @@ mod tests {
                     "switch_on_server_error": true,
                     "near_reset_wait_secs": 15,
                     "first_byte_timeout_secs": 30,
-                    "applied_preferred_by_lane": {"codex": "oc:c1", "opencode-go": "oc:g1"}
+                    "applied_preferred_by_lane": {"codex": "oc:c1"}
                 }
             }
         }))
         .unwrap();
-        ingest_observations(hub, &actor, "opencode", oc_seed).await.unwrap();
+        ingest_observations(hub, &actor, "openai", oc_seed).await.unwrap();
         let oc_op_full = submit_operation(
             hub,
             &actor,
-            "opencode",
+            "openai",
             SubmitOperationIn {
                 idempotency_key: Uuid::new_v4().to_string(),
                 expected_revision: Some(5),
@@ -16180,28 +16354,21 @@ mod tests {
                     "revision": 6,
                     "lane": "codex",
                     "applied_account_id": "oc:c2",
-                    "applied_preferred_by_lane": {"codex": "oc:c2", "opencode-go": "oc:g2"}
+                    "applied_preferred_by_lane": {"codex": "oc:c2"}
                 })),
                 error: None,
             },
         )
         .await
         .unwrap();
-        let oc_after_full = get_provider(hub, &actor, "opencode").await.unwrap();
+        let oc_after_full = get_provider(hub, &actor, "openai").await.unwrap();
         assert_eq!(oc_after_full.applied_preferred_by_lane.get("codex").map(String::as_str), Some("oc:c2"));
-        assert_eq!(
-            oc_after_full.applied_preferred_by_lane.get("opencode-go").map(String::as_str),
-            Some("oc:g2"),
-            "A156: complete receipt map must update sibling lane too"
-        );
-        assert!(oc_after_full.accounts.iter().find(|a| a.id == "oc:g2").unwrap().is_preferred);
-        assert!(!oc_after_full.accounts.iter().find(|a| a.id == "oc:g1").unwrap().is_preferred);
-        assert_eq!(get_routing(hub, &actor, "opencode").await.unwrap().preferences_revision, Some(6));
+        assert_eq!(get_routing(hub, &actor, "openai").await.unwrap().preferences_revision, Some(6));
 
         let oc_op_lane_only = submit_operation(
             hub,
             &actor,
-            "opencode",
+            "openai",
             SubmitOperationIn {
                 idempotency_key: Uuid::new_v4().to_string(),
                 expected_revision: None,
@@ -16234,11 +16401,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            get_routing(hub, &actor, "opencode").await.unwrap().preferences_revision,
-            Some(6),
-            "A156: lane-only receipt without full map must NOT advance provider-wide preferences_revision on multi-lane opencode"
-        );
+        assert_eq!(get_routing(hub, &actor, "openai").await.unwrap().preferences_revision, Some(7));
 
         // A157: Lane-less standalone account owned by (atlas, can) at t10 MUST NOT have `is_preferred` flipped by an
         // older batch (t5) or a foreign publisher ((nomad, other) at t20) with `routing_status: None`.
@@ -16442,7 +16605,7 @@ mod tests {
             ("push-prov", "claude", Some("router-push")),
             ("claude", "claude", Some("router-a")),
             ("codex", "codex", Some("router-a")),
-            ("opencode", "opencode", Some("router-oc")),
+            ("openai", "openai", Some("router-oc")),
             ("upgraded", "claude", Some("router-upg")),
             ("standalone", "claude", None),
         ] {
@@ -16678,12 +16841,11 @@ mod tests {
             "A155: strictly newer rev 6 full poll cleanly re-certifies policy"
         );
 
-        // R20 / A156: Per-lane preference watermark prevents a delayed full rev-6 poll from overwriting
-        // a lane-only rev-7 receipt on multi-lane OpenCode!
+        // A delayed full OpenAI poll must not overwrite a newer Codex receipt.
         let oc_full_6: ObservationBatch = serde_json::from_value(json!({
-            "provider_id": "opencode",
-            "provider_label": "opencode",
-            "provider_family": "opencode",
+            "provider_id": "openai",
+            "provider_label": "openai",
+            "provider_family": "openai",
             "source_host": "atlas",
             "source_user": "can",
             "source_publisher": "spillway-proxy",
@@ -16691,12 +16853,11 @@ mod tests {
             "router_id": "router-oc",
             "capabilities": ["set_pool_override", "clear_lane_override"],
             "accounts": [
-                {"provider_id":"opencode","id":"oc:c1","source_account_id":"c1","display_name":"c1","lane":"codex","enabled":true,"is_preferred":false},
-                {"provider_id":"opencode","id":"oc:c2","source_account_id":"c2","display_name":"c2","lane":"codex","enabled":true,"is_preferred":true},
-                {"provider_id":"opencode","id":"oc:g1","source_account_id":"g1","display_name":"g1","lane":"opencode-go","enabled":true,"is_preferred":true}
+                {"provider_id":"openai","id":"oc:c1","source_account_id":"c1","display_name":"c1","lane":"codex","enabled":true,"is_preferred":false},
+                {"provider_id":"openai","id":"oc:c2","source_account_id":"c2","display_name":"c2","lane":"codex","enabled":true,"is_preferred":true},
             ],
             "routing_status": {
-                "provider_id": "opencode",
+                "provider_id": "openai",
                 "router_id": "router-oc",
                 "revision": 6,
                 "provenance_version": 1,
@@ -16716,16 +16877,16 @@ mod tests {
                     "switch_on_server_error": true,
                     "near_reset_wait_secs": 15,
                     "first_byte_timeout_secs": 30,
-                    "applied_preferred_by_lane": {"codex": "oc:c2", "opencode-go": "oc:g1"}
+                    "applied_preferred_by_lane": {"codex": "oc:c2"}
                 }
             }
         }))
         .unwrap();
-        ingest_observations(hub, &actor, "opencode", oc_full_6.clone()).await.unwrap();
+        ingest_observations(hub, &actor, "openai", oc_full_6.clone()).await.unwrap();
         let oc_lane_7 = submit_operation(
             hub,
             &actor,
-            "opencode",
+            "openai",
             SubmitOperationIn {
                 idempotency_key: Uuid::new_v4().to_string(),
                 expected_revision: None,
@@ -16753,12 +16914,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(get_routing(hub, &actor, "opencode").await.unwrap().preferences_revision, Some(6));
+        assert_eq!(get_routing(hub, &actor, "openai").await.unwrap().preferences_revision, Some(7));
         // Now ingest a delayed full poll at rev 6 claiming `codex: oc:c2` — per-lane watermark 7 MUST win!
         let mut delayed_oc_6 = oc_full_6;
         delayed_oc_6.collected_at = t0 + Duration::seconds(10);
-        ingest_observations(hub, &actor, "opencode", delayed_oc_6).await.unwrap();
-        let oc_after_delayed = get_provider(hub, &actor, "opencode").await.unwrap();
+        ingest_observations(hub, &actor, "openai", delayed_oc_6).await.unwrap();
+        let oc_after_delayed = get_provider(hub, &actor, "openai").await.unwrap();
         assert_eq!(
             oc_after_delayed.applied_preferred_by_lane.get("codex").map(String::as_str),
             Some("oc:c1"),
@@ -16766,7 +16927,7 @@ mod tests {
         );
         assert!(oc_after_delayed.accounts.iter().find(|a| a.id == "oc:c1").unwrap().is_preferred);
         assert!(!oc_after_delayed.accounts.iter().find(|a| a.id == "oc:c2").unwrap().is_preferred);
-        assert_eq!(oc_after_delayed.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("oc:g1"));
+        assert!(!oc_after_delayed.applied_preferred_by_lane.contains_key("opencode-go"));
 
         // R20 / A161: Actual historical `2d087688` 6-field `ConfigureRollingStarter` command + 5-key hash
         // matches an identical retry after upgrade!
@@ -17046,7 +17207,7 @@ mod tests {
         let oc_seed: ObservationBatch = serde_json::from_value(json!({
             "provider_id": "oc_clear",
             "provider_label": "oc_clear",
-            "provider_family": "opencode",
+            "provider_family": "openai",
             "source_host": "atlas",
             "source_user": "can",
             "source_publisher": "spillway-proxy",
@@ -17555,7 +17716,7 @@ mod tests {
             "r172_d",
             mk_batch(
                 "r172_d",
-                "opencode",
+                "openai",
                 Some("router-172"),
                 false,
                 t0 + Duration::seconds(6),
@@ -17576,7 +17737,7 @@ mod tests {
         // lane-only override holds `oc176:c1` must preserve `policy.preferred_account_id = Some("oc176:c1")`.
         let mut oc176 = mk_batch(
             "oc176",
-            "opencode",
+            "openai",
             Some("router-176"),
             false,
             t0,
@@ -18464,7 +18625,7 @@ mod tests {
             "p192_oc",
             mk_batch(
                 "p192_oc",
-                "opencode",
+                "openai",
                 Some("router-192oc"),
                 false,
                 "healthy",
@@ -18500,7 +18661,7 @@ mod tests {
         .unwrap();
         let oc192 = get_routing(hub, &actor, "p192_oc").await.unwrap();
         assert_eq!(oc192.revision, 6);
-        assert_eq!(oc192.policy_revision, None, "A192: unknown account/lane on multi-lane clear must withhold full-policy certification");
+        assert_eq!(oc192.policy_revision, Some(6), "OpenAI has only one possible lane to clear");
 
         // A193 + A194: On one untracked headerless router with siblings `h193_a` and `h193_b`:
         // 1) Override + starter receipt on `h193_a` increments `local_revision` ONCE (0 -> 1, not 2!) (A193).
@@ -18578,7 +18739,11 @@ mod tests {
                 target_user: None,
                 target_router_id: Some("router-193".into()),
                 command: ProviderCommand::Routing(RoutingCommand::SetRoutePolicy {
-                    policy: RoutingPolicy { strategy: RouteStrategy::FillFirst, ..RoutingPolicy::default() },
+                    policy: RoutingPolicy {
+                        strategy: RouteStrategy::FillFirst,
+                        omit_weekly_forecast_rescue: true,
+                        ..RoutingPolicy::default()
+                    },
                 }),
             },
         )
@@ -18871,7 +19036,7 @@ mod tests {
             "p198_oc",
             mk_batch(
                 "p198_oc",
-                "opencode",
+                "openai",
                 "atlas",
                 Some("router-198"),
                 false,
@@ -18963,7 +19128,7 @@ mod tests {
             hub,
             &actor,
             "p198_oc",
-            mk_batch("p198_oc", "opencode", "atlas", Some("router-198"), false, "healthy", t0 + Duration::seconds(2), delayed_partial_199),
+            mk_batch("p198_oc", "openai", "atlas", Some("router-198"), false, "healthy", t0 + Duration::seconds(2), delayed_partial_199),
         )
         .await
         .unwrap();
@@ -18979,7 +19144,7 @@ mod tests {
             "p198_oc",
             mk_batch(
                 "p198_oc",
-                "opencode",
+                "openai",
                 "atlas",
                 Some("router-198"),
                 false,
@@ -19404,7 +19569,7 @@ mod tests {
             "p204_oc",
             mk_batch(
                 "p204_oc",
-                "opencode",
+                "openai",
                 Some("router-204"),
                 false,
                 t0,
@@ -19472,7 +19637,7 @@ mod tests {
             "p204_oc",
             mk_batch(
                 "p204_oc",
-                "opencode",
+                "openai",
                 Some("router-204"),
                 false,
                 t0 + Duration::seconds(2),
@@ -19499,7 +19664,7 @@ mod tests {
             hub,
             &actor,
             "p204_oc",
-            mk_batch("p204_oc", "opencode", Some("router-204"), false, t0 + Duration::seconds(3), delayed_204_rev4),
+            mk_batch("p204_oc", "openai", Some("router-204"), false, t0 + Duration::seconds(3), delayed_204_rev4),
         )
         .await
         .unwrap();
@@ -19515,7 +19680,7 @@ mod tests {
             "p205_oc",
             mk_batch(
                 "p205_oc",
-                "opencode",
+                "openai",
                 Some("router-205"),
                 false,
                 t0,
@@ -19543,7 +19708,7 @@ mod tests {
             hub,
             &actor,
             "p205_oc",
-            mk_batch("p205_oc", "opencode", Some("router-205"), false, t0 + Duration::seconds(1), pref_only_6),
+            mk_batch("p205_oc", "openai", Some("router-205"), false, t0 + Duration::seconds(1), pref_only_6),
         )
         .await
         .unwrap();
@@ -19829,16 +19994,14 @@ mod tests {
             "A211: delayed rev-6 receipt must apply unaffected rev-6 fields on target A even when sibling B is at rev 6"
         );
 
-        // A212: Target A has unclassifiable rev-5 preference, sibling B ALREADY observed full rev-6
-        // policy (`policy_revision = Some(6)`). A's rev-6 unknown clear MUST drop A's rev-5 while
-        // preserving B's rev-6 post-clear observation!
+        // An OpenAI clear certifies the only possible lane without invalidating a sibling's observed policy.
         ingest_observations(
             hub,
             &actor,
             "p212_a",
             mk_batch(
                 "p212_a",
-                "opencode",
+                "openai",
                 Some("router-212"),
                 t0,
                 full_rs("p212_a", Some("router-212"), 5, "fill_first", Some("p212_a:missing")),
@@ -19884,7 +20047,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(get_routing(hub, &actor, "p212_a").await.unwrap().policy_revision, None, "A212: A's rev-5 policy must be dropped");
+        assert_eq!(get_routing(hub, &actor, "p212_a").await.unwrap().policy_revision, Some(6));
         assert_eq!(
             get_routing(hub, &actor, "p212_b").await.unwrap().policy_revision,
             Some(6),
@@ -20006,7 +20169,7 @@ mod tests {
         // delayed rev-6 family clear retains it in `applied_preferred_by_lane` AND must keep
         // `model_accounts.is_preferred = true`!
         let mut b215 =
-            mk_batch("p215_oc", "opencode", Some("router-215"), t0, full_rs("p215_oc", Some("router-215"), 5, "tier_ascending", None));
+            mk_batch("p215_oc", "openai", Some("router-215"), t0, full_rs("p215_oc", Some("router-215"), 5, "tier_ascending", None));
         b215.accounts = serde_json::from_value(json!([
             {"provider_id":"p215_oc","id":"p215_oc:a","source_account_id":"a","display_name":"a","lane":null,"enabled":true,"is_preferred":false}
         ]))
@@ -20495,7 +20658,7 @@ mod tests {
         // A222: Multi-lane `opencode`, `lane IS NULL` account X selected for `codex`; clearing
         // `codex` (both WITH an authoritative empty map AND WITHOUT a full map) must clear X!
         let mut b222 =
-            mk_batch("p222_oc", "opencode", Some("router-222"), t0, full_rs("p222_oc", Some("router-222"), 5, "tier_ascending", None));
+            mk_batch("p222_oc", "openai", Some("router-222"), t0, full_rs("p222_oc", Some("router-222"), 5, "tier_ascending", None));
         b222.accounts = serde_json::from_value(json!([
             {"provider_id":"p222_oc","id":"p222_oc:x","source_account_id":"x","display_name":"x","lane":null,"enabled":true,"is_preferred":false}
         ]))
@@ -20988,13 +21151,8 @@ mod tests {
 
         // A228: Multi-lane `opencode` with two `lane IS NULL` accounts X and Y; rev-7 lane-only
         // selects Y for `codex`; delayed rev-6 full map names X for `codex`. Must keep ONLY Y preferred!
-        let mut b228 = mk_batch(
-            "p228_oc",
-            "opencode",
-            Some("router-228"),
-            t0,
-            full_rs("p228_oc", Some("router-228"), 5, true, "tier_ascending", None),
-        );
+        let mut b228 =
+            mk_batch("p228_oc", "openai", Some("router-228"), t0, full_rs("p228_oc", Some("router-228"), 5, true, "tier_ascending", None));
         b228.accounts = serde_json::from_value(json!([
             {"provider_id":"p228_oc","id":"p228_oc:x","source_account_id":"x","display_name":"x","lane":null,"enabled":true,"is_preferred":false},
             {"provider_id":"p228_oc","id":"p228_oc:y","source_account_id":"y","display_name":"y","lane":null,"enabled":true,"is_preferred":false}
@@ -22947,7 +23105,7 @@ mod tests {
             last_observed_at: None,
         };
         let p252_desc = mk_desc("p252", "claude", "router-252");
-        let p253_desc = mk_desc("p253", "opencode", "router-253");
+        let p253_desc = mk_desc("p253", "openai", "router-253");
         let p254_desc = mk_desc("p254", "claude", "router-254");
         let p255a_desc = mk_desc("p255a", "claude", "router-255a");
         let p255b_desc = mk_desc("p255b", "claude", "router-255b");
@@ -23094,7 +23252,7 @@ mod tests {
             "p253",
             mk_batch(
                 "p253",
-                "opencode",
+                "openai",
                 Some("router-253"),
                 "atlas",
                 "can",
@@ -23563,7 +23721,7 @@ mod tests {
             last_observed_at: None,
         };
         let p261_desc = mk_desc("p261", "claude", "router-261");
-        let p262_desc = mk_desc("p262", "opencode", "router-262");
+        let p262_desc = mk_desc("p262", "openai", "router-262");
         let p263_desc = mk_desc("p263", "claude", "router-263");
         let p265_desc = mk_desc("p265", "claude", "router-265");
 
@@ -23691,7 +23849,7 @@ mod tests {
             "p262",
             mk_batch(
                 "p262",
-                "opencode",
+                "openai",
                 Some("router-262"),
                 t0,
                 json!({
@@ -23936,8 +24094,8 @@ mod tests {
             status_message: None,
             last_observed_at: None,
         };
-        let p268a_desc = mk_desc("p268a", "opencode", "router-268a");
-        let p268b_desc = mk_desc("p268b", "opencode", "router-268b");
+        let p268a_desc = mk_desc("p268a", "openai", "router-268a");
+        let p268b_desc = mk_desc("p268b", "openai", "router-268b");
 
         hub_val.providers = Arc::new(BTreeMap::from([
             (
@@ -23988,7 +24146,7 @@ mod tests {
             "p266",
             mk_batch(
                 "p266",
-                "opencode",
+                "openai",
                 Some("router-266"),
                 t0,
                 json!({
@@ -24009,7 +24167,7 @@ mod tests {
             "p266",
             mk_batch(
                 "p266",
-                "opencode",
+                "openai",
                 Some("router-266"),
                 t0 + Duration::seconds(5),
                 json!({
@@ -24040,7 +24198,7 @@ mod tests {
             "p267",
             mk_batch(
                 "p267",
-                "opencode",
+                "openai",
                 Some("router-267"),
                 t0,
                 json!({
@@ -24136,7 +24294,7 @@ mod tests {
             "p268a",
             mk_batch(
                 "p268a",
-                "opencode",
+                "openai",
                 Some("router-268a"),
                 t0,
                 json!({
@@ -24181,7 +24339,7 @@ mod tests {
             "p268b",
             mk_batch(
                 "p268b",
-                "opencode",
+                "openai",
                 Some("router-268b"),
                 t0,
                 json!({
@@ -24219,7 +24377,7 @@ mod tests {
         );
         assert!(get_routing(&hub, &actor, "p268b").await.unwrap().policy.applied_preferred_by_lane.is_empty());
 
-        // A269: Watermark merge after family changes from `"opencode"` to `"opencode-go"` MUST NOT
+        // A269: Watermark merge after family changes from `"openai"` to `"opencode-go"` MUST NOT
         // reintroduce `"codex"` from an older rev-7 `codex` lane watermark!
         ingest_observations(
             &hub,
@@ -24227,7 +24385,7 @@ mod tests {
             "p269",
             mk_batch(
                 "p269",
-                "opencode",
+                "openai",
                 Some("router-269"),
                 t0,
                 json!({
@@ -24514,7 +24672,7 @@ mod tests {
             "p272",
             mk_batch(
                 "p272",
-                "opencode",
+                "openai",
                 Some("router-272"),
                 t0,
                 all_caps.clone(),
@@ -24568,7 +24726,7 @@ mod tests {
             "p272",
             mk_batch(
                 "p272",
-                "opencode",
+                "openai",
                 Some("router-272"),
                 t0 + Duration::seconds(10),
                 all_caps.clone(),
@@ -24600,7 +24758,7 @@ mod tests {
             "p273",
             mk_batch(
                 "p273",
-                "opencode",
+                "openai",
                 Some("router-273"),
                 t0,
                 all_caps.clone(),
@@ -24657,7 +24815,7 @@ mod tests {
             "p273",
             mk_batch(
                 "p273",
-                "opencode",
+                "openai",
                 Some("router-273"),
                 t0 + Duration::seconds(10),
                 all_caps.clone(),
@@ -24692,7 +24850,7 @@ mod tests {
             "p274",
             mk_batch(
                 "p274",
-                "opencode",
+                "openai",
                 Some("router-274"),
                 t0,
                 all_caps.clone(),
@@ -24738,15 +24896,14 @@ mod tests {
             "A274: descriptor-only family narrowing must clear is_preferred on removed codex account"
         );
 
-        // A275: Mapless, unscoped rev-7 set on multi-lane `opencode` MUST NOT certify provider-wide
-        // `preferences_revision = 7`, so a delayed rev-6 full snapshot updating `opencode-go` still applies!
+        // A mapless receipt verifies the sole Codex lane; a delayed full poll cannot replace it.
         ingest_observations(
             &hub,
             &actor,
             "p275",
             mk_batch(
                 "p275",
-                "opencode",
+                "openai",
                 Some("router-275"),
                 t0,
                 all_caps.clone(),
@@ -24760,7 +24917,7 @@ mod tests {
                 }),
                 json!([
                     {"provider_id": "p275", "id": "p275:u", "source_account_id": "u", "display_name": "u", "lane": null, "enabled": true, "is_preferred": false},
-                    {"provider_id": "p275", "id": "p275:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false}
+                    {"provider_id": "p275", "id": "p275:g", "source_account_id": "g", "display_name": "g", "lane": "codex", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -24796,8 +24953,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             get_routing(&hub, &actor, "p275").await.unwrap().preferences_revision,
-            Some(5),
-            "A275: mapless unscoped set on multi-lane opencode must not advance provider-wide preferences_revision"
+            Some(7),
+            "The single-lane receipt certifies provider preferences"
         );
         ingest_observations(
             &hub,
@@ -24805,7 +24962,7 @@ mod tests {
             "p275",
             mk_batch(
                 "p275",
-                "opencode",
+                "openai",
                 Some("router-275"),
                 t0 + Duration::seconds(10),
                 all_caps.clone(),
@@ -24814,24 +24971,16 @@ mod tests {
                     "provider_id": "p275", "router_id": "router-275", "revision": 6, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "p275:g", "applied_preferred_by_lane": { "opencode-go": "p275:g" } },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "p275:g", "applied_preferred_by_lane": { "codex": "p275:g" } },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
-                json!([{"provider_id": "p275", "id": "p275:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": true}]),
+                json!([{"provider_id": "p275", "id": "p275:g", "source_account_id": "g", "display_name": "g", "lane": "codex", "enabled": true, "is_preferred": true}]),
             ),
         )
         .await
         .unwrap();
-        assert_eq!(
-            get_routing(&hub, &actor, "p275").await.unwrap().policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str),
-            Some("p275:g"),
-            "A275: delayed rev-6 snapshot must deliver opencode-go update after unscoped rev-7 receipt"
-        );
         let p275_after = get_provider(&hub, &actor, "p275").await.unwrap();
-        assert!(
-            p275_after.accounts.iter().any(|a| a.id == "p275:g" && a.is_preferred),
-            "A281: delayed rev-6 opencode-go pick must be preferred"
-        );
+        assert!(p275_after.accounts.iter().any(|a| a.id == "p275:g" && !a.is_preferred));
         assert!(
             p275_after.accounts.iter().any(|a| a.id == "p275:u" && a.is_preferred),
             "A281: newer rev-7 unscoped null-lane pick p275:u must survive delayed rev-6 poll"
@@ -25095,7 +25244,7 @@ mod tests {
             "p278",
             mk_batch(
                 "p278",
-                "opencode",
+                "openai",
                 Some("router-278"),
                 t0,
                 false,
@@ -25147,7 +25296,7 @@ mod tests {
             "p279",
             mk_batch(
                 "p279",
-                "opencode",
+                "openai",
                 Some("router-279"),
                 t0,
                 false,
@@ -25266,16 +25415,14 @@ mod tests {
         .expect("A287: sibling must accept expected_revision=6");
         assert_eq!(next279.status, OperationStatus::Pending);
 
-        // A280: Inventory-only batch (`routing_status: None`) moving preferred `codex` account X
-        // to `opencode-go` while Y is preferred on `opencode-go` MUST invalidate `codex:X` and clear
-        // `X.is_preferred` without advancing `preferences_revision`!
+        // A280: a foreign-lane inventory update cannot certify an OpenAI preference.
         ingest_observations(
             &hub,
             &actor,
             "p280",
             mk_batch(
                 "p280",
-                "opencode",
+                "openai",
                 Some("router-280"),
                 t0,
                 false,
@@ -25283,12 +25430,11 @@ mod tests {
                     "provider_id": "p280", "router_id": "router-280", "revision": 5, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "p280:x", "applied_preferred_by_lane": { "codex": "p280:x", "opencode-go": "p280:y" } },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "p280:x", "applied_preferred_by_lane": { "codex": "p280:x" } },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
                 json!([
                     {"provider_id": "p280", "id": "p280:x", "source_account_id": "x", "display_name": "x", "lane": "codex", "enabled": true, "is_preferred": true},
-                    {"provider_id": "p280", "id": "p280:y", "source_account_id": "y", "display_name": "y", "lane": "opencode-go", "enabled": true, "is_preferred": true}
                 ]),
             ),
         )
@@ -25300,7 +25446,7 @@ mod tests {
             "p280",
             mk_batch(
                 "p280",
-                "opencode",
+                "openai",
                 Some("router-280"),
                 t0 + Duration::seconds(10),
                 false,
@@ -25315,15 +25461,11 @@ mod tests {
         let r280 = get_routing(&hub, &actor, "p280").await.unwrap();
         assert_eq!(r280.preferences_revision, Some(5), "A280: inventory-only lane move must not advance preferences_revision");
         assert!(!r280.policy.applied_preferred_by_lane.contains_key("codex"), "A280: contradicted codex:X mapping must be removed");
-        assert_eq!(r280.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("p280:y"));
+        assert!(!r280.policy.applied_preferred_by_lane.contains_key("opencode-go"));
         let p280 = get_provider(&hub, &actor, "p280").await.unwrap();
         assert!(
             p280.accounts.iter().any(|a| a.id == "p280:x" && !a.is_preferred),
             "A280: moved account X must not stay preferred on opencode-go"
-        );
-        assert!(
-            p280.accounts.iter().any(|a| a.id == "p280:y" && a.is_preferred),
-            "A280: existing opencode-go preferred Y must stay preferred"
         );
 
         // A282 + A298 + A312: Force contested concurrent identical unguarded `RefreshQuota`
@@ -25499,7 +25641,7 @@ mod tests {
             "p283",
             mk_batch(
                 "p283",
-                "opencode",
+                "openai",
                 Some("router-283"),
                 t0,
                 false,
@@ -25542,8 +25684,7 @@ mod tests {
             "A283: re-registering narrower family must clear codex account is_preferred"
         );
 
-        // A284: Descriptor-only widening `opencode-go` -> `opencode` MUST invalidate
-        // `preferences_revision` (`preferences_observed == false`) while preserving `opencode-go`!
+        // A descriptor-only family change invalidates preference provenance and drops the displaced lane.
         ingest_observations(
             &hub,
             &actor,
@@ -25570,18 +25711,14 @@ mod tests {
             &hub,
             &actor,
             "p284",
-            mk_batch("p284", "opencode", Some("router-284"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
+            mk_batch("p284", "openai", Some("router-284"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
         )
         .await
         .unwrap();
         let r284 = get_routing(&hub, &actor, "p284").await.unwrap();
-        assert_eq!(r284.preferences_revision, None, "A284: widening family must clear preferences_revision for unobserved new lane");
-        assert!(!r284.preferences_observed, "A284: get_routing must report preferences_observed=false after widening");
-        assert_eq!(
-            r284.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str),
-            Some("p284:g"),
-            "A284: widening must preserve existing opencode-go preference"
-        );
+        assert_eq!(r284.preferences_revision, None);
+        assert!(!r284.preferences_observed);
+        assert!(r284.policy.applied_preferred_by_lane.is_empty());
 
         // A285: Complete inventory-only push (`routing_status: None`) pruning null-lane `p285:x`
         // used at `t+20` MUST preserve `(last_used_account_id, last_used_at)` without advancing
@@ -25713,7 +25850,7 @@ mod tests {
             "p288",
             mk_batch(
                 "p288",
-                "opencode",
+                "openai",
                 Some("router-288"),
                 t0,
                 false,
@@ -25785,91 +25922,14 @@ mod tests {
         );
         assert_eq!(get_operation(&hub, &actor, op288.id).await.unwrap().status, OperationStatus::Pending);
 
-        // A289 (case 1): Surviving `opencode-go` override submitted on `opencode`, narrowed to
-        // `opencode-go`, completing with full map containing both `opencode-go` and old `codex`
-        // MUST succeed cleanly, project `opencode-go`, drop `codex`, and advance revision to 6!
-        ingest_observations(
-            &hub,
-            &actor,
-            "p289a",
-            mk_batch(
-                "p289a",
-                "opencode",
-                Some("router-289a"),
-                t0,
-                false,
-                json!({
-                    "provider_id": "p289a", "router_id": "router-289a", "revision": 5, "revision_observed": true,
-                    "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
-                    "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": null, "applied_preferred_by_lane": {} },
-                    "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
-                }),
-                json!([
-                    {"provider_id": "p289a", "id": "p289a:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false},
-                    {"provider_id": "p289a", "id": "p289a:c", "source_account_id": "c", "display_name": "c", "lane": "codex", "enabled": true, "is_preferred": false}
-                ]),
-            ),
-        )
-        .await
-        .unwrap();
-        let op289a = submit_operation(
-            &hub,
-            &actor,
-            "p289a",
-            SubmitOperationIn {
-                idempotency_key: Uuid::new_v4().to_string(),
-                expected_revision: Some(5),
-                target_account_id: None,
-                target_host: None,
-                target_user: None,
-                target_router_id: Some("router-289a".into()),
-                command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride {
-                    account_id: Some("p289a:g".into()),
-                    lane: Some("opencode-go".into()),
-                }),
-            },
-        )
-        .await
-        .unwrap();
-        ingest_observations(
-            &hub,
-            &actor,
-            "p289a",
-            mk_batch("p289a", "opencode-go", Some("router-289a"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
-        )
-        .await
-        .unwrap();
-        let done289a = report_operation_receipt(
-            &hub,
-            &actor,
-            op289a.id,
-            OperationReceiptIn {
-                status: OperationStatus::Succeeded,
-                receipt: Some(json!({
-                    "ok": true, "revision": 6, "lane": "opencode-go", "applied_account_id": "p289a:g",
-                    "applied_preferred_by_lane": { "opencode-go": "p289a:g", "codex": "p289a:c" }
-                })),
-                error: None,
-            },
-        )
-        .await
-        .expect("A289a: surviving lane override with full historical map must succeed after narrowing");
-        assert_eq!(done289a.status, OperationStatus::Succeeded);
-        let r289a = get_routing(&hub, &actor, "p289a").await.unwrap();
-        assert_eq!(r289a.revision, 6);
-        assert_eq!(r289a.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("p289a:g"));
-        assert!(!r289a.policy.applied_preferred_by_lane.contains_key("codex"));
-
-        // A289 (case 2): Moving the submitted account to another lane before receipt completion
-        // MUST NOT reject/strand the in-flight operation; drops contradicted entry and advances rev!
+        // An in-flight Codex receipt cannot restore a preference contradicted by stored inventory.
         ingest_observations(
             &hub,
             &actor,
             "p289b",
             mk_batch(
                 "p289b",
-                "opencode",
+                "openai",
                 Some("router-289b"),
                 t0,
                 false,
@@ -25882,7 +25942,6 @@ mod tests {
                 }),
                 json!([
                     {"provider_id": "p289b", "id": "p289b:x", "source_account_id": "x", "display_name": "x", "lane": "codex", "enabled": true, "is_preferred": false},
-                    {"provider_id": "p289b", "id": "p289b:y", "source_account_id": "y", "display_name": "y", "lane": "opencode-go", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -25907,23 +25966,11 @@ mod tests {
         )
         .await
         .unwrap();
-        // Move `p289b:x` from `codex` to `opencode-go` while `op289b` is in flight:
-        ingest_observations(
-            &hub,
-            &actor,
-            "p289b",
-            mk_batch(
-                "p289b",
-                "opencode",
-                Some("router-289b"),
-                t0 + Duration::seconds(10),
-                false,
-                Value::Null,
-                json!([{"provider_id": "p289b", "id": "p289b:x", "source_account_id": "x", "display_name": "x", "lane": "opencode-go", "enabled": true, "is_preferred": false}]),
-            ),
-        )
-        .await
-        .unwrap();
+        // Simulate inventory reflecting a foreign lane before the operation receipt arrives.
+        sqlx::query("update model_accounts set lane = 'opencode-go' where provider_id = 'p289b' and id = 'p289b:x'")
+            .execute(&hub.db)
+            .await
+            .unwrap();
         let done289b = report_operation_receipt(
             &hub,
             &actor,
@@ -25932,7 +25979,7 @@ mod tests {
                 status: OperationStatus::Succeeded,
                 receipt: Some(json!({
                     "ok": true, "revision": 6, "lane": "codex", "applied_account_id": "p289b:x",
-                    "applied_preferred_by_lane": { "codex": "p289b:x", "opencode-go": "p289b:y" }
+                    "applied_preferred_by_lane": { "codex": "p289b:x" }
                 })),
                 error: None,
             },
@@ -25943,80 +25990,10 @@ mod tests {
         let r289b = get_routing(&hub, &actor, "p289b").await.unwrap();
         assert_eq!(r289b.revision, 6);
         assert!(!r289b.policy.applied_preferred_by_lane.contains_key("codex"), "A289b: contradicted codex:x must not be projected");
-        assert_eq!(r289b.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("p289b:y"));
         let p289b = get_provider(&hub, &actor, "p289b").await.unwrap();
         assert!(p289b.accounts.iter().any(|a| a.id == "p289b:x" && !a.is_preferred));
-        assert!(p289b.accounts.iter().any(|a| a.id == "p289b:y" && a.is_preferred));
 
-        // A290: After `opencode-go` widens to `opencode`, a delayed `opencode-go` poll MUST NOT
-        // re-certify `preferences_revision` (it never observed `codex`)!
-        ingest_observations(
-            &hub,
-            &actor,
-            "p290",
-            mk_batch(
-                "p290",
-                "opencode-go",
-                Some("router-290"),
-                t0,
-                false,
-                json!({
-                    "provider_id": "p290", "router_id": "router-290", "revision": 5, "revision_observed": true,
-                    "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
-                    "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "p290:g1", "applied_preferred_by_lane": { "opencode-go": "p290:g1" } },
-                    "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
-                }),
-                json!([
-                    {"provider_id": "p290", "id": "p290:g1", "source_account_id": "g1", "display_name": "g1", "lane": "opencode-go", "enabled": true, "is_preferred": true},
-                    {"provider_id": "p290", "id": "p290:g2", "source_account_id": "g2", "display_name": "g2", "lane": "opencode-go", "enabled": true, "is_preferred": false}
-                ]),
-            ),
-        )
-        .await
-        .unwrap();
-        ingest_observations(
-            &hub,
-            &actor,
-            "p290",
-            mk_batch("p290", "opencode", Some("router-290"), t0 + Duration::seconds(20), false, Value::Null, json!([])),
-        )
-        .await
-        .unwrap();
-        // Delayed `opencode-go` poll (older collected_at `t0 + 10` so stored family stays `opencode`):
-        ingest_observations(
-            &hub,
-            &actor,
-            "p290",
-            mk_batch(
-                "p290",
-                "opencode-go",
-                Some("router-290"),
-                t0 + Duration::seconds(10),
-                false,
-                json!({
-                    "provider_id": "p290", "router_id": "router-290", "revision": 6, "revision_observed": true,
-                    "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
-                    "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "p290:g2", "applied_preferred_by_lane": { "opencode-go": "p290:g2" } },
-                    "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
-                }),
-                json!([]),
-            ),
-        )
-        .await
-        .unwrap();
-        let r290 = get_routing(&hub, &actor, "p290").await.unwrap();
-        assert_eq!(r290.preferences_revision, None, "A290: delayed opencode-go poll must not certify widened opencode family");
-        assert!(!r290.preferences_observed);
-        assert_eq!(
-            r290.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str),
-            Some("p290:g2"),
-            "A290: covered opencode-go lane should still merge"
-        );
-
-        // A291: Single-lane `opencode-go` selects null-lane `U` without a map at rev 7, widens to
-        // `opencode`, then delayed rev-6 full poll arrives -> MUST preserve `U.is_preferred`!
+        // A Go preference confirmed by a mapless receipt survives an older full poll.
         ingest_observations(
             &hub,
             &actor,
@@ -26067,23 +26044,23 @@ mod tests {
         )
         .await
         .unwrap();
-        // Widen `opencode-go` -> `opencode`:
+        // An inventory-only update must not reset preferences:
         ingest_observations(
             &hub,
             &actor,
             "p291",
-            mk_batch("p291", "opencode", Some("router-291"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
+            mk_batch("p291", "opencode-go", Some("router-291"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
         )
         .await
         .unwrap();
-        // Delayed rev-6 full poll on `opencode`:
+        // Delayed rev-6 full Go poll:
         ingest_observations(
             &hub,
             &actor,
             "p291",
             mk_batch(
                 "p291",
-                "opencode",
+                "opencode-go",
                 Some("router-291"),
                 t0 + Duration::seconds(15),
                 false,
@@ -26112,7 +26089,7 @@ mod tests {
             "p292",
             mk_batch(
                 "p292",
-                "opencode",
+                "openai",
                 Some("router-292"),
                 t0,
                 false,
@@ -26120,12 +26097,11 @@ mod tests {
                     "provider_id": "p292", "router_id": "router-292", "revision": 5, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "p292:x", "applied_preferred_by_lane": { "codex": "p292:x", "opencode-go": "p292:y" } },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "p292:x", "applied_preferred_by_lane": { "codex": "p292:x" } },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
                 json!([
                     {"provider_id": "p292", "id": "p292:x", "source_account_id": "x", "display_name": "x", "lane": "codex", "enabled": true, "is_preferred": true},
-                    {"provider_id": "p292", "id": "p292:y", "source_account_id": "y", "display_name": "y", "lane": "opencode-go", "enabled": true, "is_preferred": true}
                 ]),
             ),
         )
@@ -26138,7 +26114,7 @@ mod tests {
             "p292",
             mk_batch(
                 "p292",
-                "opencode",
+                "openai",
                 Some("router-292"),
                 t0 + Duration::seconds(10),
                 false,
@@ -26153,17 +26129,13 @@ mod tests {
         .unwrap();
         let p292 = get_provider(&hub, &actor, "p292").await.unwrap();
         let a292x = p292.accounts.iter().find(|a| a.id == "p292:x").unwrap();
-        let a292y = p292.accounts.iter().find(|a| a.id == "p292:y").unwrap();
         assert_eq!(a292x.lane, None, "A292: explicit lane:null must clear stored named lane");
         assert!(!a292x.is_preferred, "A292: explicit named->null transition must clear is_preferred");
-        assert_eq!(a292y.lane.as_deref(), Some("opencode-go"), "A292: legacy omission must preserve stored named lane");
-        assert!(a292y.is_preferred, "A292: legacy omission must preserve is_preferred");
         let r292 = get_routing(&hub, &actor, "p292").await.unwrap();
         assert!(
             !r292.policy.applied_preferred_by_lane.contains_key("codex"),
             "A292: explicit named->null must remove contradicted codex mapping"
         );
-        assert_eq!(r292.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("p292:y"));
 
         // A293: Unknown account `p293:x` is already applied in `codex`, then an inventory-only
         // batch first inserts `p293:x` in `codex` -> MUST immediately mark `p293:x.is_preferred = true`!
@@ -26173,7 +26145,7 @@ mod tests {
             "p293",
             mk_batch(
                 "p293",
-                "opencode",
+                "openai",
                 Some("router-293"),
                 t0,
                 false,
@@ -26195,7 +26167,7 @@ mod tests {
             "p293",
             mk_batch(
                 "p293",
-                "opencode",
+                "openai",
                 Some("router-293"),
                 t0 + Duration::seconds(10),
                 false,
@@ -26218,7 +26190,7 @@ mod tests {
             "p294",
             mk_batch(
                 "p294",
-                "opencode",
+                "openai",
                 None,
                 t0,
                 false,
@@ -26249,16 +26221,14 @@ mod tests {
             "A294: standalone inventory-only narrowing must gate named-lane preference writes on effective family"
         );
 
-        // A295: Null-lane `X` mapped to `codex` at rev 5, unscoped null-lane `U` selected at rev 7,
-        // delayed rev-6 full poll replacing `codex: X` with `codex: Y` + obsolete rev-6 unscoped
-        // fallback `Z` -> MUST clear `X`, set `Y`, keep ONLY `U`, and ignore obsolete `Z`!
+        // A delayed full poll cannot replace the newer Codex selection or revive a stale fallback.
         ingest_observations(
             &hub,
             &actor,
             "p295",
             mk_batch(
                 "p295",
-                "opencode",
+                "openai",
                 Some("router-295"),
                 t0,
                 false,
@@ -26290,7 +26260,10 @@ mod tests {
                 target_host: None,
                 target_user: None,
                 target_router_id: Some("router-295".into()),
-                command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some("p295:u".into()), lane: None }),
+                command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride {
+                    account_id: Some("p295:u".into()),
+                    lane: Some("codex".into()),
+                }),
             },
         )
         .await
@@ -26301,7 +26274,7 @@ mod tests {
             op295.id,
             OperationReceiptIn {
                 status: OperationStatus::Succeeded,
-                receipt: Some(json!({"ok": true, "revision": 7, "applied_account_id": "p295:u"})),
+                receipt: Some(json!({"ok": true, "revision": 7, "lane": "codex", "applied_account_id": "p295:u"})),
                 error: None,
             },
         )
@@ -26314,7 +26287,7 @@ mod tests {
             "p295",
             mk_batch(
                 "p295",
-                "opencode",
+                "openai",
                 Some("router-295"),
                 t0 + Duration::seconds(10),
                 false,
@@ -26333,20 +26306,17 @@ mod tests {
         .await
         .unwrap();
         let p295 = get_provider(&hub, &actor, "p295").await.unwrap();
-        assert!(p295.accounts.iter().any(|a| a.id == "p295:x" && !a.is_preferred), "A295: displaced codex null-lane X must be cleared");
-        assert!(p295.accounts.iter().any(|a| a.id == "p295:y" && a.is_preferred), "A295: new codex Y must be preferred");
-        assert!(p295.accounts.iter().any(|a| a.id == "p295:u" && a.is_preferred), "A295: rev-7 unscoped U must stay preferred");
-        assert!(p295.accounts.iter().any(|a| a.id == "p295:z" && !a.is_preferred), "A295: obsolete rev-6 fallback Z must not be added");
+        let preferred: Vec<_> = p295.accounts.iter().filter(|a| a.is_preferred).map(|a| a.id.as_str()).collect();
+        assert_eq!(preferred, ["p295:u"], "only the rev-7 Codex selection may remain preferred");
 
-        // A296: Equal-revision clear path (`target_pref_rev == Some(6)`) MUST respect
-        // `__unscoped__ = 7` and NOT erase `p296:u`!
+        // A family-wide clear at the poll's revision must preserve the newer Codex selection.
         ingest_observations(
             &hub,
             &actor,
             "p296",
             mk_batch(
                 "p296",
-                "opencode",
+                "openai",
                 Some("router-296"),
                 t0,
                 false,
@@ -26373,7 +26343,10 @@ mod tests {
                 target_host: None,
                 target_user: None,
                 target_router_id: Some("router-296".into()),
-                command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride { account_id: Some("p296:u".into()), lane: None }),
+                command: ProviderCommand::Routing(RoutingCommand::SetPoolOverride {
+                    account_id: Some("p296:u".into()),
+                    lane: Some("codex".into()),
+                }),
             },
         )
         .await
@@ -26384,20 +26357,20 @@ mod tests {
             op296_set.id,
             OperationReceiptIn {
                 status: OperationStatus::Succeeded,
-                receipt: Some(json!({"ok": true, "revision": 7, "applied_account_id": "p296:u"})),
+                receipt: Some(json!({"ok": true, "revision": 7, "lane": "codex", "applied_account_id": "p296:u"})),
                 error: None,
             },
         )
         .await
         .unwrap();
-        // Delayed full poll at rev 6 advances `preferences_revision` to 6 while `__unscoped__` stays 7:
+        // The delayed full poll leaves the rev-7 lane watermark in place.
         ingest_observations(
             &hub,
             &actor,
             "p296",
             mk_batch(
                 "p296",
-                "opencode",
+                "openai",
                 Some("router-296"),
                 t0 + Duration::seconds(10),
                 false,
@@ -26440,7 +26413,7 @@ mod tests {
         .unwrap();
         assert!(
             get_provider(&hub, &actor, "p296").await.unwrap().accounts.iter().any(|a| a.id == "p296:u" && a.is_preferred),
-            "A296: equal-revision rev-6 clear must not erase rev-7 unscoped selection U"
+            "equal-revision rev-6 clear must not erase the rev-7 Codex selection"
         );
 
         // A297: Ignored anonymous routing payload (`router_id: None` + `routing_status: Some`)
@@ -26556,7 +26529,7 @@ mod tests {
             "p299",
             mk_batch(
                 "p299",
-                "opencode",
+                "openai",
                 Some("router-299"),
                 t0,
                 false,
@@ -26719,7 +26692,7 @@ mod tests {
                 pid,
                 mk_batch(
                     pid,
-                    "opencode",
+                    "openai",
                     Some(&rid),
                     t0,
                     false,
@@ -26758,7 +26731,7 @@ mod tests {
                 pid,
                 mk_batch(
                     pid,
-                    "opencode",
+                    "openai",
                     Some(&rid),
                     t0 + Duration::seconds(10),
                     false,
@@ -26799,7 +26772,7 @@ mod tests {
             "p302",
             mk_batch(
                 "p302",
-                "opencode",
+                "openai",
                 Some("router-302"),
                 t0,
                 false,
@@ -26965,7 +26938,7 @@ mod tests {
             &hub,
             &actor,
             "p304",
-            mk_batch("p304", "opencode", Some("router-304"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
+            mk_batch("p304", "openai", Some("router-304"), t0 + Duration::seconds(10), false, Value::Null, json!([])),
         )
         .await
         .unwrap();
@@ -26992,7 +26965,7 @@ mod tests {
             "p304",
             mk_batch(
                 "p304",
-                "opencode",
+                "openai",
                 Some("router-304"),
                 t0 + Duration::seconds(15),
                 false,
@@ -27021,7 +26994,7 @@ mod tests {
             "p305",
             mk_batch(
                 "p305",
-                "opencode",
+                "openai",
                 Some("router-305"),
                 t0,
                 false,
@@ -27114,7 +27087,7 @@ mod tests {
             "p306",
             mk_batch(
                 "p306",
-                "opencode",
+                "openai",
                 Some("router-306"),
                 t0,
                 false,
@@ -27167,7 +27140,7 @@ mod tests {
             "p306",
             mk_batch(
                 "p306",
-                "opencode",
+                "openai",
                 Some("router-306"),
                 t0 + Duration::seconds(10),
                 false,
@@ -27184,7 +27157,7 @@ mod tests {
             "p306",
             mk_batch(
                 "p306",
-                "opencode",
+                "openai",
                 Some("router-306"),
                 t0 + Duration::seconds(15),
                 false,
@@ -27206,14 +27179,14 @@ mod tests {
         );
         assert!(get_provider(&hub, &actor, "p306").await.unwrap().accounts.iter().any(|a| a.id == "p306:x" && !a.is_preferred));
 
-        // A307: Delayed legacy v0 `opencode-go` poll after widening to `opencode` MUST NOT wipe `codex`!
+        // A delayed Go poll cannot replace the Codex preference or populate a foreign lane.
         ingest_observations(
             &hub,
             &actor,
             "p307",
             mk_batch(
                 "p307",
-                "opencode",
+                "openai",
                 Some("router-307"),
                 t0 + Duration::seconds(20),
                 false,
@@ -27226,7 +27199,6 @@ mod tests {
                 }),
                 json!([
                     {"provider_id": "p307", "id": "p307:c", "source_account_id": "c", "display_name": "c", "lane": "codex", "enabled": true, "is_preferred": true},
-                    {"provider_id": "p307", "id": "p307:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -27261,7 +27233,7 @@ mod tests {
             Some("p307:c"),
             "A307: delayed v0 opencode-go poll must not wipe codex"
         );
-        assert_eq!(r307.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("p307:g"));
+        assert!(!r307.policy.applied_preferred_by_lane.contains_key("opencode-go"));
         assert!(get_provider(&hub, &actor, "p307").await.unwrap().accounts.iter().any(|a| a.id == "p307:c" && a.is_preferred));
 
         // A308: On a headerless router, select `U`, then legacy v0 poll explicitly clearing `U`,
@@ -27369,7 +27341,7 @@ mod tests {
             "p309",
             mk_batch(
                 "p309",
-                "opencode",
+                "openai",
                 Some("router-309"),
                 t0,
                 false,
@@ -27385,7 +27357,7 @@ mod tests {
             "p309",
             mk_batch(
                 "p309",
-                "opencode",
+                "openai",
                 Some("router-309"),
                 t0 + Duration::seconds(10),
                 false,
@@ -27541,7 +27513,7 @@ mod tests {
             "p315",
             mk_batch(
                 "p315",
-                "opencode",
+                "opencode-go",
                 Some("router-315"),
                 t0,
                 false,
@@ -27554,7 +27526,6 @@ mod tests {
                 }),
                 json!([
                     {"provider_id": "p315", "id": "p315:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false},
-                    {"provider_id": "p315", "id": "p315:c", "source_account_id": "c", "display_name": "c", "lane": "codex", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -27615,7 +27586,7 @@ mod tests {
                 target_host: None,
                 target_user: None,
                 target_router_id: Some("router-315".into()),
-                command: ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane: "codex".into() }),
+                command: ProviderCommand::Routing(RoutingCommand::ClearLaneOverride { lane: "opencode-go".into() }),
             },
         )
         .await;
@@ -27630,7 +27601,7 @@ mod tests {
             "p316",
             mk_batch(
                 "p316",
-                "opencode",
+                "openai",
                 None,
                 t0,
                 false,
@@ -27646,7 +27617,7 @@ mod tests {
             "p316",
             mk_batch(
                 "p316",
-                "opencode",
+                "openai",
                 Some("router-316"),
                 t0 + Duration::seconds(10),
                 false,
@@ -27678,7 +27649,7 @@ mod tests {
             "p317",
             mk_batch(
                 "p317",
-                "opencode",
+                "openai",
                 Some("router-317"),
                 t0,
                 false,
@@ -27843,7 +27814,7 @@ mod tests {
             "p319",
             mk_batch(
                 "p319",
-                "opencode",
+                "openai",
                 Some("router-319"),
                 t0 + Duration::seconds(10),
                 false,
@@ -27900,7 +27871,7 @@ mod tests {
             "p320",
             mk_batch(
                 "p320",
-                "opencode",
+                "openai",
                 Some("router-320"),
                 t0,
                 false,
@@ -28054,7 +28025,7 @@ mod tests {
             "p322",
             mk_batch(
                 "p322",
-                "opencode",
+                "openai",
                 Some("router-322"),
                 t0,
                 false,
@@ -28108,7 +28079,7 @@ mod tests {
             "p322",
             mk_batch(
                 "p322",
-                "opencode",
+                "openai",
                 Some("router-322"),
                 t0 + Duration::seconds(10),
                 false,
@@ -28125,7 +28096,7 @@ mod tests {
             "p322",
             mk_batch(
                 "p322",
-                "opencode",
+                "openai",
                 Some("router-322"),
                 t0 + Duration::seconds(5),
                 false,
@@ -28154,7 +28125,7 @@ mod tests {
             "p322",
             mk_batch(
                 "p322",
-                "opencode",
+                "openai",
                 Some("router-322"),
                 t0 + Duration::seconds(20),
                 false,
@@ -28310,7 +28281,7 @@ mod tests {
             "r43_1",
             mk_batch(
                 "r43_1",
-                "opencode",
+                "openai",
                 Some("router-r43-1"),
                 t0,
                 false,
@@ -28333,7 +28304,7 @@ mod tests {
             "r43_1",
             mk_batch(
                 "r43_1",
-                "opencode",
+                "openai",
                 Some("router-r43-1"),
                 t0 + Duration::seconds(10),
                 false,
@@ -28350,7 +28321,7 @@ mod tests {
             "r43_1",
             mk_batch(
                 "r43_1",
-                "opencode",
+                "openai",
                 Some("router-r43-1"),
                 t0 + Duration::seconds(20),
                 false,
@@ -28373,7 +28344,7 @@ mod tests {
             "r43_1",
             mk_batch(
                 "r43_1",
-                "opencode",
+                "openai",
                 Some("router-r43-1"),
                 t0 + Duration::seconds(5),
                 false,
@@ -28403,7 +28374,7 @@ mod tests {
             "r43_2",
             mk_batch(
                 "r43_2",
-                "opencode",
+                "openai",
                 Some("router-r43-2"),
                 t0,
                 false,
@@ -28426,7 +28397,7 @@ mod tests {
             "r43_2",
             mk_batch(
                 "r43_2",
-                "opencode",
+                "openai",
                 Some("router-r43-2"),
                 t0 + Duration::seconds(10),
                 false,
@@ -28443,7 +28414,7 @@ mod tests {
             "r43_2",
             mk_batch(
                 "r43_2",
-                "opencode",
+                "openai",
                 Some("router-r43-2"),
                 t0 + Duration::seconds(5),
                 false,
@@ -28513,7 +28484,7 @@ mod tests {
             "r43_3",
             mk_batch(
                 "r43_3",
-                "opencode",
+                "opencode-go",
                 None,
                 t0 + Duration::seconds(10),
                 false,
@@ -28521,11 +28492,10 @@ mod tests {
                     "provider_id": "r43_3", "revision": 5, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "r43_3:g", "applied_preferred_by_lane": {"codex": "r43_3:c", "opencode-go": "r43_3:g"} },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "r43_3:g", "applied_preferred_by_lane": {"opencode-go": "r43_3:g"} },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
                 json!([
-                    {"provider_id": "r43_3", "id": "r43_3:c", "source_account_id": "c", "display_name": "c", "lane": "codex", "enabled": true, "is_preferred": true},
                     {"provider_id": "r43_3", "id": "r43_3:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": true}
                 ]),
             ),
@@ -28709,7 +28679,7 @@ mod tests {
             "r43_6",
             mk_batch(
                 "r43_6",
-                "opencode",
+                "openai",
                 Some("router-r43-6-old"),
                 t0,
                 false,
@@ -28764,7 +28734,7 @@ mod tests {
             "r43_6",
             mk_batch(
                 "r43_6",
-                "opencode",
+                "openai",
                 Some("router-r43-6-new"),
                 t0 + Duration::seconds(10),
                 true,
@@ -28841,7 +28811,7 @@ mod tests {
             "r44_1",
             mk_batch(
                 "r44_1",
-                "opencode",
+                "openai",
                 Some("router-r44-1"),
                 t0,
                 false,
@@ -28864,7 +28834,7 @@ mod tests {
             "r44_1",
             mk_batch(
                 "r44_1",
-                "opencode",
+                "openai",
                 Some("router-r44-1"),
                 t0 + Duration::seconds(10),
                 false,
@@ -28881,7 +28851,7 @@ mod tests {
             "r44_1",
             mk_batch(
                 "r44_1",
-                "opencode",
+                "openai",
                 Some("router-r44-1"),
                 t0 + Duration::seconds(20),
                 false,
@@ -28904,7 +28874,7 @@ mod tests {
             "r44_1",
             mk_batch(
                 "r44_1",
-                "opencode",
+                "openai",
                 Some("router-r44-1"),
                 t0 + Duration::seconds(5),
                 false,
@@ -28935,7 +28905,7 @@ mod tests {
             "r44_2",
             mk_batch(
                 "r44_2",
-                "opencode",
+                "openai",
                 Some("router-r44-2"),
                 t0,
                 false,
@@ -28960,7 +28930,7 @@ mod tests {
             "r44_2",
             mk_batch(
                 "r44_2",
-                "opencode",
+                "openai",
                 Some("router-r44-2"),
                 t0 + Duration::seconds(10),
                 false,
@@ -29035,7 +29005,7 @@ mod tests {
             "r44_3",
             mk_batch(
                 "r44_3",
-                "opencode",
+                "opencode-go",
                 None,
                 t0 + Duration::seconds(10),
                 false,
@@ -29415,7 +29385,7 @@ mod tests {
             "r45_5",
             mk_batch(
                 "r45_5",
-                "opencode",
+                "openai",
                 Some("router-r45-5"),
                 t0,
                 false,
@@ -29440,7 +29410,7 @@ mod tests {
             "r45_5",
             mk_batch(
                 "r45_5",
-                "opencode",
+                "openai",
                 Some("router-r45-5"),
                 t0 + Duration::seconds(10),
                 false,
@@ -29477,7 +29447,7 @@ mod tests {
             "r45_5",
             mk_batch(
                 "r45_5",
-                "opencode",
+                "openai",
                 Some("router-r45-5"),
                 t0 + Duration::seconds(5),
                 false,
@@ -29507,7 +29477,7 @@ mod tests {
             "r45_6",
             mk_batch(
                 "r45_6",
-                "opencode",
+                "openai",
                 Some("router-r45-6"),
                 t0,
                 false,
@@ -29529,7 +29499,7 @@ mod tests {
             "r45_6",
             mk_batch(
                 "r45_6",
-                "opencode",
+                "openai",
                 Some("router-r45-6"),
                 t0 + Duration::seconds(10),
                 false,
@@ -29545,7 +29515,7 @@ mod tests {
             "r45_6",
             mk_batch(
                 "r45_6",
-                "opencode",
+                "openai",
                 Some("router-r45-6"),
                 t0 + Duration::seconds(20),
                 false,
@@ -29567,7 +29537,7 @@ mod tests {
             "r45_6",
             mk_batch(
                 "r45_6",
-                "opencode",
+                "openai",
                 Some("router-r45-6"),
                 t0 + Duration::seconds(5),
                 false,
@@ -29597,7 +29567,7 @@ mod tests {
             "r45_7",
             mk_batch(
                 "r45_7",
-                "opencode",
+                "openai",
                 Some("router-r45-7"),
                 t0,
                 false,
@@ -29620,7 +29590,7 @@ mod tests {
                 "r45_7",
                 mk_batch(
                     "r45_7",
-                    "opencode",
+                    "openai",
                     Some("router-r45-7"),
                     t0 + Duration::seconds(dt),
                     false,
@@ -29637,7 +29607,7 @@ mod tests {
             "r45_7",
             mk_batch(
                 "r45_7",
-                "opencode",
+                "openai",
                 Some("router-r45-7"),
                 t0 + Duration::seconds(5),
                 false,
@@ -29747,7 +29717,7 @@ mod tests {
             "r45_9",
             mk_batch(
                 "r45_9",
-                "opencode",
+                "openai",
                 Some("router-r45-9"),
                 t0,
                 false,
@@ -29755,12 +29725,12 @@ mod tests {
                     "provider_id": "r45_9", "router_id": "router-r45-9", "revision": 5, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "r45_9:g", "applied_preferred_by_lane": {"opencode-go": "r45_9:g"} },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "r45_9:g", "applied_preferred_by_lane": {"codex": "r45_9:g"} },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
                 json!([
                     {"provider_id": "r45_9", "id": "r45_9:u", "source_account_id": "u", "display_name": "u", "lane": null, "enabled": true, "is_preferred": false},
-                    {"provider_id": "r45_9", "id": "r45_9:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": true}
+                    {"provider_id": "r45_9", "id": "r45_9:g", "source_account_id": "g", "display_name": "g", "lane": "codex", "enabled": true, "is_preferred": true}
                 ]),
             ),
         )
@@ -29801,11 +29771,7 @@ mod tests {
             Some("r45_9:u"),
             "R45.9: positively confirmed codex lane in receipt must be projected"
         );
-        assert_eq!(
-            r45_9.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str),
-            Some("r45_9:g"),
-            "R45.9: omitted opencode-go lane must remain intact"
-        );
+        assert!(!r45_9.policy.applied_preferred_by_lane.contains_key("opencode-go"));
         assert!(
             get_provider(&hub, &actor, "r45_9").await.unwrap().accounts.iter().any(|a| a.id == "r45_9:u" && a.is_preferred),
             "R45.9: confirmed account U must be marked preferred"
@@ -29858,7 +29824,7 @@ mod tests {
             "r45_10",
             mk_batch(
                 "r45_10",
-                "opencode",
+                "opencode-go",
                 Some("router-r45-10"),
                 t0 + Duration::seconds(10),
                 false,
@@ -29999,7 +29965,7 @@ mod tests {
             "r46_3",
             mk_batch(
                 "r46_3",
-                "opencode",
+                "openai",
                 Some("router-r46-3"),
                 t0,
                 false,
@@ -30025,7 +29991,7 @@ mod tests {
             "r46_3",
             mk_batch(
                 "r46_3",
-                "opencode",
+                "openai",
                 Some("router-r46-3"),
                 t0 + Duration::seconds(10),
                 false,
@@ -30051,7 +30017,7 @@ mod tests {
             "r46_3",
             mk_batch(
                 "r46_3",
-                "opencode",
+                "openai",
                 Some("router-r46-3"),
                 t0 + Duration::seconds(5),
                 false,
@@ -30082,7 +30048,7 @@ mod tests {
             "r46_4",
             mk_batch(
                 "r46_4",
-                "opencode",
+                "openai",
                 Some("router-r46-4"),
                 t0,
                 false,
@@ -30105,7 +30071,7 @@ mod tests {
             "r46_4",
             mk_batch(
                 "r46_4",
-                "opencode",
+                "openai",
                 Some("router-r46-4"),
                 t0 + Duration::seconds(10),
                 false,
@@ -30139,7 +30105,7 @@ mod tests {
             "r46_5",
             mk_batch(
                 "r46_5",
-                "opencode",
+                "openai",
                 Some("router-r46-5"),
                 t0,
                 true,
@@ -30162,7 +30128,7 @@ mod tests {
             "r46_5",
             mk_batch(
                 "r46_5",
-                "opencode",
+                "openai",
                 Some("router-r46-5"),
                 t0 + Duration::seconds(10),
                 true,
@@ -30178,7 +30144,7 @@ mod tests {
             &hub,
             &actor,
             "r46_5",
-            mk_batch("r46_5", "opencode", Some("router-r46-5"), t0 + Duration::seconds(20), true, true, Value::Null, json!([])),
+            mk_batch("r46_5", "openai", Some("router-r46-5"), t0 + Duration::seconds(20), true, true, Value::Null, json!([])),
         )
         .await
         .unwrap();
@@ -30190,7 +30156,7 @@ mod tests {
             "r46_5",
             mk_batch(
                 "r46_5",
-                "opencode",
+                "openai",
                 Some("router-r46-5"),
                 t0 + Duration::seconds(5),
                 false,
@@ -30220,7 +30186,7 @@ mod tests {
             "r46_6",
             mk_batch(
                 "r46_6",
-                "opencode",
+                "openai",
                 None,
                 t0,
                 false,
@@ -30237,7 +30203,7 @@ mod tests {
             "r46_6",
             mk_batch(
                 "r46_6",
-                "opencode",
+                "openai",
                 None,
                 t0 + Duration::seconds(10),
                 false,
@@ -30253,7 +30219,7 @@ mod tests {
             &ProviderDescriptor {
                 id: "r46_6".into(),
                 label: "r46_6".into(),
-                family: "opencode".into(),
+                family: "openai".into(),
                 mode: AdapterMode::Live,
                 verification: Verification::LiveVerified,
                 router_id: Some("router-r46-6".into()),
@@ -30272,7 +30238,7 @@ mod tests {
             "r46_6",
             mk_batch(
                 "r46_6",
-                "opencode",
+                "openai",
                 Some("router-r46-6"),
                 t0 + Duration::seconds(5),
                 false,
@@ -30503,7 +30469,7 @@ mod tests {
             "r47_2",
             mk_batch(
                 "r47_2",
-                "opencode",
+                "openai",
                 Some("router-r47-2"),
                 t0,
                 false,
@@ -30530,7 +30496,7 @@ mod tests {
             "r47_2",
             mk_batch(
                 "r47_2",
-                "opencode",
+                "openai",
                 None,
                 t0 + Duration::seconds(10),
                 false,
@@ -30554,7 +30520,7 @@ mod tests {
             "r47_2",
             mk_batch(
                 "r47_2",
-                "opencode",
+                "openai",
                 Some("router-r47-2"),
                 t0 + Duration::seconds(15),
                 false,
@@ -30585,7 +30551,7 @@ mod tests {
             "r47_3",
             mk_batch(
                 "r47_3",
-                "opencode",
+                "openai",
                 Some("router-r47-3"),
                 t0,
                 true,
@@ -30611,7 +30577,7 @@ mod tests {
             "r47_3",
             mk_batch(
                 "r47_3",
-                "opencode",
+                "openai",
                 Some("router-r47-3"),
                 t0 + Duration::seconds(20),
                 true,
@@ -30642,7 +30608,7 @@ mod tests {
             "r47_3",
             mk_batch(
                 "r47_3",
-                "opencode",
+                "openai",
                 Some("router-r47-3"),
                 t0 + Duration::seconds(5),
                 false,
@@ -30729,7 +30695,7 @@ mod tests {
             "r48_2",
             mk_batch(
                 "r48_2",
-                "opencode",
+                "openai",
                 Some("router-r48-2"),
                 t0,
                 true,
@@ -30756,7 +30722,7 @@ mod tests {
             "r48_2",
             mk_batch(
                 "r48_2",
-                "opencode",
+                "openai",
                 Some("router-r48-2"),
                 t0 + Duration::seconds(10),
                 true,
@@ -30780,7 +30746,7 @@ mod tests {
             "r48_2",
             mk_batch(
                 "r48_2",
-                "opencode",
+                "openai",
                 Some("router-r48-2"),
                 t0 + Duration::seconds(20),
                 true,
@@ -30807,7 +30773,7 @@ mod tests {
             "r48_2",
             mk_batch(
                 "r48_2",
-                "opencode",
+                "openai",
                 Some("router-r48-2"),
                 t0 + Duration::seconds(5),
                 false,
@@ -30844,7 +30810,7 @@ mod tests {
             "r48_3",
             mk_batch(
                 "r48_3",
-                "opencode",
+                "openai",
                 Some("router-r48-3"),
                 t0,
                 true,
@@ -30871,7 +30837,7 @@ mod tests {
             "r48_3",
             mk_batch(
                 "r48_3",
-                "opencode",
+                "openai",
                 Some("router-r48-3"),
                 t0 + Duration::seconds(10),
                 true,
@@ -30895,7 +30861,7 @@ mod tests {
             "r48_3",
             mk_batch(
                 "r48_3",
-                "opencode",
+                "openai",
                 Some("router-r48-3"),
                 t0 + Duration::seconds(30),
                 true,
@@ -30919,7 +30885,7 @@ mod tests {
             "r48_3",
             mk_batch(
                 "r48_3",
-                "opencode",
+                "openai",
                 Some("router-r48-3"),
                 t0 + Duration::seconds(20),
                 false,
@@ -30954,7 +30920,7 @@ mod tests {
             "r48_5",
             mk_batch(
                 "r48_5",
-                "opencode",
+                "openai",
                 Some("router-r48-5-a"),
                 t0,
                 true,
@@ -30976,7 +30942,7 @@ mod tests {
         .unwrap();
         let mut reset_batch = mk_batch(
             "r48_5",
-            "opencode",
+            "openai",
             Some("router-r48-5-b"),
             t0 + Duration::seconds(20),
             true,
@@ -31144,7 +31110,7 @@ mod tests {
             "r49_1",
             mk_batch(
                 "r49_1",
-                "opencode",
+                "openai",
                 Some("router-r49-1"),
                 t0,
                 true,
@@ -31172,7 +31138,7 @@ mod tests {
             "r49_1",
             mk_batch(
                 "r49_1",
-                "opencode",
+                "openai",
                 Some("router-r49-1"),
                 t0 + Duration::seconds(10),
                 true,
@@ -31193,7 +31159,7 @@ mod tests {
             "r49_1",
             mk_batch(
                 "r49_1",
-                "opencode",
+                "openai",
                 Some("router-r49-1"),
                 t0 + Duration::seconds(5),
                 false,
@@ -31308,7 +31274,7 @@ mod tests {
             "r49_4",
             mk_batch(
                 "r49_4",
-                "opencode",
+                "openai",
                 Some("router-r49-4"),
                 t0,
                 true,
@@ -31335,7 +31301,7 @@ mod tests {
                 "r49_4",
                 mk_batch(
                     "r49_4",
-                    "opencode",
+                    "openai",
                     Some("router-r49-4"),
                     t0 + Duration::seconds(secs),
                     true,
@@ -31360,7 +31326,7 @@ mod tests {
             "r49_4",
             mk_batch(
                 "r49_4",
-                "opencode",
+                "openai",
                 Some("router-r49-4"),
                 t0 + Duration::seconds(40),
                 true,
@@ -31387,7 +31353,7 @@ mod tests {
             "r49_4",
             mk_batch(
                 "r49_4",
-                "opencode",
+                "openai",
                 Some("router-r49-4"),
                 t0 + Duration::seconds(20),
                 false,
@@ -31421,7 +31387,7 @@ mod tests {
             "r49_5",
             mk_batch(
                 "r49_5",
-                "opencode",
+                "openai",
                 Some("router-r49-5"),
                 t0,
                 true,
@@ -31442,7 +31408,7 @@ mod tests {
             "r49_5",
             mk_batch(
                 "r49_5",
-                "opencode",
+                "openai",
                 Some("router-r49-5"),
                 t0 + Duration::seconds(10),
                 true,
@@ -31460,7 +31426,7 @@ mod tests {
             "r49_5",
             mk_batch(
                 "r49_5",
-                "opencode",
+                "openai",
                 Some("router-r49-5"),
                 t0 + Duration::seconds(20),
                 false,
@@ -31479,7 +31445,7 @@ mod tests {
             "r49_5",
             mk_batch(
                 "r49_5",
-                "opencode",
+                "openai",
                 Some("router-r49-5"),
                 t0 + Duration::seconds(30),
                 true,
@@ -31597,7 +31563,7 @@ mod tests {
             "r50_2",
             mk_batch(
                 "r50_2",
-                "opencode",
+                "openai",
                 Some("router-r50-2"),
                 t0,
                 true,
@@ -31624,7 +31590,7 @@ mod tests {
             "r50_2",
             mk_batch(
                 "r50_2",
-                "opencode",
+                "openai",
                 Some("router-r50-2"),
                 t0 + Duration::seconds(10),
                 true,
@@ -31642,7 +31608,7 @@ mod tests {
             "r50_2",
             mk_batch(
                 "r50_2",
-                "opencode",
+                "openai",
                 Some("router-r50-2"),
                 t0 + Duration::seconds(20),
                 true,
@@ -31669,7 +31635,7 @@ mod tests {
             "r50_2",
             mk_batch(
                 "r50_2",
-                "opencode",
+                "openai",
                 Some("router-r50-2"),
                 t0 + Duration::seconds(5),
                 false,
@@ -31703,7 +31669,7 @@ mod tests {
             "r50_3",
             mk_batch(
                 "r50_3",
-                "opencode",
+                "openai",
                 Some("router-r50-3"),
                 t0,
                 true,
@@ -31729,7 +31695,7 @@ mod tests {
             "r50_3",
             mk_batch(
                 "r50_3",
-                "opencode",
+                "openai",
                 Some("router-r50-3"),
                 t0 + Duration::seconds(10),
                 true,
@@ -31748,7 +31714,7 @@ mod tests {
             "r50_3",
             mk_batch(
                 "r50_3",
-                "opencode",
+                "openai",
                 Some("router-r50-3"),
                 t0 + Duration::seconds(5),
                 false,
@@ -31779,7 +31745,7 @@ mod tests {
             "r50_3",
             mk_batch(
                 "r50_3",
-                "opencode",
+                "openai",
                 Some("router-r50-3"),
                 t0 + Duration::seconds(15),
                 false,
@@ -31921,7 +31887,7 @@ mod tests {
             "r50_5",
             mk_batch(
                 "r50_5",
-                "opencode",
+                "openai",
                 Some("router-r50-5"),
                 t0,
                 true,
@@ -31948,7 +31914,7 @@ mod tests {
             "r50_5",
             mk_batch(
                 "r50_5",
-                "opencode",
+                "openai",
                 Some("router-r50-5"),
                 t0 + Duration::seconds(10),
                 true,
@@ -31966,7 +31932,7 @@ mod tests {
             "r50_5",
             mk_batch(
                 "r50_5",
-                "opencode",
+                "openai",
                 Some("router-r50-5"),
                 t0 + Duration::seconds(40),
                 false,
@@ -31990,7 +31956,7 @@ mod tests {
             "r50_5",
             mk_batch(
                 "r50_5",
-                "opencode",
+                "openai",
                 Some("router-r50-5"),
                 t0 + Duration::seconds(30),
                 true,
@@ -32008,7 +31974,7 @@ mod tests {
             "r50_5",
             mk_batch(
                 "r50_5",
-                "opencode",
+                "openai",
                 Some("router-r50-5"),
                 t0 + Duration::seconds(20),
                 false,
@@ -32150,7 +32116,7 @@ mod tests {
             "r51_oc",
             mk_batch(
                 "r51_oc",
-                "opencode",
+                "openai",
                 Some("router-r51-1"),
                 t0,
                 true,
@@ -32200,7 +32166,7 @@ mod tests {
             "r51_oc",
             mk_batch(
                 "r51_oc",
-                "opencode",
+                "openai",
                 Some("router-r51-1"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32218,7 +32184,7 @@ mod tests {
             "r51_oc",
             mk_batch(
                 "r51_oc",
-                "opencode",
+                "openai",
                 Some("router-r51-1"),
                 t0 + Duration::seconds(20),
                 true,
@@ -32245,7 +32211,7 @@ mod tests {
             "r51_oc",
             mk_batch(
                 "r51_oc",
-                "opencode",
+                "openai",
                 Some("router-r51-1"),
                 t0 + Duration::seconds(15),
                 false,
@@ -32312,7 +32278,7 @@ mod tests {
             "r51_3",
             mk_batch(
                 "r51_3",
-                "opencode",
+                "openai",
                 Some("router-r51-3"),
                 t0,
                 true,
@@ -32338,7 +32304,7 @@ mod tests {
             "r51_3",
             mk_batch(
                 "r51_3",
-                "opencode",
+                "openai",
                 Some("router-r51-3"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32371,7 +32337,7 @@ mod tests {
             "r51_4",
             mk_batch(
                 "r51_4",
-                "opencode",
+                "openai",
                 Some("router-r51-4"),
                 t0,
                 true,
@@ -32387,7 +32353,6 @@ mod tests {
                     {"provider_id": "r51_4", "id": "r51_4:x", "source_account_id": "x", "display_name": "x", "lane": "codex", "enabled": true, "is_preferred": false},
                     {"provider_id": "r51_4", "id": "r51_4:y", "source_account_id": "y", "display_name": "y", "lane": "codex", "enabled": true, "is_preferred": true},
                     {"provider_id": "r51_4", "id": "r51_4:z", "source_account_id": "z", "display_name": "z", "lane": "codex", "enabled": true, "is_preferred": false},
-                    {"provider_id": "r51_4", "id": "r51_4:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -32400,7 +32365,7 @@ mod tests {
             "r51_4",
             mk_batch(
                 "r51_4",
-                "opencode",
+                "openai",
                 Some("router-r51-4"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32409,7 +32374,6 @@ mod tests {
                 json!([
                     {"provider_id": "r51_4", "id": "r51_4:y", "source_account_id": "y", "display_name": "y", "lane": "codex", "enabled": true, "is_preferred": true},
                     {"provider_id": "r51_4", "id": "r51_4:z", "source_account_id": "z", "display_name": "z", "lane": "codex", "enabled": true, "is_preferred": false},
-                    {"provider_id": "r51_4", "id": "r51_4:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -32422,7 +32386,7 @@ mod tests {
             "r51_4",
             mk_batch(
                 "r51_4",
-                "opencode",
+                "openai",
                 Some("router-r51-4"),
                 t0 + Duration::seconds(5),
                 false,
@@ -32431,7 +32395,7 @@ mod tests {
                     "provider_id": "r51_4", "router_id": "router-r51-4", "revision": 9, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "r51_4:x", "applied_preferred_by_lane": {"codex": "r51_4:x", "opencode-go": "r51_4:g"} },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "r51_4:x", "applied_preferred_by_lane": {"codex": "r51_4:x"} },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
                 json!([]),
@@ -32446,7 +32410,7 @@ mod tests {
             "r51_4",
             mk_batch(
                 "r51_4",
-                "opencode",
+                "openai",
                 Some("router-r51-4"),
                 t0 + Duration::seconds(15),
                 false,
@@ -32468,11 +32432,6 @@ mod tests {
             r51_4.policy.applied_preferred_by_lane.get("codex").map(String::as_str),
             Some("r51_4:z"),
             "R51.4: valid rev-8 codex:Z must not be blocked by rejected rev-9 pruned X"
-        );
-        assert_eq!(
-            r51_4.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str),
-            Some("r51_4:g"),
-            "R51.4: accepted rev-9 opencode-go:G must stay protected"
         );
 
         // R51.5: Legacy native-cleanup branch (`proxy:` source_account_id, null source_publisher)
@@ -32636,7 +32595,7 @@ mod tests {
             "r52_1",
             mk_batch(
                 "r52_1",
-                "opencode",
+                "openai",
                 Some("router-r52-1"),
                 t0,
                 true,
@@ -32663,7 +32622,7 @@ mod tests {
             "r52_1",
             mk_batch(
                 "r52_1",
-                "opencode",
+                "openai",
                 Some("router-r52-1"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32681,7 +32640,7 @@ mod tests {
             "r52_1",
             mk_batch(
                 "r52_1",
-                "opencode",
+                "openai",
                 Some("router-r52-1"),
                 t0 + Duration::seconds(20),
                 true,
@@ -32708,7 +32667,7 @@ mod tests {
             "r52_1",
             mk_batch(
                 "r52_1",
-                "opencode",
+                "openai",
                 Some("router-r52-1"),
                 t0 + Duration::seconds(40),
                 true,
@@ -32729,7 +32688,7 @@ mod tests {
             "r52_1",
             mk_batch(
                 "r52_1",
-                "opencode",
+                "openai",
                 Some("router-r52-1"),
                 t0 + Duration::seconds(30),
                 false,
@@ -32767,7 +32726,7 @@ mod tests {
             "r52_2_oc",
             mk_batch(
                 "r52_2_oc",
-                "opencode",
+                "openai",
                 Some("router-r52-2"),
                 t0,
                 true,
@@ -32794,7 +32753,7 @@ mod tests {
             "r52_2_oc",
             mk_batch(
                 "r52_2_oc",
-                "opencode",
+                "openai",
                 Some("router-r52-2"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32811,7 +32770,7 @@ mod tests {
             "r52_2_oc",
             mk_batch(
                 "r52_2_oc",
-                "opencode",
+                "openai",
                 Some("router-r52-2"),
                 t0 + Duration::seconds(20),
                 true,
@@ -32877,7 +32836,7 @@ mod tests {
             "r52_3",
             mk_batch(
                 "r52_3",
-                "opencode",
+                "openai",
                 Some("router-r52-3"),
                 t0,
                 true,
@@ -32903,7 +32862,7 @@ mod tests {
             "r52_3",
             mk_batch(
                 "r52_3",
-                "opencode",
+                "openai",
                 Some("router-r52-3"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32957,7 +32916,7 @@ mod tests {
             "r52_4",
             mk_batch(
                 "r52_4",
-                "opencode",
+                "openai",
                 Some("router-r52-4"),
                 t0,
                 true,
@@ -32973,7 +32932,6 @@ mod tests {
                     {"provider_id": "r52_4", "id": "r52_4:x", "source_account_id": "x", "display_name": "x", "lane": "codex", "enabled": true, "is_preferred": false},
                     {"provider_id": "r52_4", "id": "r52_4:y", "source_account_id": "y", "display_name": "y", "lane": "codex", "enabled": true, "is_preferred": true},
                     {"provider_id": "r52_4", "id": "r52_4:z", "source_account_id": "z", "display_name": "z", "lane": "codex", "enabled": true, "is_preferred": false},
-                    {"provider_id": "r52_4", "id": "r52_4:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -32986,7 +32944,7 @@ mod tests {
             "r52_4",
             mk_batch(
                 "r52_4",
-                "opencode",
+                "openai",
                 Some("router-r52-4"),
                 t0 + Duration::seconds(10),
                 true,
@@ -32995,7 +32953,6 @@ mod tests {
                 json!([
                     {"provider_id": "r52_4", "id": "r52_4:y", "source_account_id": "y", "display_name": "y", "lane": "codex", "enabled": true, "is_preferred": true},
                     {"provider_id": "r52_4", "id": "r52_4:z", "source_account_id": "z", "display_name": "z", "lane": "codex", "enabled": true, "is_preferred": false},
-                    {"provider_id": "r52_4", "id": "r52_4:g", "source_account_id": "g", "display_name": "g", "lane": "opencode-go", "enabled": true, "is_preferred": false}
                 ]),
             ),
         )
@@ -33019,7 +32976,7 @@ mod tests {
             "r52_4",
             mk_batch(
                 "r52_4",
-                "opencode",
+                "openai",
                 Some("router-r52-4"),
                 t0 + Duration::seconds(5),
                 false,
@@ -33028,7 +32985,7 @@ mod tests {
                     "provider_id": "r52_4", "router_id": "router-r52-4", "revision": 9, "revision_observed": true,
                     "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                     "preferences_observed": true, "rolling_starter_observed": true,
-                    "policy": { "strategy": "fill_first", "preferred_account_id": "r52_4:x", "applied_preferred_by_lane": {"codex": "r52_4:x", "opencode-go": "r52_4:g"} },
+                    "policy": { "strategy": "fill_first", "preferred_account_id": "r52_4:x", "applied_preferred_by_lane": {"codex": "r52_4:x"} },
                     "rolling_starter": RollingWindowStarterConfig::default(), "clients": [], "lockouts": [], "recent_logs": []
                 }),
                 json!([]),
@@ -33043,7 +33000,7 @@ mod tests {
             "r52_4",
             mk_batch(
                 "r52_4",
-                "opencode",
+                "openai",
                 Some("router-r52-4"),
                 t0 + Duration::seconds(15),
                 false,
@@ -33066,7 +33023,6 @@ mod tests {
             Some("r52_4:z"),
             "R52.4: rejecting rev-9 pruned X must preserve codex rev-8 watermark against delayed rev-7 poll"
         );
-        assert_eq!(r52_4.policy.applied_preferred_by_lane.get("opencode-go").map(String::as_str), Some("r52_4:g"));
 
         // R52.5: Real wire keys — Spillway mirror uses `<provider>:<wire>` (`r52_5:x`, host="spillway"),
         // native push uses `<provider>:<host>:<user>:<wire>` (`r52_5:atlas:can:x`, source_account_id="x").
@@ -33074,7 +33030,7 @@ mod tests {
         // t50 native omission MUST remove BOTH the native row AND the Spillway mirror row!
         let mut t40_sp = mk_batch(
             "r52_5",
-            "opencode",
+            "openai",
             None,
             t0 + Duration::seconds(40),
             false,
@@ -33092,7 +33048,7 @@ mod tests {
             "r52_5",
             mk_batch(
                 "r52_5",
-                "opencode",
+                "openai",
                 None,
                 t0 + Duration::seconds(30),
                 true,
@@ -33112,7 +33068,7 @@ mod tests {
             "r52_5",
             mk_batch(
                 "r52_5",
-                "opencode",
+                "openai",
                 None,
                 t0 + Duration::seconds(50),
                 true,
@@ -33136,7 +33092,7 @@ mod tests {
             "r52_5b",
             mk_batch(
                 "r52_5b",
-                "opencode",
+                "openai",
                 None,
                 t0 + Duration::seconds(30),
                 true,
@@ -33152,7 +33108,7 @@ mod tests {
         .unwrap();
         let mut t40_sp_b = mk_batch(
             "r52_5b",
-            "opencode",
+            "openai",
             None,
             t0 + Duration::seconds(40),
             false,
@@ -33170,7 +33126,7 @@ mod tests {
             "r52_5b",
             mk_batch(
                 "r52_5b",
-                "opencode",
+                "openai",
                 None,
                 t0 + Duration::seconds(50),
                 true,
@@ -33278,7 +33234,7 @@ mod tests {
             "r53_a",
             mk_batch(
                 "r53_a",
-                "opencode",
+                "openai",
                 Some("router-r53-2"),
                 "atlas",
                 t0,
@@ -33306,7 +33262,7 @@ mod tests {
             "r53_a",
             mk_batch(
                 "r53_a",
-                "opencode",
+                "openai",
                 Some("router-r53-2"),
                 "atlas",
                 t0 + Duration::seconds(10),
@@ -33390,7 +33346,7 @@ mod tests {
             "r53_4",
             mk_batch(
                 "r53_4",
-                "opencode",
+                "openai",
                 Some("router-r53-4"),
                 "atlas",
                 t0,
@@ -33412,7 +33368,7 @@ mod tests {
             "r53_4",
             mk_batch(
                 "r53_4",
-                "opencode",
+                "openai",
                 Some("router-r53-4"),
                 "atlas",
                 t0 + Duration::seconds(10),
@@ -33431,7 +33387,7 @@ mod tests {
             "r53_4",
             mk_batch(
                 "r53_4",
-                "opencode",
+                "openai",
                 Some("router-r53-4"),
                 "atlas",
                 t0 + Duration::seconds(40),
@@ -33459,7 +33415,7 @@ mod tests {
             "r53_4",
             mk_batch(
                 "r53_4",
-                "opencode",
+                "openai",
                 Some("router-r53-4"),
                 "atlas",
                 t0 + Duration::seconds(20),
@@ -33481,7 +33437,7 @@ mod tests {
             "r53_4",
             mk_batch(
                 "r53_4",
-                "opencode",
+                "openai",
                 Some("router-r53-4"),
                 "atlas",
                 t0 + Duration::seconds(30),
@@ -33516,7 +33472,7 @@ mod tests {
         // and MUST be deleted when host B later also omits X!
         let mut sp53_5 = mk_batch(
             "r53_5",
-            "opencode",
+            "openai",
             None,
             "spillway",
             t0 + Duration::seconds(10),
@@ -33535,7 +33491,7 @@ mod tests {
             "r53_5",
             mk_batch(
                 "r53_5",
-                "opencode",
+                "openai",
                 None,
                 "host-a",
                 t0 + Duration::seconds(20),
@@ -33554,7 +33510,7 @@ mod tests {
             "r53_5",
             mk_batch(
                 "r53_5",
-                "opencode",
+                "openai",
                 None,
                 "host-b",
                 t0 + Duration::seconds(25),
@@ -33571,7 +33527,7 @@ mod tests {
             &hub,
             &actor,
             "r53_5",
-            mk_batch("r53_5", "opencode", None, "host-a", t0 + Duration::seconds(30), true, true, Value::Null, json!([])),
+            mk_batch("r53_5", "openai", None, "host-a", t0 + Duration::seconds(30), true, true, Value::Null, json!([])),
         )
         .await
         .unwrap();
@@ -33585,7 +33541,7 @@ mod tests {
             &hub,
             &actor,
             "r53_5",
-            mk_batch("r53_5", "opencode", None, "host-b", t0 + Duration::seconds(40), true, true, Value::Null, json!([])),
+            mk_batch("r53_5", "openai", None, "host-b", t0 + Duration::seconds(40), true, true, Value::Null, json!([])),
         )
         .await
         .unwrap();
@@ -33602,7 +33558,7 @@ mod tests {
             "r53_6",
             mk_batch(
                 "r53_6",
-                "opencode",
+                "openai",
                 None,
                 "atlas",
                 t0 + Duration::seconds(30),
@@ -33618,13 +33574,13 @@ mod tests {
             &hub,
             &actor,
             "r53_6",
-            mk_batch("r53_6", "opencode", None, "atlas", t0 + Duration::seconds(50), true, true, Value::Null, json!([])),
+            mk_batch("r53_6", "openai", None, "atlas", t0 + Duration::seconds(50), true, true, Value::Null, json!([])),
         )
         .await
         .unwrap();
         let mut delayed_sp = mk_batch(
             "r53_6",
-            "opencode",
+            "openai",
             None,
             "spillway",
             t0 + Duration::seconds(40),
@@ -33759,7 +33715,7 @@ mod tests {
             "r54_2",
             mk_batch(
                 "r54_2",
-                "opencode",
+                "openai",
                 Some("router-r54-2"),
                 "atlas",
                 Some("fleetix-agent-proxy"),
@@ -33787,7 +33743,7 @@ mod tests {
             "r54_2",
             mk_batch(
                 "r54_2",
-                "opencode",
+                "openai",
                 Some("router-r54-2"),
                 "atlas",
                 Some("fleetix-agent-proxy"),
@@ -33821,7 +33777,7 @@ mod tests {
         // `pub-b` still reports X!
         let mut sp54_3 = mk_batch(
             "r54_3",
-            "opencode",
+            "openai",
             None,
             "spillway",
             Some("spillway-proxy"),
@@ -33838,7 +33794,7 @@ mod tests {
             "r54_3",
             mk_batch(
                 "r54_3",
-                "opencode",
+                "openai",
                 None,
                 "atlas",
                 Some("pub-a"),
@@ -33856,7 +33812,7 @@ mod tests {
             "r54_3",
             mk_batch(
                 "r54_3",
-                "opencode",
+                "openai",
                 None,
                 "atlas",
                 Some("pub-b"),
@@ -33872,7 +33828,7 @@ mod tests {
             &hub,
             &actor,
             "r54_3",
-            mk_batch("r54_3", "opencode", None, "atlas", Some("pub-a"), t0 + Duration::seconds(20), true, Value::Null, json!([])),
+            mk_batch("r54_3", "openai", None, "atlas", Some("pub-a"), t0 + Duration::seconds(20), true, Value::Null, json!([])),
         )
         .await
         .unwrap();
@@ -33890,7 +33846,7 @@ mod tests {
             "r54_4",
             mk_batch(
                 "r54_4",
-                "opencode",
+                "openai",
                 Some("router-r54-4"),
                 "atlas",
                 Some("fleetix-agent-proxy"),
@@ -33908,7 +33864,7 @@ mod tests {
             "r54_4",
             mk_batch(
                 "r54_4",
-                "opencode",
+                "openai",
                 Some("router-r54-4"),
                 "atlas",
                 Some("fleetix-agent-proxy"),
@@ -33926,7 +33882,7 @@ mod tests {
             "r54_4",
             mk_batch(
                 "r54_4",
-                "opencode",
+                "openai",
                 Some("router-r54-4"),
                 "atlas",
                 Some("fleetix-agent-proxy"),
@@ -33940,7 +33896,7 @@ mod tests {
         .unwrap();
         let mut delayed_r54_4 = mk_batch(
             "r54_4",
-            "opencode",
+            "openai",
             Some("router-r54-4"),
             "spillway",
             Some("spillway-proxy"),
@@ -37461,7 +37417,7 @@ mod tests {
             "r62_3",
             mk_batch(
                 "r62_3",
-                "opencode",
+                "openai",
                 "atlas",
                 Some("pub-a"),
                 t1,
@@ -37480,7 +37436,7 @@ mod tests {
             "r62_3",
             mk_batch(
                 "r62_3",
-                "opencode",
+                "openai",
                 "atlas",
                 Some("pub-a"),
                 t2,

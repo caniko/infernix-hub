@@ -1506,7 +1506,7 @@ impl Proxy {
         account: &mut Account,
         project: &mut Option<String>,
         origin_override: Option<&reqwest::Url>,
-    ) -> Result<(Vec<QuotaWindow>, bool), Box<AccountError>> {
+    ) -> Result<GoogleQuotaProbe, Box<AccountError>> {
         use integrations::providers::antigravity;
         let hosts = self.antigravity_hosts(origin_override.or(account.base.as_ref()));
         let request = |url, access: &str, project: Option<&str>| {
@@ -1521,83 +1521,73 @@ impl Proxy {
         let mut renewed = false;
         let mut failure: Option<Box<AccountError>> = None;
         let mut received = false;
-        for (op, parse) in [
-            ("retrieveUserQuotaSummary", antigravity::parse_antigravity_summary as fn(&Value, _) -> _),
-            ("fetchAvailableModels", antigravity::parse_antigravity_models_fallback),
-        ] {
-            let urls: Vec<_> = hosts
-                .iter()
-                .cloned()
-                .map(|mut url| {
-                    url.set_path(&format!("{}/v1internal:{op}", url.path().trim_end_matches('/')));
-                    url
-                })
-                .collect();
-            let mut windows = Vec::new();
-            let mut pending = urls.clone();
+        // Establish whether the primary can answer before consulting the secondary.
+        let attempts =
+            || hosts.iter().flat_map(|host| [("retrieveUserQuotaSummary", true), ("fetchAvailableModels", false)].map(|op| (host, op)));
+        let mut pending = attempts();
+        while let Some((host, (op, summary))) = pending.next() {
+            let mut url = host.clone();
+            url.set_path(&format!("{}/v1internal:{op}", url.path().trim_end_matches('/')));
             loop {
                 let at = Utc::now();
-                let reads = futures_util::future::join_all(pending.iter().map(|url| async {
-                    quota_response_json(account, request(url.clone(), &account.access, project.as_deref()).send().await).await
-                }))
-                .await;
-                let mut retry = Vec::new();
-                for (url, response) in pending.into_iter().zip(reads) {
-                    match response {
-                        Ok(raw) => {
-                            received = true;
-                            windows.extend(parse(&raw, at));
+                let response = quota_response_json(account, request(url.clone(), &account.access, project.as_deref()).send().await).await;
+                match response {
+                    Ok(raw) => {
+                        received = true;
+                        let (windows, disabled_keys) = if summary {
+                            antigravity::parse_antigravity_summary_detail(&raw, at)
+                        } else {
+                            (antigravity::parse_antigravity_models_fallback(&raw, at), BTreeSet::new())
+                        };
+                        let has_evidence = windows.iter().any(|w| quota_evidence(w) || (summary && w.resets_at.is_some()));
+                        if has_evidence || !disabled_keys.is_empty() {
+                            return Ok(GoogleQuotaProbe { windows, summary, disabled_keys });
                         }
-                        Err(err)
-                            if matches!(err.http_status, Some(401 | 403))
-                                && err.kind == AccountErrorKind::AuthExpired
-                                && !renewed
-                                && account.refresh.is_some() =>
+                        break;
+                    }
+                    Err(err)
+                        if matches!(err.http_status, Some(401 | 403))
+                            && err.kind == AccountErrorKind::AuthExpired
+                            && !renewed
+                            && account.refresh.is_some() =>
+                    {
+                        renewed = true;
+                        let fresh = match self.token_account_for(account, true, TokenPurpose::QuotaProbe).await {
+                            Ok(fresh) if fresh.access != account.access => fresh,
+                            Err(error) => return Err(error),
+                            Ok(_) => return Err(unchanged_quota_credential()),
+                        };
+                        *account = fresh;
+                        if project.is_none()
+                            && let Some(discovered) =
+                                self.google_project_id(origin_override.or(account.base.as_ref()), &account.access).await
                         {
-                            retry.push(url);
-                        }
-                        Err(err)
-                            if matches!(
-                                err.kind,
-                                AccountErrorKind::VerificationRequired
-                                    | AccountErrorKind::AccountSuspended
-                                    | AccountErrorKind::AuthExpired
-                                    | AccountErrorKind::BillingRequired
-                            ) =>
-                        {
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            if failure.as_ref().is_none_or(|past| {
-                                past.kind == AccountErrorKind::ProbeFailed || (err.kind.is_blocking() && !past.kind.is_blocking())
-                            }) {
-                                failure = Some(err);
-                            }
+                            // Retry the primary summary first on the newly discovered project.
+                            *project = Some(discovered);
+                            pending = attempts();
+                            break;
                         }
                     }
+                    Err(err)
+                        if matches!(
+                            err.kind,
+                            AccountErrorKind::VerificationRequired
+                                | AccountErrorKind::AccountSuspended
+                                | AccountErrorKind::AuthExpired
+                                | AccountErrorKind::BillingRequired
+                        ) =>
+                    {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        if failure.as_ref().is_none_or(|past| {
+                            past.kind == AccountErrorKind::ProbeFailed || (err.kind.is_blocking() && !past.kind.is_blocking())
+                        }) {
+                            failure = Some(err);
+                        }
+                        break;
+                    }
                 }
-                if (project.is_some() || retry.is_empty()) && windows.iter().any(quota_evidence) {
-                    return Ok((antigravity::merge_antigravity_windows(windows), op == "retrieveUserQuotaSummary"));
-                }
-                if retry.is_empty() {
-                    break;
-                }
-                renewed = true;
-                let fresh = match self.token_account_for(account, true, TokenPurpose::QuotaProbe).await {
-                    Ok(fresh) if fresh.access != account.access => fresh,
-                    Err(error) => return Err(error),
-                    Ok(_) => return Err(unchanged_quota_credential()),
-                };
-                *account = fresh;
-                if project.is_none()
-                    && let Some(discovered) = self.google_project_id(origin_override.or(account.base.as_ref()), &account.access).await
-                {
-                    // Do not mix results from before and after discovering the project.
-                    *project = Some(discovered);
-                    windows.clear();
-                    retry.clone_from(&urls);
-                }
-                pending = retry;
             }
         }
         Err(failure
@@ -1707,6 +1697,7 @@ impl Proxy {
         let generation = account.probe_generation;
         let error_generation = account.error_generation;
         let mut google_summary = false;
+        let mut disabled_keys = BTreeSet::new();
         let mut probed_project = None;
         let result = async {
             account = self.token_account_for(&account, false, TokenPurpose::QuotaProbe).await?;
@@ -1782,20 +1773,25 @@ impl Proxy {
                         Some(project) => Some(project.clone()),
                         None => self.google_project_id(origin_override.or(account.base.as_ref()), &account.access).await,
                     };
-                    let (windows, summary) = self.google_quota_windows(&mut account, &mut probed_project, origin_override).await?;
-                    google_summary = summary;
+                    let probe = self.google_quota_windows(&mut account, &mut probed_project, origin_override).await?;
+                    google_summary = probe.summary;
+                    disabled_keys = probe.disabled_keys;
                     let email = if origin_override.is_none() && account.email.is_none() {
                         self.google_token_email(&account.access).await
                     } else {
                         None
                     };
-                    Ok((None, email, windows, vec![], None))
+                    Ok((None, email, probe.windows, vec![], None))
                 }
             }
         }
         .await
         .and_then(|r| {
-            if r.2.iter().any(quota_evidence) || !r.3.is_empty() { Ok(r) } else { Err(probe_error("provider returned no quota evidence")) }
+            if google_summary || r.2.iter().any(quota_evidence) || !r.3.is_empty() {
+                Ok(r)
+            } else {
+                Err(probe_error("provider returned no quota evidence"))
+            }
         });
         let mut state = self.state.write().await;
         let current = state
@@ -1825,7 +1821,7 @@ impl Proxy {
                     current.email = email;
                 }
                 let now = Utc::now();
-                merge_probe_windows(current, windows, google_summary, now);
+                merge_probe_windows(current, windows, google_summary, &disabled_keys, now);
                 reconciled = reconcile_probe_cooldowns(current, probe_requested_at, now);
                 current.grants = grants;
                 current.next_grant = next;
@@ -1918,6 +1914,12 @@ impl Proxy {
         url.set_path(path);
         url
     }
+}
+
+struct GoogleQuotaProbe {
+    windows: Vec<QuotaWindow>,
+    summary: bool,
+    disabled_keys: BTreeSet<String>,
 }
 
 fn quota_evidence(window: &QuotaWindow) -> bool {
@@ -2048,7 +2050,17 @@ fn reconcile_probe_cooldowns(account: &mut Account, requested: DateTime<Utc>, no
     }
 }
 
-fn merge_probe_windows(account: &mut Account, windows: Vec<QuotaWindow>, google_summary: bool, now: DateTime<Utc>) {
+fn google_reset_displaced(old: &QuotaWindow, new: &QuotaWindow) -> bool {
+    new.resets_at.is_some_and(|new| old.resets_at.is_none_or(|old| (new - old).abs() > TimeDelta::minutes(5)))
+}
+
+fn merge_probe_windows(
+    account: &mut Account,
+    windows: Vec<QuotaWindow>,
+    google_summary: bool,
+    disabled_keys: &BTreeSet<String>,
+    now: DateTime<Utc>,
+) {
     let google = account.lane == Lane::Google;
     let codex_recovered = account.lane == Lane::Codex && !windows.iter().any(|w| w.status == QuotaStatus::Rejected);
     let measured = |healthy_only: bool| {
@@ -2071,21 +2083,32 @@ fn merge_probe_windows(account: &mut Account, windows: Vec<QuotaWindow>, google_
     let mut merged: BTreeMap<_, _> = windows.into_iter().map(|w| (w.window_key.clone(), w)).collect();
     let mut fallback = if google && !google_summary { merged.keys().cloned().collect() } else { BTreeSet::new() };
     for old in std::mem::take(&mut account.windows) {
-        if codex_recovered && old.window_key == "rate_limit_denied" {
+        if disabled_keys.contains(&old.window_key) || (codex_recovered && old.window_key == "rate_limit_denied") {
             continue;
         }
         let from_fallback = account.google_fallback_keys.contains(&old.window_key);
         let old_weekly = is_weekly_window(&old);
+        let old_scope = google_merge_scope(&old);
         let old_bucket = google_quota_scope(&old).map(|scope| (scope, old_weekly));
-        let old_concrete = google_merge_scope(&old).and_then(|(scope, wide)| (!wide).then_some((scope, old_weekly)));
+        // A partial session summary cannot retire weekly quota (or vice versa), or retire a concrete model.
+        let omitted_summary_bucket = google_summary
+            && !from_fallback
+            && !merged.contains_key(&old.window_key)
+            && old_scope.as_ref().is_some_and(|(_, wide)| *wide)
+            && old_bucket.as_ref().is_some_and(|key| covered_buckets.contains(key));
+        let old_concrete = old_scope.and_then(|(scope, wide)| (!wide).then_some((scope, old_weekly)));
         let matches_set = |buckets: &BTreeSet<(String, bool)>, concrete: &BTreeSet<(String, bool)>| {
             old_bucket.as_ref().is_some_and(|key| buckets.contains(key)) || old_concrete.as_ref().is_some_and(|key| concrete.contains(key))
         };
-        if quota_window_active(account.lane, &old, now)
-            && !(from_fallback && matches_set(&covered_buckets, &covered_concrete))
-            && !(old.resets_at.is_none() && google && matches_set(&healthy_buckets, &healthy_concrete))
-            && merged.get(&old.window_key).is_none_or(|new| quota_evidence(&old) && !quota_evidence(new))
-        {
+        let keep = match merged.get(&old.window_key) {
+            Some(new) => quota_evidence(&old) && !quota_evidence(new) && !(google && google_reset_displaced(&old, new)),
+            None => {
+                !(omitted_summary_bucket
+                    || from_fallback && matches_set(&covered_buckets, &covered_concrete)
+                    || old.resets_at.is_none() && google && matches_set(&healthy_buckets, &healthy_concrete))
+            }
+        };
+        if keep && quota_window_active(account.lane, &old, now) {
             if from_fallback {
                 fallback.insert(old.window_key.clone());
             } else {

@@ -525,7 +525,7 @@ in {
         setting (types.nullOr (types.submodule {
           options = {
             enabled = lib.mkEnableOption "rolling window starter requests";
-            providerId = setting (types.nullOr (types.enum ["claude" "codex" "antigravity" "opencode" "google"])) null "Optional provider to restrict the starter to.";
+            providerId = setting (types.nullOr (types.enum ["claude" "codex" "antigravity" "openai" "google"])) null "Optional provider to restrict the starter to.";
             modelId = setting (types.nullOr types.str) null "Optional default starter model.";
             mode = setting (types.enum ["opportunistic" "live_only" "synthetic"]) "opportunistic" "How to start rolling windows.";
             staggerMins = setting types.ints.unsigned 0 "Minimum minutes between synthetic starts.";

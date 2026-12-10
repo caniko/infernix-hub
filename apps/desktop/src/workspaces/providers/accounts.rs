@@ -48,8 +48,41 @@ fn regular_windows(account: &ModelAccount) -> impl Iterator<Item = &QuotaWindow>
     account.windows.iter().filter(|window| !is_extra(window.kind))
 }
 
-fn tightest_remaining(account: &ModelAccount) -> Option<f64> {
-    regular_windows(account).filter_map(|w| quota_values(w.observation_state, w.remaining_percent, w.used_percent).0).min_by(f64::total_cmp)
+fn rail_remaining(window: &QuotaWindow) -> Option<f64> {
+    quota_values(window.observation_state, window.remaining_percent, window.used_percent).0
+}
+
+fn future_rail_reset(window: &QuotaWindow, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    window.resets_at.filter(|&at| at > now)
+}
+
+fn primary_rail_window<'a>(provider_id: &str, account: &'a ModelAccount, now: DateTime<Utc>) -> Option<&'a QuotaWindow> {
+    let preferred = preferred_tracker(provider_id);
+    regular_windows(account)
+        .filter_map(|window| {
+            let remaining = rail_remaining(window);
+            let reset = future_rail_reset(window, now);
+            (remaining.is_some() || reset.is_some()).then_some((window, remaining, reset))
+        })
+        .min_by(|(a, a_left, a_reset), (b, b_left, b_reset)| {
+            (preferred != Some(a.window_key.as_str()))
+                .cmp(&(preferred != Some(b.window_key.as_str())))
+                .then_with(|| match (a_left, b_left) {
+                    (Some(a), Some(b)) => a.total_cmp(b),
+                    _ => a_left.is_none().cmp(&b_left.is_none()),
+                })
+                .then_with(|| (a_reset.is_none(), a_reset).cmp(&(b_reset.is_none(), b_reset)))
+                .then_with(|| a.window_key.cmp(&b.window_key))
+        })
+        .map(|(window, _, _)| window)
+}
+
+fn next_account_reset(provider_id: &str, account: &ModelAccount, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let preferred = preferred_tracker(provider_id);
+    regular_windows(account)
+        .filter_map(|window| Some((preferred != Some(window.window_key.as_str()), future_rail_reset(window, now)?)))
+        .min()
+        .map(|(_, reset)| reset)
 }
 
 fn account_name(account: &ModelAccount, mask: bool) -> String {
@@ -69,22 +102,25 @@ fn reports_next_pick(provider: &ProviderSummary, account: &ModelAccount) -> bool
 fn sort_account_rows_at(rows: &mut Vec<(&ProviderSummary, &ModelAccount)>, sort: AccountListSort, now: DateTime<Utc>) {
     rows.sort_by(|(ap, a), (bp, b)| {
         let tier = |account: &ModelAccount| account.tier_multiplier.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
-        let reset = |account: &ModelAccount| regular_windows(account).filter_map(|w| w.resets_at).filter(|at| *at > now).min();
+        let window = |provider: &ProviderSummary, account| primary_rail_window(&provider.descriptor.id, account, now);
         let primary = match sort {
             AccountListSort::Capacity => tier(b)
                 .total_cmp(&tier(a))
                 .then_with(|| b.is_active.cmp(&a.is_active))
                 .then_with(|| reports_next_pick(bp, b).cmp(&reports_next_pick(ap, a)))
                 .then_with(|| b.priority.cmp(&a.priority)),
-            AccountListSort::Usage | AccountListSort::MostLeft => match (tightest_remaining(a), tightest_remaining(b)) {
-                (Some(a), Some(b)) if sort == AccountListSort::MostLeft => b.total_cmp(&a),
-                (Some(a), Some(b)) => a.total_cmp(&b),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                _ => Ordering::Equal,
-            },
+            AccountListSort::Usage | AccountListSort::MostLeft => {
+                match (window(ap, a).and_then(rail_remaining), window(bp, b).and_then(rail_remaining)) {
+                    (Some(a), Some(b)) if sort == AccountListSort::MostLeft => b.total_cmp(&a),
+                    (Some(a), Some(b)) => a.total_cmp(&b),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            }
             AccountListSort::NextReset => {
-                let (a, b) = (reset(a), reset(b));
+                let reset = |provider: &ProviderSummary, account| next_account_reset(&provider.descriptor.id, account, now);
+                let (a, b) = (reset(ap, a), reset(bp, b));
                 (a.is_none(), a).cmp(&(b.is_none(), b))
             }
             AccountListSort::Name => Ordering::Equal,
@@ -124,15 +160,14 @@ fn account_state(provider: &ProviderSummary, account: &ModelAccount) -> (&'stati
     }
 }
 
-fn rail_reset(account: &ModelAccount, now: DateTime<Utc>) -> Option<String> {
-    let reset = regular_windows(account).filter_map(|w| w.resets_at).filter(|at| *at > now).min()?;
+fn rail_reset_label(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let mins = (reset - now).num_minutes();
-    Some(match mins {
+    match mins {
         0 => "Reset <1m".into(),
         1..=59 => format!("Reset {mins}m"),
         60..=1439 => format!("Reset {}h {:02}m", mins / 60, mins % 60),
         _ => format!("Reset {}d {}h", mins / 1440, mins / 60 % 24),
-    })
+    }
 }
 
 #[component]
@@ -247,8 +282,9 @@ pub(super) fn Accounts(providers: Vec<ProviderSummary>) -> Element {
                                 let name = account_name(a, settings.mask_emails);
                                 let tier = tier_label(a);
                                 let (status, tone) = account_state(p, a);
-                                let reset = rail_reset(a, now);
-                                let remaining = tightest_remaining(a);
+                                let window = primary_rail_window(&p.descriptor.id, a, now);
+                                let reset = window.and_then(|w| future_rail_reset(w, now)).map(|at| rail_reset_label(at, now));
+                                let remaining = window.and_then(rail_remaining);
                                 let meter_tone = match remaining { Some(p) if p < 10.0 => "bad", Some(p) if p < 50.0 => "warn", _ => "ok" };
                                 rsx! {
                                     button { key: "{key:?}", class: if active { "account-rail-item active" } else { "account-rail-item" },
@@ -685,11 +721,13 @@ fn AccountRollingStarter(provider: ProviderSummary, account: ModelAccount) -> El
 /// forecast points) over an unobserved window, and still expose the window selector so the user
 /// can switch between removed historical windows.
 fn resolve_account_history_windows(
+    provider_id: &str,
     account: &ModelAccount,
     current_report: Option<&ProviderQuotaReport>,
     selected: &str,
     range_hours: u32,
 ) -> (BTreeMap<String, String>, Option<String>) {
+    let preferred = preferred_tracker(provider_id);
     let mut scopes = BTreeMap::<&str, (&str, BTreeSet<String>)>::new();
     for w in &account.windows {
         scopes.entry(&w.window_key).or_insert_with(|| (&w.label, BTreeSet::new())).1.insert(quota_window_scope_key(w));
@@ -701,7 +739,11 @@ fn resolve_account_history_windows(
                 (key.to_string(), if models.len() > 1 { format!("{key} · model scopes") } else { window_label(label).to_string() })
             })
             .collect();
-        let chosen = windows.get_key_value(selected).or_else(|| windows.first_key_value()).map(|(key, _)| key.clone());
+        let chosen = windows
+            .get_key_value(selected)
+            .or_else(|| preferred.and_then(|key| windows.get_key_value(key)))
+            .or_else(|| windows.first_key_value())
+            .map(|(key, _)| key.clone());
         return (windows, chosen);
     }
     let Some(report) = current_report else {
@@ -737,12 +779,14 @@ fn resolve_account_history_windows(
             (key.to_string(), if models.len() > 1 { format!("{key} · model scopes") } else { window_label(label).to_string() })
         })
         .collect();
+    let best_in_tier =
+        |keys: &BTreeSet<&str>| preferred.filter(|key| keys.contains(key)).or_else(|| keys.first().copied()).map(str::to_owned);
     let chosen = windows
         .get_key_value(selected)
         .map(|(key, _)| key.clone())
-        .or_else(|| plottable_sample_windows.first().map(|&k| k.to_string()))
-        .or_else(|| plottable_forecast_windows.first().map(|&k| k.to_string()))
-        .or_else(|| windows.first_key_value().map(|(key, _)| key.clone()));
+        .or_else(|| best_in_tier(&plottable_sample_windows))
+        .or_else(|| best_in_tier(&plottable_forecast_windows))
+        .or_else(|| preferred.and_then(|key| windows.get_key_value(key)).or_else(|| windows.first_key_value()).map(|(key, _)| key.clone()));
     (windows, chosen)
 }
 
@@ -756,7 +800,7 @@ fn AccountQuotaHistory(provider_id: String, account: ModelAccount, lookback_defa
     let mut show_forecast = use_signal(|| false);
     let mut window = use_signal(String::new);
     let selected_window = window.cloned();
-    let (live_windows, live_chosen) = resolve_account_history_windows(&account, None, &selected_window, range());
+    let (live_windows, live_chosen) = resolve_account_history_windows(&provider_id, &account, None, &selected_window, range());
     let account_id = account.id.clone();
     let query = use_memo(use_reactive((&live_chosen, &account_id), move |(window_key, account_id)| QuotaQuery {
         account_id: Some(account_id),
@@ -778,7 +822,7 @@ fn AccountQuotaHistory(provider_id: String, account: ModelAccount, lookback_defa
         result.as_ref().and_then(|r| r.as_ref().ok()).filter(|(submitted, _)| *submitted == current_query).map(|(_, report)| report);
     let matches_account = |id: &str| id == account.id;
     let (window_options, plot_window_owned) = if live_windows.is_empty() {
-        resolve_account_history_windows(&account, current_report, &selected_window, range())
+        resolve_account_history_windows(&provider_id, &account, current_report, &selected_window, range())
     } else {
         (live_windows, live_chosen)
     };
@@ -1113,6 +1157,159 @@ mod tests {
         }
     }
 
+    fn multi_window_account() -> ModelAccount {
+        serde_json::from_value(serde_json::json!({
+            "id": "google-agam", "provider_id": "antigravity", "source_account_id": "google-agam", "display_name": "Google Agam",
+            "windows": [
+                {"window_key": "3p-weekly", "label": "3P Weekly", "kind": "weekly", "observation_state": "measured",
+                 "remaining_percent": 0.0, "resets_at": "2026-12-13T00:00:00Z"},
+                {"window_key": "gemini-5h", "label": "Gemini 5h", "kind": "session", "observation_state": "measured",
+                 "remaining_percent": 82.0, "resets_at": "2026-12-10T03:42:00Z"},
+                {"window_key": "gemini-weekly", "label": "Gemini Weekly", "kind": "weekly", "observation_state": "measured",
+                 "remaining_percent": 32.0, "resets_at": "2026-12-13T00:00:00Z"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rail_keeps_remaining_and_reset_on_the_same_window() {
+        let account = multi_window_account();
+        let now = DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc);
+        for (provider, key, left) in [("antigravity", "gemini-weekly", 32.0), ("other", "3p-weekly", 0.0)] {
+            let window = primary_rail_window(provider, &account, now).unwrap();
+            assert_eq!(window.window_key, key);
+            assert_eq!(rail_remaining(window), Some(left));
+            let reset = future_rail_reset(window, now).unwrap();
+            assert_eq!(reset, now + TimeDelta::days(3));
+            assert_eq!(rail_reset_label(reset, now), "Reset 3d 0h");
+            assert_eq!(future_rail_reset(window, reset), None);
+        }
+    }
+
+    #[test]
+    fn rail_breaks_ties_by_future_reset_and_key_and_accepts_reset_only_windows() {
+        let mut account = multi_window_account();
+        let now = DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc);
+        for window in &mut account.windows {
+            window.remaining_percent = Some(25.0);
+        }
+        account.windows[0].resets_at = Some(now);
+        let selected = |account: &ModelAccount| primary_rail_window("other", account, now).map(|w| w.window_key.clone());
+        assert_eq!(selected(&account).as_deref(), Some("gemini-5h"));
+        account.windows[2].resets_at = account.windows[1].resets_at;
+        assert_eq!(selected(&account).as_deref(), Some("gemini-5h"));
+        for window in &mut account.windows {
+            window.remaining_percent = None;
+        }
+        let preferred = primary_rail_window("antigravity", &account, now).unwrap();
+        assert_eq!(preferred.window_key, "gemini-weekly");
+        assert_eq!(rail_remaining(preferred), None);
+        account.windows[2].resets_at = Some(now);
+        assert_eq!(primary_rail_window("antigravity", &account, now).unwrap().window_key, "gemini-5h");
+        assert_eq!(selected(&account).as_deref(), Some("gemini-5h"));
+    }
+
+    #[test]
+    fn rail_sort_uses_the_antigravity_cards_tracker() {
+        let mut provider = super::super::dashboard::tests::fixture();
+        provider.descriptor.id = "antigravity".into();
+        let account = multi_window_account();
+        let now = DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc);
+        let mut other = account.clone();
+        other.id = "other".into();
+        other.windows.retain(|w| w.window_key == "gemini-weekly");
+        other.windows[0].remaining_percent = Some(20.0);
+        other.windows[0].resets_at = Some(now + TimeDelta::days(1));
+        for (sort, first) in
+            [(AccountListSort::Usage, "other"), (AccountListSort::MostLeft, "google-agam"), (AccountListSort::NextReset, "other")]
+        {
+            let mut rows = vec![(&provider, &account), (&provider, &other)];
+            sort_account_rows_at(&mut rows, sort, now);
+            assert_eq!(rows[0].1.id, first, "{}", sort.key());
+        }
+    }
+
+    #[test]
+    fn soonest_reset_sorts_by_future_deadline_independently_of_the_card() {
+        let mut provider = super::super::dashboard::tests::fixture();
+        let mut account = multi_window_account();
+        let now = DateTime::parse_from_rfc3339("2026-12-10T00:00:00Z").unwrap().with_timezone(&Utc);
+        let mut other = account.clone();
+        other.id = "other".into();
+        other.windows.retain(|w| w.window_key == "gemini-weekly");
+        other.windows[0].resets_at = Some(now + TimeDelta::days(1));
+        for (family, weekly_reset, first) in [
+            ("openai", Some(now + TimeDelta::days(3)), "google-agam"),
+            ("antigravity", Some(now + TimeDelta::days(3)), "other"),
+            ("antigravity", Some(now), "google-agam"),
+            ("antigravity", None, "google-agam"),
+        ] {
+            provider.descriptor.id = family.into();
+            account.windows.iter_mut().find(|w| w.window_key == "gemini-weekly").unwrap().resets_at = weekly_reset;
+            let mut rows = vec![(&provider, &other), (&provider, &account)];
+            sort_account_rows_at(&mut rows, AccountListSort::NextReset, now);
+            assert_eq!(rows[0].1.id, first, "{family}: {weekly_reset:?}");
+        }
+    }
+
+    #[test]
+    fn antigravity_history_defaults_to_gemini_weekly_and_honors_explicit_choice() {
+        let mut account = multi_window_account();
+        let now = DateTime::UNIX_EPOCH + TimeDelta::hours(24);
+        let samples: Vec<_> = account
+            .windows
+            .iter()
+            .enumerate()
+            .map(|(id, w)| {
+                serde_json::json!({
+                    "id": id, "provider_id": "antigravity", "account_id": account.id, "window_key": w.window_key,
+                    "label": w.label, "kind": w.kind, "unit": "percent", "remaining_percent": w.remaining_percent,
+                    "cadence": "unknown", "status": "allowed", "observation_state": "measured",
+                    "observed_at": now, "recorded_at": now, "stale": false
+                })
+            })
+            .collect();
+        let mut report: ProviderQuotaReport = serde_json::from_value(serde_json::json!({
+            "provider": {"id": "antigravity", "family": "antigravity", "label": "Antigravity", "mode": "fixture",
+                         "verification": "built"},
+            "as_of": now, "history_truncated": false, "accounts": [], "pools": [], "samples": samples,
+            "past_windows": [], "forecasts": []
+        }))
+        .unwrap();
+        for report in [None, Some(&report)] {
+            if report.is_some() {
+                account.windows.clear();
+            }
+            for (selection, expected) in [("", "gemini-weekly"), ("removed", "gemini-weekly"), ("gemini-5h", "gemini-5h")] {
+                let (_, chosen) = resolve_account_history_windows("antigravity", &account, report, selection, 24);
+                assert_eq!(chosen.as_deref(), Some(expected));
+            }
+        }
+        report.samples.iter_mut().find(|s| s.window_key == "gemini-weekly").unwrap().stale = true;
+        let (_, chosen) = resolve_account_history_windows("antigravity", &account, Some(&report), "", 24);
+        assert_eq!(chosen.as_deref(), Some("3p-weekly"));
+
+        report.forecasts = ["3p-weekly", "gemini-weekly"]
+            .into_iter()
+            .map(|key| {
+                serde_json::from_value(serde_json::json!({
+                    "window_key": key, "account_id": account.id, "drain_pct_per_hour": 1.0,
+                    "resets_before_exhaustion": false, "lookback_hours": 6, "horizon_hours": 12, "is_estimate": true,
+                    "points": [{"at": now + TimeDelta::hours(1), "used_percent": 75.0, "remaining_percent": 25.0}]
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (_, chosen) = resolve_account_history_windows("antigravity", &account, Some(&report), "", 24);
+        assert_eq!(chosen.as_deref(), Some("3p-weekly"));
+        for sample in &mut report.samples {
+            sample.stale = true;
+        }
+        let (_, chosen) = resolve_account_history_windows("antigravity", &account, Some(&report), "", 24);
+        assert_eq!(chosen.as_deref(), Some("gemini-weekly"));
+    }
+
     #[test]
     fn pool_share_percent_computes_tier_share() {
         assert_eq!(pool_share_percent(Some(20.0), Some(27.0)).map(|p| p.round()), Some(74.0));
@@ -1155,10 +1352,10 @@ mod tests {
             "forecasts": []
         }))
         .unwrap();
-        let (options, chosen) = resolve_account_history_windows(&account, Some(&report), "", 24);
+        let (options, chosen) = resolve_account_history_windows("p", &account, Some(&report), "", 24);
         assert_eq!(chosen.as_deref(), Some("weekly"), "R62.11: fallback must pick plottable weekly over unobserved 5h");
         assert!(options.contains_key("5h") && options.contains_key("weekly"), "R62.11: selector must expose all historical windows");
-        let (_, explicit) = resolve_account_history_windows(&account, Some(&report), "5h", 24);
+        let (_, explicit) = resolve_account_history_windows("p", &account, Some(&report), "5h", 24);
         assert_eq!(explicit.as_deref(), Some("5h"), "R62.11: explicit user selection must still be honored");
     }
 }

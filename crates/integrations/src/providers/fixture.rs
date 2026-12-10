@@ -510,7 +510,8 @@ impl ModelProvider for FullFixtureModelProvider {
 fn sample_models(family: &str) -> [&'static str; 2] {
     match family {
         "antigravity" | "gemini" => ["gemini-2.5-pro", "gemini-2.5-flash"],
-        "opencode" | "openai" | "codex" => ["gpt-5", "gpt-5-mini"],
+        "openai" | "codex" => ["gpt-5", "gpt-5-mini"],
+        "opencode-go" => ["glm-5", "kimi-k2.5"],
         _ => ["claude-sonnet-4-6", "claude-haiku-4-5"],
     }
 }

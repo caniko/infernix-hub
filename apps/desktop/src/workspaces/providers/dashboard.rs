@@ -393,7 +393,8 @@ pub(super) fn provider_health(health: ProviderHealth, stale: bool) -> (&'static 
     }
 }
 
-pub(super) fn pool_quota_summary(pools: &[PoolWindowSummary]) -> String {
+fn pool_quota_summary(provider_id: &str, pools: &[PoolWindowSummary]) -> String {
+    let preferred = preferred_tracker(provider_id);
     pools
         .iter()
         .filter(|pool| !is_extra(pool.kind))
@@ -401,7 +402,11 @@ pub(super) fn pool_quota_summary(pools: &[PoolWindowSummary]) -> String {
             let (left, _) = quota_values(QuotaObservationState::Measured, pool.weighted_remaining_percent, pool.weighted_used_percent);
             left.map(|left| (pool, left))
         })
-        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .min_by(|(a_pool, a), (b_pool, b)| {
+            (preferred != Some(a_pool.window_key.as_str()))
+                .cmp(&(preferred != Some(b_pool.window_key.as_str())))
+                .then_with(|| a.total_cmp(b))
+        })
         .map_or_else(
             || "No quota reading".into(),
             |(pool, left)| {
@@ -561,7 +566,7 @@ fn ProviderCard(provider: ProviderSummary, stale: bool) -> Element {
                 }
             }
             footer { class: "cockpit-provider-foot row",
-                span { class: "form-help", title: "{pool_quota_summary(&provider.pools)}", "{roster}" }
+                span { class: "form-help", title: "{pool_quota_summary(&provider.descriptor.id, &provider.pools)}", "{roster}" }
                 button { class: "btn ghost btn-xs", onclick: move |_| panel.open_provider_detail(detail_id.clone()), "Detail & History →" }
                 button { class: "btn ghost btn-xs", onclick: move |_| panel.open_accounts_for(accounts_id.clone()), "Accounts ({provider.account_count}) →" }
             }
@@ -827,7 +832,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn pool_summary_uses_the_lowest_observed_regular_window() {
+    fn pool_summary_prefers_the_providers_observed_primary_tracker() {
         let session = PoolWindowSummary {
             provider_id: "test".into(),
             window_key: "session".into(),
@@ -846,9 +851,18 @@ pub(super) mod tests {
             forecast: None,
             is_estimate: true,
         };
-        let weekly = PoolWindowSummary { kind: QuotaWindowKind::Weekly, weighted_remaining_percent: Some(70.0), ..session.clone() };
+        let weekly = PoolWindowSummary {
+            window_key: "gemini-weekly".into(),
+            label: "Gemini Weekly".into(),
+            kind: QuotaWindowKind::Weekly,
+            weighted_remaining_percent: Some(70.0),
+            ..session.clone()
+        };
         let spend = PoolWindowSummary { kind: QuotaWindowKind::Spend, weighted_remaining_percent: Some(0.0), ..session.clone() };
-        assert_eq!(pool_quota_summary(&[weekly, spend, session]), "≈35.0% left (Session)");
+        let pools = [session, spend, weekly];
+        assert_eq!(pool_quota_summary("test", &pools), "≈35.0% left (Session)");
+        assert_eq!(pool_quota_summary("antigravity", &pools), "≈70.0% left (Gemini Weekly)");
+        assert_eq!(pool_quota_summary("antigravity", &pools[..2]), "≈35.0% left (Session)");
     }
 
     #[test]

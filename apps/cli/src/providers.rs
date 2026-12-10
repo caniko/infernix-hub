@@ -548,12 +548,12 @@ mod tests {
 
     #[test]
     fn pool_override_clear_requires_the_flag_and_no_account() {
-        let parsed = Cli::try_parse_from(["providers", "use", "opencode", "--pool-override", "--lane", "codex", "--clear"]).unwrap();
+        let parsed = Cli::try_parse_from(["providers", "use", "openai", "--pool-override", "--lane", "codex", "--clear"]).unwrap();
         assert!(matches!(parsed.command, Command::Use { account_id: None, lane: Some(lane), clear: true, .. } if lane == "codex"));
         for args in [
-            vec!["providers", "use", "opencode", "--clear"],
-            vec!["providers", "use", "opencode", "--pool-override"],
-            vec!["providers", "use", "opencode", "account", "--pool-override", "--clear"],
+            vec!["providers", "use", "openai", "--clear"],
+            vec!["providers", "use", "openai", "--pool-override"],
+            vec!["providers", "use", "openai", "account", "--pool-override", "--clear"],
         ] {
             assert!(Cli::try_parse_from(args).is_err());
         }

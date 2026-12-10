@@ -45,7 +45,7 @@ impl Lane {
     }
     pub fn family(self) -> &'static str {
         match self {
-            Self::Codex | Self::Go => "opencode",
+            Self::Codex => "openai",
             _ => self.name(),
         }
     }
@@ -2180,8 +2180,15 @@ impl Pool {
         let suppressed_credentials_path = config.state_dir.join(SUPPRESSED_CREDENTIALS_FILE);
         let suppressed_credentials = load_suppressed_credentials(&suppressed_credentials_path);
         let startup = crate::config::StartupRouting::load(config.routing_config_file.as_deref())?;
+        // The old umbrella only supported rolling windows for its Codex lane.
+        let migrate_starter_provider = |mut starter: RollingWindowStarterConfig| {
+            if starter.provider_id.as_deref() == Some("opencode") {
+                starter.provider_id = Some(Lane::Codex.family().into());
+            }
+            starter
+        };
         let startup_policy = startup.routing_policy.unwrap_or_default().writable();
-        let startup_starter = startup.rolling_starter.unwrap_or_default();
+        let startup_starter = migrate_starter_provider(startup.rolling_starter.unwrap_or_default());
         crate::config::validate_policy(&startup_policy)?;
         crate::rolling::validate(&startup_starter)?;
         let (policy_override, starter_override, overrides, mut config_revision, saved_digest, saved_instance_id, needs_persist) =
@@ -2203,7 +2210,7 @@ impl Pool {
                     let missing_instance = state.instance_id.as_deref().is_none_or(|s| s.trim().is_empty());
                     (
                         state.policy_override.map(|p| p.writable()),
-                        state.starter_override,
+                        state.starter_override.map(migrate_starter_provider),
                         overrides,
                         state.revision,
                         state.effective_sha256,
@@ -2216,7 +2223,8 @@ impl Pool {
                     let legacy_policy =
                         crate::config::load_runtime::<RoutingPolicy>(&config.state_dir.join("routing-policy.json"))?.map(|p| p.writable());
                     let legacy_starter =
-                        crate::config::load_runtime::<RollingWindowStarterConfig>(&config.state_dir.join("rolling-starter.json"))?;
+                        crate::config::load_runtime::<RollingWindowStarterConfig>(&config.state_dir.join("rolling-starter.json"))?
+                            .map(migrate_starter_provider);
                     let legacy_overrides = match crate::config::read_text_strict(&routing_overrides_path)? {
                         Some(raw) => {
                             let value: Value = serde_json::from_str(&raw)
@@ -2661,9 +2669,22 @@ impl Pool {
 
     pub fn find(&self, id: &str) -> Option<&Account> {
         self.accounts.get(id).or_else(|| {
-            self.accounts
-                .values()
-                .find(|a| a.auth_index == id || a.provenance_enrollment.as_deref() == Some(id) || self.hub_id(a) == id || a.hub_id() == id)
+            let legacy_id = id.strip_prefix("opencode:");
+            let qualified_legacy_id = legacy_id
+                .and_then(|id| id.strip_prefix(&self.source_host))
+                .and_then(|id| id.strip_prefix(':'))
+                .and_then(|id| id.strip_prefix(&self.source_user))
+                .and_then(|id| id.strip_prefix(':'));
+            self.accounts.values().find(|a| {
+                a.auth_index == id
+                    || a.provenance_enrollment.as_deref() == Some(id)
+                    || if legacy_id.is_some() {
+                        matches!(a.lane, Lane::Codex | Lane::Go)
+                            && (qualified_legacy_id == Some(a.id.as_str()) || legacy_id == Some(a.id.as_str()))
+                    } else {
+                        self.hub_id(a) == id || a.hub_id() == id
+                    }
+            })
         })
     }
 

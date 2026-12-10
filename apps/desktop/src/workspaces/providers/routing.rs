@@ -731,49 +731,21 @@ mod tests {
             "R47.13: display revision change with same sibling CAS revision must update editor key"
         );
 
-        // R48.10 + R49.10 + R50.11: multi-lane override controls match the exact scope sent by the command.
-        let clear_lane = describe_override_action("opencode", true, true, None, Some("opencode-go".into()), None).unwrap();
-        assert_eq!(clear_lane.command, RoutingCommand::ClearLaneOverride { lane: "opencode-go".into() });
-        assert!(clear_lane.show_account_picker);
-        assert!(clear_lane.show_lane_picker, "R49.10: lane-scoped Automatic clear shows lane picker");
+        let clear = describe_override_action("opencode-go", true, true, None, None, None).unwrap();
+        assert_eq!(clear.command, RoutingCommand::SetPoolOverride { account_id: None, lane: None });
+        assert!(clear.show_account_picker);
+        assert!(!clear.show_lane_picker);
 
-        let clear_only =
-            describe_override_action("opencode", false, true, Some("oc:a".into()), Some("codex".into()), Some("codex".into())).unwrap();
+        let clear_only = describe_override_action("openai", false, true, None, Some("opencode-go".into()), None).unwrap();
         assert_eq!(clear_only.command, RoutingCommand::ClearLaneOverride { lane: "codex".into() });
         assert!(!clear_only.show_account_picker, "R50.11: ClearLaneOverride-only hides account picker");
-        assert!(clear_only.show_lane_picker, "R50.11: ClearLaneOverride-only shows lane picker");
-        let clear_only_single = describe_override_action("codex", false, true, None, None, None).unwrap();
-        assert_eq!(clear_only_single.command, RoutingCommand::ClearLaneOverride { lane: "codex".into() });
-        assert!(!clear_only_single.show_account_picker);
-        assert!(!clear_only_single.show_lane_picker, "R51.11: clear-only single-lane hides lane picker");
+        assert!(!clear_only.show_lane_picker);
         assert!(describe_override_action("custom", false, true, None, None, None).is_none());
-        assert!(describe_override_action("opencode", false, false, None, None, None).is_none());
+        assert!(describe_override_action("openai", false, false, None, None, None).is_none());
 
-        let clear_wide = describe_override_action("opencode", true, false, None, Some("opencode-go".into()), None).unwrap();
-        assert_eq!(clear_wide.command, RoutingCommand::SetPoolOverride { account_id: None, lane: None });
-        assert!(!clear_wide.show_lane_picker, "R49.10: provider-wide clear must hide lane picker");
-        assert!(
-            clear_wide.scope_note.as_deref().is_some_and(|s| s.contains("Provider-wide")),
-            "R49.10: provider-wide clear must be labeled explicitly"
-        );
-
-        let fixed_lane_acct =
-            describe_override_action("opencode", true, true, Some("oc:a".into()), Some("opencode-go".into()), Some("codex".into()))
-                .unwrap();
-        assert_eq!(
-            fixed_lane_acct.command,
-            RoutingCommand::SetPoolOverride { account_id: Some("oc:a".into()), lane: Some("codex".into()) }
-        );
-        assert!(!fixed_lane_acct.show_lane_picker, "R49.10: known account lane must hide ignored lane picker");
-        assert_eq!(fixed_lane_acct.scope_note.as_deref(), Some("Effective lane: codex."));
-
-        let laneless_acct =
-            describe_override_action("opencode", true, true, Some("oc:u".into()), Some("opencode-go".into()), None).unwrap();
-        assert_eq!(
-            laneless_acct.command,
-            RoutingCommand::SetPoolOverride { account_id: Some("oc:u".into()), lane: Some("opencode-go".into()) }
-        );
-        assert!(laneless_acct.show_lane_picker, "R49.10: laneless account on multi-lane provider shows lane picker");
+        let apply = describe_override_action("opencode-go", true, true, Some("opencode-go:go".into()), None, None).unwrap();
+        assert_eq!(apply.command, RoutingCommand::SetPoolOverride { account_id: Some("opencode-go:go".into()), lane: None });
+        assert!(!apply.show_lane_picker);
 
         let single_lane = describe_override_action("claude", true, true, None, None, None).unwrap();
         assert_eq!(single_lane.command, RoutingCommand::SetPoolOverride { account_id: None, lane: None });

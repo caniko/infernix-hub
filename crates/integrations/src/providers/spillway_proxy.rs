@@ -20,15 +20,8 @@ fn row_matches_family(family: &str, raw: &Value) -> bool {
         if provider.eq_ignore_ascii_case(family) {
             return true;
         }
-        // A313 + R46.9: match canonical lane aliases (e.g. `openai` -> `codex`, `anthropic` ->
-        // `claude`, and child lanes -> `opencode`), while never letting umbrella `"opencode"`
-        // match a single-lane child family like `opencode-go`.
-        return !provider.eq_ignore_ascii_case("opencode")
-            && canonical_routing_lane(provider).is_some_and(|l| lane_belongs_to_provider(family, l));
+        return canonical_routing_lane(&provider.to_ascii_lowercase()).is_some_and(|lane| lane_belongs_to_provider(family, lane));
     }
-    // R45.13: lane-only rows (no declared provider/type) belong symmetrically to every family
-    // covering that canonical lane, so a single-lane sibling (e.g. Codex) resolves the same
-    // lane-only preference OpenCode resolves instead of emitting a router-wide invalidation.
     wire_lane(raw).is_some_and(|lane| lane_belongs_to_provider(family, lane))
 }
 
@@ -40,10 +33,8 @@ fn row_lane_conflicts_with_family(family: &str, raw: &Value) -> bool {
         if !lane_belongs_to_provider(family, lane) {
             return true;
         }
-        // A313: an explicit non-null lane that disagrees with a row's own non-umbrella declared
-        // provider lane (e.g. `{provider: "codex", lane: "opencode-go"}`) is contradictory.
+        // A declared provider alias and an explicit lane must agree.
         if let Some(declared) = str_field(&raw["provider"]).or_else(|| str_field(&raw["type"]))
-            && !declared.eq_ignore_ascii_case("opencode")
             && let Some(declared_lane) = canonical_routing_lane(declared)
             && declared_lane != lane
         {
@@ -114,10 +105,10 @@ impl SpillwayProxyProvider {
         ]);
         if v8 {
             descriptor.capabilities.extend([SetWeight, SetCapacity, RenewLogin, SetPoolOverride, MoveConversation]);
-            if matches!(family, "opencode" | "claude" | "antigravity") {
+            if lane_provider_family(family).is_some() {
                 descriptor.capabilities.insert(ClearLaneOverride);
             }
-            if matches!(family, "claude" | "codex" | "antigravity" | "opencode") {
+            if matches!(lane_provider_family(family), Some("claude" | "openai" | "antigravity")) {
                 descriptor.capabilities.insert(ConfigureRollingStarter);
             }
             if matches!(family, "claude" | "antigravity") {
@@ -320,9 +311,7 @@ impl SpillwayProxyProvider {
         if matching_usage.iter().any(|row| self.row_lane_conflicts_with_family(row)) {
             return Err(rejected(400, "account lane does not belong to provider"));
         }
-        // R46.10 + R47.9: allow multiple consistent `/usage/windows` rows for the same canonical
-        // account (e.g. compatible umbrella `"opencode"` + child `"codex"` pair) just like
-        // `collect()`, rejecting any conflicting switchability, auth_index, or preferred state.
+        // Multiple rows may describe the same account under equivalent provider aliases.
         validate_usage_rows_for_id(&matching_usage)?;
         let Some((_, resolved_auth, lane)) = self.resolve_family_account(wire_id, Some(&usage), files.as_ref()) else {
             return Err(rejected(409, "ambiguous or conflicting account identity"));
@@ -393,7 +382,6 @@ impl SpillwayProxyProvider {
                     keys.insert(idx);
                 }
                 if let Some(declared) = str_field(&row["provider"]).or_else(|| str_field(&row["type"]))
-                    && !declared.eq_ignore_ascii_case("opencode")
                     && let Some(declared_lane) = canonical_routing_lane(declared)
                 {
                     declared_child_lanes.insert(declared_lane);
@@ -467,30 +455,6 @@ impl SpillwayProxyProvider {
         let mut declared_child_lanes = BTreeSet::new();
         let mut explicit_null_lane = false;
         let mut providers = BTreeSet::new();
-        let foreign_providers_consistent = |provs: &BTreeSet<String>| -> bool {
-            if provs.is_empty() {
-                return false;
-            }
-            if provs.len() == 1 {
-                return true;
-            }
-            // A313/A314: OpenCode is the umbrella family covering `codex` and `opencode-go`, so
-            // rows declaring `"opencode"` plus at most one child lane (e.g. `{"opencode","codex"}`)
-            // represent one valid foreign OpenCode identity rather than an unresolvable conflict.
-            let mut child_lanes = BTreeSet::new();
-            for p in provs {
-                if p == "opencode" {
-                    continue;
-                }
-                match canonical_routing_lane(p) {
-                    Some(l) if lane_belongs_to_provider("opencode", l) => {
-                        child_lanes.insert(l);
-                    }
-                    _ => return false,
-                }
-            }
-            child_lanes.len() <= 1
-        };
         loop {
             let prev_key_count = keys.len();
             for row in all_rows() {
@@ -502,15 +466,12 @@ impl SpillwayProxyProvider {
                     return None;
                 }
                 if let Some(declared) = str_field(&row["provider"]).or_else(|| str_field(&row["type"]))
-                    && !declared.eq_ignore_ascii_case("opencode")
                     && let Some(declared_lane) = canonical_routing_lane(declared)
                 {
                     declared_child_lanes.insert(declared_lane);
                 }
                 if let Some(exp_family) = configured_sibling_family {
-                    // A186 + R44.9: configured sibling provider ID takes precedence over overlapping
-                    // family membership (e.g. `my-codex:<id>` observed by OpenCode), while still
-                    // tracking `declared_child_lanes` so contradictory child-provider rows reject.
+                    // A configured sibling ID takes precedence over inferred family membership.
                     if !row_matches_family(exp_family, row) || row_lane_conflicts_with_family(exp_family, row) {
                         return None;
                     }
@@ -524,21 +485,13 @@ impl SpillwayProxyProvider {
                         if row_lane_conflicts_with_family(&declared_lower, row) {
                             return None;
                         }
-                        // R47.8: canonicalize foreign provider aliases (e.g. `anthropic` -> `claude`,
-                        // `openai` -> `codex`) so lane-only + declared-alias rows agree as one family.
-                        if declared_lower == "opencode" {
-                            declared_lower
-                        } else {
-                            canonical_routing_lane(&declared_lower).map(str::to_owned).unwrap_or(declared_lower)
-                        }
+                        lane_provider_family(&declared_lower).map(str::to_owned).unwrap_or(declared_lower)
                     } else {
                         let lane = wire_lane(row)?;
-                        // R44.10: valid lane-only rows (e.g. `{id:"X", lane:"codex"}` owned by
-                        // OpenCode) belong to a foreign family when `lane` does not belong to us.
                         if lane_belongs_to_provider(&self.descriptor.family, lane) || row_lane_conflicts_with_family(lane, row) {
                             return None;
                         }
-                        lane.to_owned()
+                        lane_provider_family(lane)?.to_owned()
                     };
                     providers.insert(foreign_key);
                 }
@@ -562,7 +515,7 @@ impl SpillwayProxyProvider {
                     || explicit_named_lanes.len() > 1
                     || (explicit_null_lane && !explicit_named_lanes.is_empty())
                     || (!explicit_null_lane && explicit_named_lanes.union(&inferred_lanes).count() > 1)
-                    || !foreign_providers_consistent(&providers)
+                    || providers.len() > 1
                 {
                     return None;
                 }
@@ -577,7 +530,7 @@ impl SpillwayProxyProvider {
             && explicit_named_lanes.len() <= 1
             && !(explicit_null_lane && !explicit_named_lanes.is_empty())
             && (explicit_null_lane || explicit_named_lanes.union(&inferred_lanes).count() <= 1)
-            && foreign_providers_consistent(&providers)
+            && providers.len() == 1
         {
             canonical_ids.into_iter().next().map(str::to_owned)
         } else {
@@ -605,7 +558,7 @@ impl SpillwayProxyProvider {
         // - Own provider ID -> validate strictly against our family (trying literal `rest` first,
         //   then native 4-part `<wire_id>` suffix).
         // - Configured sibling provider ID -> validate strictly against that sibling's family and
-        //   lane (even when families overlap, e.g. OpenCode + Codex), returning ForeignFamily.
+        //   lane (including siblings with equivalent family aliases), returning ForeignFamily.
         // - Native 4-part `<family>:<host>:<user>:<wire_id>` when `<family>` is our own family or a
         //   known foreign family -> resolve `<wire_id>` against that family without inferring
         //   2-part `<family>:<id>` prefixes when the sibling map is empty (preserving A175/A186).
@@ -647,7 +600,7 @@ impl SpillwayProxyProvider {
                         None => PreferredResolution::Unresolvable,
                     };
                 }
-                if matches!(fam_lower.as_str(), "claude" | "codex" | "antigravity" | "opencode" | "opencode-go") {
+                if lane_provider_family(&fam_lower).is_some() {
                     if any_row_matches_candidate_outside_family(preferred, &fam_lower, usage, files) {
                         return PreferredResolution::Unresolvable;
                     }
@@ -1064,7 +1017,9 @@ impl SpillwayProxyProvider {
                     }
                     None => (String::new(), lane),
                 };
-                let body = json!({"provider": effective_lane.unwrap_or(&self.descriptor.family), "auth_index": index});
+                let provider =
+                    effective_lane.or_else(|| canonical_routing_lane(&self.descriptor.family)).unwrap_or(&self.descriptor.family);
+                let body = json!({"provider": provider, "auth_index": index});
                 let response = self
                     .send_expected(token, Method::PUT, self.url("/routing/preferred-auth"), Some(&body), None, intent.expected_revision)
                     .await?;
@@ -2059,10 +2014,6 @@ async fn mutation_body(response: Response) -> PortResult<Value> {
     json_body(response, "proxy management update").await.map_err(|_| ambiguous("proxy applied status could not be read"))
 }
 
-fn family_has_multiple_lanes(family: &str) -> bool {
-    ["claude", "codex", "antigravity", "opencode-go"].into_iter().filter(|lane| lane_belongs_to_provider(family, lane)).count() > 1
-}
-
 const REQUIRED_FULL_STARTER_KEYS: &[&str] = &[
     "enabled",
     "provider_id",
@@ -2299,24 +2250,11 @@ fn row_matches_candidate(raw: &Value, candidate: &str) -> bool {
         || row_extra_selectors(raw).any(|s| s == candidate)
 }
 
-/// R56.5: native proxy `Account::hub_id()` short-alias prefix (`Lane::family()`).
-/// Codex and OpenCode-Go both use `"opencode"`, never `"codex"` or `"openai"`.
+/// Native proxy short aliases use the Hub family, not the wire lane name.
 fn row_native_short_alias_prefix(raw: &Value) -> Option<&'static str> {
-    let lane = str_field(&raw["lane"]).and_then(canonical_routing_lane).or_else(|| {
-        match str_field(&raw["provider"]).or_else(|| str_field(&raw["type"]))? {
-            "codex" | "openai" | "openai_compat" => Some("codex"),
-            "opencode-go" | "opencode" | "go" => Some("opencode-go"),
-            "claude" | "anthropic" => Some("claude"),
-            "antigravity" | "google" | "gemini" => Some("antigravity"),
-            _ => None,
-        }
-    })?;
-    match lane {
-        "codex" | "opencode-go" => Some("opencode"),
-        "claude" => Some("claude"),
-        "antigravity" => Some("antigravity"),
-        _ => None,
-    }
+    str_field(&raw["lane"])
+        .and_then(lane_provider_family)
+        .or_else(|| str_field(&raw["provider"]).or_else(|| str_field(&raw["type"])).and_then(lane_provider_family))
 }
 
 /// R46.1 + R55.7 + R56.5: verify an outbound wire `auth_index` does not collide with any selector
@@ -2356,13 +2294,7 @@ fn wire_lane(raw: &Value) -> Option<&'static str> {
     if explicit_lane_present(raw) {
         return str_field(&raw["lane"]).and_then(canonical_routing_lane);
     }
-    match str_field(&raw["provider"]).or_else(|| str_field(&raw["type"]))? {
-        "codex" | "openai" | "openai_compat" => Some("codex"),
-        "opencode-go" | "go" => Some("opencode-go"),
-        "claude" | "anthropic" => Some("claude"),
-        "antigravity" | "google" | "gemini" => Some("antigravity"),
-        _ => None,
-    }
+    str_field(&raw["provider"]).or_else(|| str_field(&raw["type"])).and_then(canonical_routing_lane)
 }
 
 fn read_account(account: &mut ModelAccount, raw: &Value, quota_row: bool, now: DateTime<Utc>) {
@@ -2630,7 +2562,7 @@ mod tests {
     #[test]
     fn explicit_null_lane_overrides_provider_inference_and_survives_quota_row() {
         let at = Utc::now();
-        let d = descriptor("opencode", "OpenCode", "opencode", AdapterMode::Live);
+        let d = descriptor("openai", "OpenAI", "openai", AdapterMode::Live);
         let mut a = account(&d, "c1", "C1");
         read_account(&mut a, &json!({"id": "c1", "provider": "codex", "lane": null}), false, at);
         assert_eq!(a.lane, None, "A310: explicit lane:null must not infer codex from provider");

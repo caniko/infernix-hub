@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use chrono::TimeDelta;
 
 use super::{
-    charts::{QuotaChartScope, QuotaHistoryChart, TimeBounds, UnifiedPoolQuotaChart, window_label},
+    charts::{QuotaChartScope, QuotaHistoryChart, TimeBounds, UnifiedPoolQuotaChart, preferred_tracker, window_label},
     dashboard::{
         Freshness, HORIZON, LOOKBACK, RollingStarter, account_name, collect_quota, has_quota, pool_tiers, provider_health, tier_label,
     },
@@ -276,7 +276,12 @@ fn RawQuota(report: ProviderQuotaReport, tuning: Tuning) -> Element {
         windows.entry(key.clone()).or_insert_with(|| window_label(label).to_string());
     }
     let chosen = selected.cloned();
-    let Some(window_key) = windows.get_key_value(&chosen).or_else(|| windows.first_key_value()).map(|(key, _)| key.clone()) else {
+    let window_key = windows
+        .get_key_value(&chosen)
+        .or_else(|| preferred_tracker(&report.provider.id).and_then(|key| windows.get_key_value(key)))
+        .or_else(|| windows.first_key_value())
+        .map(|(key, _)| key.clone());
+    let Some(window_key) = window_key else {
         return rsx! { p { class: "form-help", "No quota window observed yet." } };
     };
     let samples = report.samples.iter().filter(|s| s.window_key == window_key).cloned().collect();

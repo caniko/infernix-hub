@@ -106,7 +106,7 @@ pub enum ProviderHealth {
 pub struct ProviderDescriptor {
     pub id: String,
     pub label: String,
-    /// Open family tag for grouping/styling (e.g. "claude", "antigravity", "opencode", "openai", "custom").
+    /// Open family tag for grouping/styling (e.g. "claude", "antigravity", "openai", "opencode-go", "custom").
     pub family: String,
     pub mode: AdapterMode,
     pub verification: Verification,
@@ -1612,20 +1612,40 @@ pub fn canonical_routing_lane(lane: &str) -> Option<&'static str> {
 }
 
 pub fn lane_belongs_to_provider(provider_id: &str, canonical_lane: &str) -> bool {
-    match provider_id {
-        "opencode" => matches!(canonical_lane, "codex" | "opencode-go"),
-        _ => canonical_routing_lane(provider_id) == Some(canonical_lane),
-    }
+    canonical_routing_lane(provider_id) == Some(canonical_lane)
 }
 
 pub fn provider_family_lanes(family: &str) -> &'static [&'static str] {
     match family {
-        "opencode" => &["codex", "opencode-go"],
         "codex" | "openai" | "openai_compat" => &["codex"],
-        "opencode-go" | "go" => &["opencode-go"],
+        "opencode-go" | "go" | "opencode" => &["opencode-go"],
         "claude" | "anthropic" => &["claude"],
         "antigravity" | "google" | "gemini" => &["antigravity"],
         _ => &[],
+    }
+}
+
+/// Canonical Hub family for a routing lane or one of its wire aliases.
+pub fn lane_provider_family(lane: &str) -> Option<&'static str> {
+    match canonical_routing_lane(lane)? {
+        "codex" => Some("openai"),
+        family => Some(family),
+    }
+}
+
+#[test]
+fn codex_and_go_aliases_do_not_cross_provider_families() {
+    for (aliases, lane, family, other) in [
+        (["codex", "openai", "openai_compat"], "codex", "openai", "opencode-go"),
+        (["opencode-go", "go", "opencode"], "opencode-go", "opencode-go", "openai"),
+    ] {
+        for alias in aliases {
+            assert_eq!(canonical_routing_lane(alias), Some(lane));
+            assert_eq!(lane_provider_family(alias), Some(family));
+        }
+        assert_eq!(provider_family_lanes(family), &[lane]);
+        assert!(lane_belongs_to_provider(family, lane));
+        assert!(!lane_belongs_to_provider(other, lane));
     }
 }
 
@@ -3430,7 +3450,7 @@ mod account_error_tests {
     fn model_account_is_preferred_observed_round_trip() {
         // Omitted `is_preferred` on wire -> unobserved, and stays unobserved after serialize/deserialize (R45.2).
         let omitted: ModelAccount = serde_json::from_value(json!({
-            "id": "u", "provider_id": "opencode", "source_account_id": "u", "display_name": "u"
+            "id": "u", "provider_id": "openai", "source_account_id": "u", "display_name": "u"
         }))
         .unwrap();
         assert!(!omitted.is_preferred && !omitted.is_preferred_observed);
@@ -3441,7 +3461,7 @@ mod account_error_tests {
 
         // Explicit `is_preferred: false` on wire -> observed, omits `is_preferred_observed` on wire, round-trips observed.
         let explicit_false: ModelAccount = serde_json::from_value(json!({
-            "id": "u", "provider_id": "opencode", "source_account_id": "u", "display_name": "u",
+            "id": "u", "provider_id": "openai", "source_account_id": "u", "display_name": "u",
             "is_preferred": false
         }))
         .unwrap();
@@ -3453,7 +3473,7 @@ mod account_error_tests {
 
         // Explicit `is_preferred: true` -> observed even if wire somehow carries `is_preferred_observed: false`.
         let explicit_true: ModelAccount = serde_json::from_value(json!({
-            "id": "u", "provider_id": "opencode", "source_account_id": "u", "display_name": "u",
+            "id": "u", "provider_id": "openai", "source_account_id": "u", "display_name": "u",
             "is_preferred": true, "is_preferred_observed": false
         }))
         .unwrap();

@@ -547,7 +547,7 @@ async fn build_with_config_policy(
     let mut full_fixtures = Vec::new();
     let mut providers: BTreeMap<String, Arc<dyn ports::ModelProvider>> = BTreeMap::new();
     if fixture_providers {
-        for (id, label) in [("claude", "Claude"), ("antigravity", "Antigravity"), ("opencode", "OpenCode")] {
+        for (id, label) in [("claude", "Claude"), ("antigravity", "Antigravity"), ("openai", "OpenAI"), ("opencode-go", "OpenCode Go")] {
             let provider = Arc::new(FullFixtureModelProvider::new(id, label, id));
             providers.insert(id.into(), provider.clone());
             full_fixtures.push(provider);

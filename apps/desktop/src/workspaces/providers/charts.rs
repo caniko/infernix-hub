@@ -9,6 +9,10 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
 
+pub(super) fn preferred_tracker(provider_id: &str) -> Option<&'static str> {
+    (provider_id == "antigravity").then_some("gemini-weekly")
+}
+
 pub(super) fn quota_values(state: QuotaObservationState, remaining: Option<f64>, used: Option<f64>) -> (Option<f64>, Option<f64>) {
     if !matches!(state, QuotaObservationState::Measured | QuotaObservationState::StaleLastGood) {
         return (None, None);
@@ -1436,7 +1440,10 @@ pub(super) fn build_unified_pool_series(report: &ProviderQuotaReport) -> Vec<Uni
             windows.push((row.window_key.as_str(), row.scope_model.as_deref(), sk, row.label.as_str(), row.kind, None));
         }
     }
-    windows.sort_by_key(|(_, model, _, _, kind, _)| model.is_some() || !matches!(kind, QuotaWindowKind::Session | QuotaWindowKind::Weekly));
+    let preferred = preferred_tracker(&report.provider.id);
+    windows.sort_by_key(|(key, model, _, _, kind, _)| {
+        (preferred != Some(*key), model.is_some() || !matches!(kind, QuotaWindowKind::Session | QuotaWindowKind::Weekly))
+    });
     let eligible_list = eligible_accounts(report);
     let eligible: BTreeSet<_> = eligible_list.iter().map(|account| account.id.as_str()).collect();
     let weights: BTreeMap<_, _> = report.accounts.iter().map(|account| (account.id.as_str(), tier_weight(account))).collect();
@@ -3292,13 +3299,16 @@ mod tests {
     }
 
     #[test]
-    fn unified_pool_quota_chart_renders_single_svg_with_tier_split_toggle() {
+    fn antigravity_pool_chart_defaults_tier_split_to_gemini_weekly() {
         use dioxus::html::{PlatformEventData, SerializedHtmlEventConverter, SerializedMouseData, set_event_converter};
 
         fn app() -> Element {
             let range_hours = use_signal(|| 24);
             let show_forecast = use_signal(|| true);
-            rsx! { UnifiedPoolQuotaChart { report: unified_report(), range_hours, show_forecast } }
+            let mut report = unified_report();
+            report.provider.id = "antigravity".into();
+            report.pools.swap(0, 1);
+            rsx! { UnifiedPoolQuotaChart { report, range_hours, show_forecast } }
         }
         let mut dom = VirtualDom::new(app);
         let mutations = dom.rebuild_to_vec();
@@ -3307,6 +3317,7 @@ mod tests {
         for label in ["Gem Wk", "3P 5h", "Tier split (22×)", "No forecast"] {
             assert!(rendered.contains(label), "{label} missing from {rendered}");
         }
+        assert!(rendered.find("Gem Wk").unwrap() < rendered.find("3P 5h").unwrap(), "{rendered}");
         let mut id = None;
         let tier_toggle = mutations
             .edits

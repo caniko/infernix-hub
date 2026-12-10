@@ -3,7 +3,7 @@ use contracts::providers::*;
 use domain::ports::{ModelProvider, PortError, ProviderDispatch, ProviderIntent, ProviderReconciliation};
 use hub_integrations::providers::{
     SpillwayProxyProvider,
-    antigravity::{merge_antigravity_windows, parse_antigravity_models_fallback, parse_antigravity_summary},
+    antigravity::{parse_antigravity_models_fallback, parse_antigravity_summary, parse_antigravity_summary_detail},
     claude::{parse_claude_oauth_usage, parse_meridian_quota_all},
     fixture::{FullFixtureModelProvider, ReadOnlyFixtureModelProvider},
     http_client,
@@ -138,23 +138,25 @@ fn antigravity_merges_summary_and_filters_only_untouched_resets() {
 }
 
 #[test]
-fn antigravity_merges_quota_hosts_by_worst_reading_per_bucket() {
-    let resets = now() + TimeDelta::hours(2);
-    let summary = |session, weekly| {
-        parse_antigravity_summary(
-            &json!({"buckets":[
-                {"bucketId":"gemini-5h","window":"5h","remainingFraction":session,"resetTime":resets},
-                {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":weekly,"resetTime":resets},
-            ]}),
-            now(),
-        )
-    };
-    let daily = summary(0.0, 0.75);
-    let standard = summary(0.5, 0.25);
-    let windows = merge_antigravity_windows(daily.into_iter().chain(standard));
+fn antigravity_summary_detail_reports_disabled_buckets_and_reset_only_windows() {
+    let at = now();
+    let reset = at + TimeDelta::days(4);
+    let raw = json!({
+        "groups": [{"buckets": [
+            {"bucketId":"gemini-5h","window":"5h","disabled":true},
+            {"bucketId":"3p-5h","window":"5h","disabled":false,"remainingFraction":0.5}
+        ]}],
+        "buckets": [
+            {"bucketId":"gemini-5h","window":"5h","remainingFraction":0},
+            {"bucketId":"gemini-weekly","window":"weekly","resetTime":reset},
+            {"bucketId":"gemini-argon-5h","window":"5h","disabled":true}
+        ]
+    });
+    let (windows, disabled) = parse_antigravity_summary_detail(&raw, at);
+    assert_eq!(disabled, ["gemini-5h".into(), "gemini-argon-5h".into()].into());
     assert_eq!(
-        windows.iter().map(|w| (w.window_key.as_str(), w.used_percent)).collect::<Vec<_>>(),
-        [("gemini-5h", Some(100.0)), ("gemini-weekly", Some(75.0))]
+        windows.iter().map(|w| (w.window_key.as_str(), w.used_percent, w.resets_at)).collect::<Vec<_>>(),
+        [("3p-5h", Some(50.0), None), ("gemini-weekly", None, Some(reset))]
     );
 }
 
@@ -766,7 +768,7 @@ async fn proxy_collects_typed_observations_and_dispatches_against_auth_index() {
         (200, String::new(), body)
     }).await;
     let provider = SpillwayProxyProvider::new("my-proxy", "Spillway", "claude", "router-1", &base, &path).unwrap();
-    for (family, synthetic) in [("claude", true), ("antigravity", true), ("codex", false), ("opencode", false)] {
+    for (family, synthetic) in [("claude", true), ("antigravity", true), ("codex", false), ("openai", false)] {
         let adapter = SpillwayProxyProvider::new("my-proxy", "Spillway", family, "router-1", &base, &path).unwrap();
         let capabilities = adapter.descriptor().capabilities;
         assert!(capabilities.contains(&ProviderCapability::ConfigureRollingStarter), "{family}");
@@ -1558,21 +1560,14 @@ async fn astra_a65_a66_a67_direct_put_verification_failed_usage_withhold_and_ope
     assert_eq!(partial.accounts.len(), 1);
     assert!(partial.accounts[0].last_used_at.is_some(), "A66: inventory telemetry must still be retained");
 
-    // A67: Direct OpenCode multi-lane provider must reject unscoped family clear BEFORE any mutation,
-    // while explicit lane clear and account-scoped override infer/use the exact lane.
+    // OpenAI clears only the Codex lane, even when Go shares the same router.
     usage_ok.store(true, std::sync::atomic::Ordering::SeqCst);
-    let opencode = SpillwayProxyProvider::new("opencode", "Spillway OpenCode", "opencode", "router-1", &base, &token_path).unwrap();
+    let opencode = SpillwayProxyProvider::new("openai", "Spillway OpenAI", "openai", "router-1", &base, &token_path).unwrap();
     let opencode_routing = opencode.facets().routing.unwrap();
-    let mut oc_intent = intent("opencode");
+    let mut oc_intent = intent("openai");
     oc_intent.expected_revision = Some(5);
-    assert!(
-        matches!(
-            opencode_routing.submit(&oc_intent, &RoutingCommand::SetPoolOverride { account_id: None, lane: None }).await,
-            Err(PortError::Unsupported(_))
-        ),
-        "A67: direct opencode family-wide clear must be rejected as Unsupported"
-    );
-    assert!(opencode_mutations.lock().unwrap().is_empty(), "A67: rejected opencode clear must send 0 mutations");
+    opencode_routing.submit(&oc_intent, &RoutingCommand::SetPoolOverride { account_id: None, lane: None }).await.unwrap();
+    assert_eq!(opencode_mutations.lock().unwrap().last(), Some(&json!({"provider": "codex", "auth_index": ""})));
 
     // Explicit lane clear targets codex cleanly.
     let ProviderDispatch::Completed { receipt } =
@@ -1585,7 +1580,7 @@ async fn astra_a65_a66_a67_direct_put_verification_failed_usage_withhold_and_ope
 
     // Account-scoped override without explicit lane infers codex from usage row.
     let ProviderDispatch::Completed { receipt } = opencode_routing
-        .submit(&oc_intent, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:codex-1.json".into()), lane: None })
+        .submit(&oc_intent, &RoutingCommand::SetPoolOverride { account_id: Some("openai:codex-1.json".into()), lane: None })
         .await
         .unwrap()
     else {
@@ -1635,7 +1630,7 @@ async fn astra_a68_a69_a70_a71_starter_envelope_name_identity_legacy_404_and_cro
                 "X-Routing-Revision: 6\r\n".into(),
                 json!({"credentials": [
                     // A71: row matches opencode family via `provider`, but claims cross-family `lane: "claude"`
-                    {"id": "bad.json", "provider": "opencode", "lane": "claude", "auth_index": "bad-idx"},
+                    {"id": "bad.json", "provider": "openai", "lane": "claude", "auth_index": "bad-idx"},
                 ]}),
             ),
             "PUT /v8/management/usage/rolling-starter" | "DELETE /v8/management/usage/rolling-starter" => {
@@ -1697,13 +1692,13 @@ async fn astra_a68_a69_a70_a71_starter_envelope_name_identity_legacy_404_and_cro
     assert!(matches!(routing.submit(&guarded, &RoutingCommand::ResetRoutePolicy).await, Err(PortError::Ambiguous(_))));
 
     // A71: inferred cross-family lane on opencode row is rejected BEFORE mutation.
-    let opencode = SpillwayProxyProvider::new("opencode", "Spillway OpenCode", "opencode", "router-1", &base, &token_path).unwrap();
+    let opencode = SpillwayProxyProvider::new("openai", "Spillway OpenAI", "openai", "router-1", &base, &token_path).unwrap();
     let opencode_routing = opencode.facets().routing.unwrap();
-    let mut oc_intent = intent("opencode");
+    let mut oc_intent = intent("openai");
     oc_intent.expected_revision = Some(5);
     assert!(matches!(
         opencode_routing
-            .submit(&oc_intent, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:bad.json".into()), lane: None })
+            .submit(&oc_intent, &RoutingCommand::SetPoolOverride { account_id: Some("openai:bad.json".into()), lane: None })
             .await,
         Err(PortError::Rejected { status: 400, .. })
     ));
@@ -1784,14 +1779,14 @@ async fn astra_a72_a73_a74_a76_a77_family_scoped_preferred_v0_unobserved_reverse
                 String::new(),
                 json!({"files": [
                     {"name": "name-only.json", "auth_index": "raw-name-idx", "provider": "claude"},
-                    {"id": "foreign.json", "auth_index": "foreign-opencode-idx", "provider": "opencode"},
+                    {"id": "foreign.json", "auth_index": "foreign-opencode-idx", "provider": "openai"},
                 ]}),
             ),
             "GET /v8/management/usage/windows" => (
                 200,
                 "X-Routing-Revision: 6\r\n".into(),
                 json!({"credentials": [
-                    {"id": "foreign.json", "auth_index": "foreign-opencode-idx", "provider": "opencode", "lane": "codex"},
+                    {"id": "foreign.json", "auth_index": "foreign-opencode-idx", "provider": "openai", "lane": "codex"},
                     // A74: reverse-conflict row: provider=claude with explicit lane=opencode (opencode-go)
                     {"id": "rev.json", "auth_index": "rev-idx", "provider": "claude", "lane": "opencode"},
                 ]}),
@@ -1846,7 +1841,7 @@ async fn astra_a72_a73_a74_a76_a77_family_scoped_preferred_v0_unobserved_reverse
     assert_eq!(put_bodies.lock().unwrap()[0]["preferred_account_id"], "raw-name-idx", "A77: outbound PUT must send raw-name-idx");
     assert_eq!(receipt["policy"]["preferred_account_id"], "my-proxy:name-only.json");
 
-    // A74: reverse-conflict row (`provider: "claude", lane: "opencode"`) is rejected with 400 and 0 PUTs.
+    // A74: reverse-conflict row (`provider: "claude", lane: "openai"`) is rejected with 400 and 0 PUTs.
     assert!(matches!(
         routing.submit(&guarded, &RoutingCommand::SetPoolOverride { account_id: Some("my-proxy:rev.json".into()), lane: None }).await,
         Err(PortError::Rejected { status: 400, .. })
@@ -1920,7 +1915,7 @@ async fn astra_a78_a79_a80_a81_a82_a83_prefixed_id_contradiction_v0_rev_malforme
                 String::new(),
                 json!({"files": [
                     {"name": "name-only.json", "auth_index": "raw-name-idx", "provider": "claude"},
-                    {"id": "foreign.json", "auth_index": "foreign-idx", "provider": "opencode", "lane": "codex"},
+                    {"id": "foreign.json", "auth_index": "foreign-idx", "provider": "openai", "lane": "codex"},
                     {"id": "go-ok.json", "auth_index": "go-idx", "provider": "opencode-go"},
                 ]}),
             ),
@@ -1964,7 +1959,7 @@ async fn astra_a78_a79_a80_a81_a82_a83_prefixed_id_contradiction_v0_rev_malforme
 
     let claude = SpillwayProxyProvider::new("my-proxy", "Spillway", "claude", "router-1", &base, &token_path).unwrap();
     let claude_routing = claude.facets().routing.unwrap();
-    let opencode = SpillwayProxyProvider::new("opencode", "Spillway OpenCode", "opencode", "router-1", &base, &token_path).unwrap();
+    let opencode = SpillwayProxyProvider::new("openai", "Spillway OpenAI", "openai", "router-1", &base, &token_path).unwrap();
     let opencode_routing = opencode.facets().routing.unwrap();
     let mut guarded = intent("my-proxy");
     guarded.expected_revision = Some(5);
@@ -2005,9 +2000,9 @@ async fn astra_a78_a79_a80_a81_a82_a83_prefixed_id_contradiction_v0_rev_malforme
     }
     assert!(policy_puts.lock().unwrap().is_empty(), "A82: rejected outbound preferences must send 0 PUTs");
 
-    // A79: contradictory `provider: "claude", lane: "opencode"` row must send 0 PUTs through BOTH claude AND opencode,
+    // A79: contradictory `provider: "claude", lane: "openai"` row must send 0 PUTs through BOTH claude AND opencode,
     // while legitimate Codex and Go rows remain admitted for OpenCode.
-    let mut oc_guarded = intent("opencode");
+    let mut oc_guarded = intent("openai");
     oc_guarded.expected_revision = Some(5);
     assert!(matches!(
         claude_routing
@@ -2017,7 +2012,7 @@ async fn astra_a78_a79_a80_a81_a82_a83_prefixed_id_contradiction_v0_rev_malforme
     ));
     assert!(matches!(
         opencode_routing
-            .submit(&oc_guarded, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:rev.json".into()), lane: None })
+            .submit(&oc_guarded, &RoutingCommand::SetPoolOverride { account_id: Some("openai:rev.json".into()), lane: None })
             .await,
         Err(PortError::NotFound)
     ));
@@ -2035,17 +2030,23 @@ async fn astra_a78_a79_a80_a81_a82_a83_prefixed_id_contradiction_v0_rev_malforme
     }
     assert_eq!(override_puts.load(std::sync::atomic::Ordering::SeqCst), 0, "A79/A81: contradictory/malformed lanes must send 0 PUTs");
 
-    // Legitimate Codex and Go rows still work on OpenCode.
+    // Codex and Go each switch through their own family on the same router.
     let ProviderDispatch::Completed { receipt } = opencode_routing
-        .submit(&oc_guarded, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:foreign.json".into()), lane: None })
+        .submit(&oc_guarded, &RoutingCommand::SetPoolOverride { account_id: Some("openai:foreign.json".into()), lane: None })
         .await
         .unwrap()
     else {
         panic!("expected Completed for legitimate codex row");
     };
     assert_eq!(receipt["lane"], "codex");
-    let ProviderDispatch::Completed { receipt } = opencode_routing
-        .submit(&oc_guarded, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:go-ok.json".into()), lane: None })
+    let go = SpillwayProxyProvider::new("opencode-go", "OpenCode Go", "opencode-go", "router-1", &base, &token_path).unwrap();
+    let mut go_intent = intent("opencode-go");
+    go_intent.expected_revision = oc_guarded.expected_revision;
+    let ProviderDispatch::Completed { receipt } = go
+        .facets()
+        .routing
+        .unwrap()
+        .submit(&go_intent, &RoutingCommand::SetPoolOverride { account_id: Some("opencode-go:go-ok.json".into()), lane: None })
         .await
         .unwrap()
     else {
@@ -2131,7 +2132,7 @@ async fn astra_a84_a85_a86_a87_a88_cross_endpoint_contradiction_shared_filename_
                 200,
                 String::new(),
                 json!({"files": [
-                    // A84: clean inventory row for `a.json`, contradicting usage's `lane: "opencode"`
+                    // A84: clean inventory row for `a.json`, contradicting usage's `lane: "openai"`
                     {"id": "a.json", "auth_index": "idx-a", "provider": "claude"},
                     // A85: two distinct IDs sharing the same filename `keys.json`
                     {"id": "keys.json#1", "name": "keys.json", "auth_index": "k1", "provider": "claude"},
@@ -2305,7 +2306,7 @@ async fn astra_a84_a85_a86_a87_a88_cross_endpoint_contradiction_shared_filename_
     // another family (`opencode`) on the same shared router MUST withhold `PreferredAccountId`
     // locally WITHOUT emitting `unresolvable_policy_fields` (never invalidating Claude), while
     // `claude` itself resolves `my-proxy:keys.json#2` cleanly and an unknown prefix invalidates.
-    let opencode = SpillwayProxyProvider::new("my-opencode", "OpenCode", "opencode", "router-1", &base, &token_path)
+    let opencode = SpillwayProxyProvider::new("my-opencode", "OpenAI", "openai", "router-1", &base, &token_path)
         .unwrap()
         .with_sibling_provider("my-proxy", "claude");
     for shared_pref in ["k2", "my-proxy:keys.json#2"] {
@@ -2349,7 +2350,7 @@ async fn astra_a84_a85_a86_a87_a88_cross_endpoint_contradiction_shared_filename_
     // OpenCode/Codex family membership so `my-codex:codex-a.json` withholds cleanly on OpenCode
     // without invalidating `my-codex`.
     let codex_sib = SpillwayProxyProvider::new("my-codex", "Codex", "codex", "router-1", &base, &token_path).unwrap();
-    let oc_with_codex = SpillwayProxyProvider::new("my-opencode", "OpenCode", "opencode", "router-1", &base, &token_path)
+    let oc_with_codex = SpillwayProxyProvider::new("my-opencode", "OpenAI", "openai", "router-1", &base, &token_path)
         .unwrap()
         .with_sibling_provider("my-codex", "codex");
     *policy_get.lock().unwrap() = json!(RoutingPolicy {
@@ -2369,7 +2370,7 @@ async fn astra_a84_a85_a86_a87_a88_cross_endpoint_contradiction_shared_filename_
     assert_eq!(oc_overlap_rs.policy.preferred_account_id, None);
     // A186 (part 2): with an empty sibling map, an unconfigured `claude:` prefix MUST NOT be
     // inferred as a valid foreign provider ID solely because a row declares family `claude`.
-    let oc_empty_sibs = SpillwayProxyProvider::new("my-opencode", "OpenCode", "opencode", "router-1", &base, &token_path).unwrap();
+    let oc_empty_sibs = SpillwayProxyProvider::new("my-opencode", "OpenAI", "openai", "router-1", &base, &token_path).unwrap();
     *policy_get.lock().unwrap() = json!(RoutingPolicy {
         strategy: RouteStrategy::TierAscending,
         preferred_account_id: Some("claude:keys.json#2".into()),
@@ -2382,7 +2383,7 @@ async fn astra_a84_a85_a86_a87_a88_cross_endpoint_contradiction_shared_filename_
         "A186: unconfigured prefix with empty sibling map must NOT be inferred from raw family name"
     );
 
-    // A86 (part 2): collection with contradictory `provider: "claude", lane: "opencode", preferred: true` row
+    // A86 (part 2): collection with contradictory `provider: "claude", lane: "openai", preferred: true` row
     // must NOT populate `applied_preferred_by_lane["opencode-go"]` and must mark `preferences_observed = false`.
     *policy_get.lock().unwrap() = json!(RoutingPolicy::default());
     let conflicted = claude.collect().await.unwrap().unwrap();
@@ -2916,12 +2917,12 @@ async fn astra_a96_a98_a99_a100_a102_a108_a109_a110_a111_a112_isolated_adapter_g
             "GET /v8/management/credentials" => (
                 200,
                 String::new(),
-                json!({"files": [{"id": "oc.json", "auth_index": "oc-k", "provider": "opencode", "lane": "opencode-go"}]}),
+                json!({"files": [{"id": "oc.json", "auth_index": "oc-k", "provider": "openai", "lane": "opencode-go"}]}),
             ),
             "GET /v8/management/usage/windows" => (
                 200,
                 "X-Routing-Revision: 5\r\n".into(),
-                json!({"credentials": [{"id": "oc.json", "auth_index": "oc-k", "provider": "opencode", "lane": "codex", "preferred": true}]}),
+                json!({"credentials": [{"id": "oc.json", "auth_index": "oc-k", "provider": "openai", "lane": "codex", "preferred": true}]}),
             ),
             "PUT /v8/management/routing/preferred-auth" => {
                 mutations_a111_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2931,7 +2932,7 @@ async fn astra_a96_a98_a99_a100_a102_a108_a109_a110_a111_a112_isolated_adapter_g
         }
     })
     .await;
-    let oc_a111 = SpillwayProxyProvider::new("my-proxy", "Spillway", "opencode", "router-1", &base_a111, &token_path).unwrap();
+    let oc_a111 = SpillwayProxyProvider::new("my-proxy", "Spillway", "openai", "router-1", &base_a111, &token_path).unwrap();
     assert!(matches!(
         oc_a111
             .facets()
@@ -3510,7 +3511,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                 "X-Routing-Revision: 5\r\n".into(),
                 json!({"files": [
                     {"id": "c1", "auth_index": "idx-c1", "provider": "codex", "lane": null, "label": "C1"},
-                    {"id": "c2", "auth_index": "idx-c2", "provider": "opencode", "lane": null, "label": "C2"}
+                    {"id": "c2", "auth_index": "idx-c2", "provider": "openai", "lane": null, "label": "C2"}
                 ]}),
             ),
             "GET /v8/management/usage/windows" => (
@@ -3537,7 +3538,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     })
     .await;
 
-    let provider = SpillwayProxyProvider::new("oc313", "OpenCode", "opencode", "router-313", &base, &token_path).unwrap();
+    let provider = SpillwayProxyProvider::new("oc313", "OpenAI", "openai", "router-313", &base, &token_path).unwrap();
 
     // A313: `collect()` must keep `{"id":"c1","provider":"codex","lane":null}` in OpenCode's
     // collected accounts with `lane == None` and `lane_observed == true` (not drop it!).
@@ -3549,18 +3550,17 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     assert_eq!(c2.lane, None, "A314: inventory lane:null on c2 must survive quota row omitting lane");
     assert!(c2.lane_observed);
 
-    // A314: unscoped `SetPoolOverride` on multi-lane `opencode` for `c2` (inventory `lane: null`,
-    // quota `provider: "codex"` omitting `lane`) MUST reject with 0 PUTs instead of dispatching to `codex`!
+    // An explicit-null lane stays unknown in inventory, but OpenAI has only one dispatch lane.
     let mut op = intent("oc313");
     op.expected_revision = Some(5);
-    let err = provider
+    let outcome = provider
         .facets()
         .routing
         .unwrap()
         .submit(&op, &RoutingCommand::SetPoolOverride { account_id: Some("oc313:c2".into()), lane: None })
         .await;
-    assert!(err.is_err(), "A314: unscoped opencode override on explicit-null account must reject, got {err:?}");
-    assert_eq!(override_puts.load(Ordering::SeqCst), 0, "A314: rejected override must send 0 PUTs");
+    assert!(matches!(outcome, Ok(ProviderDispatch::Completed { .. })), "OpenAI override did not complete: {outcome:?}");
+    assert_eq!(override_puts.load(Ordering::SeqCst), 1);
 
     task.abort();
 
@@ -3568,7 +3568,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     // MUST record a conflict and withhold `preferences_observed` instead of being filtered out into
     // an authoritative empty map!
     // R43.8 (A313/A314): a Claude sibling observing `preferred_account_id: "c2"` (OpenCode inventory
-    // `provider:"opencode", lane:null` + quota `provider:"codex"`) MUST classify `c2` as ForeignFamily
+    // `provider:"openai", lane:null` + quota `provider:"codex"`) MUST classify `c2` as ForeignFamily
     // (withholding `PreferredAccountId` locally without emitting `unresolvable_policy_fields`)!
     let (base2, task2) = serve(move |request, _| {
         let route = request.lines().next().unwrap().split_whitespace().take(2).collect::<Vec<_>>().join(" ");
@@ -3577,7 +3577,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                 200,
                 "X-Routing-Revision: 5\r\n".into(),
                 json!({"files": [
-                    {"id": "c2", "auth_index": "idx-c2", "provider": "opencode", "lane": null, "label": "C2"},
+                    {"id": "c2", "auth_index": "idx-c2", "provider": "openai", "lane": null, "label": "C2"},
                     {"id": "bad", "auth_index": "idx-bad", "provider": "codex", "lane": "opencode-go", "label": "Bad"}
                 ]}),
             ),
@@ -3605,7 +3605,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     })
     .await;
 
-    let oc2 = SpillwayProxyProvider::new("oc313b", "OpenCode", "opencode", "router-313b", &base2, &token_path).unwrap();
+    let oc2 = SpillwayProxyProvider::new("oc313b", "OpenAI", "openai", "router-313b", &base2, &token_path).unwrap();
     let oc2_batch = oc2.collect().await.unwrap().unwrap();
     let oc2_rs = oc2_batch.routing_status.as_ref().unwrap();
     assert!(
@@ -3675,7 +3675,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
 
     let claude_sib3 = SpillwayProxyProvider::new("cl313c", "Claude", "claude", "router-313c", &base3, &token_path)
         .unwrap()
-        .with_sibling_provider("oc313c", "opencode");
+        .with_sibling_provider("oc313c", "openai");
     // Mode 0 (R44.9): qualified `oc313c:x` with contradictory child-provider rows must be Unresolvable!
     pref_mode.store(0, Ordering::SeqCst);
     let cl3_r44_9 = claude_sib3.collect().await.unwrap().unwrap().routing_status.unwrap();
@@ -3699,12 +3699,12 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     // R45.13: OpenCode and Codex siblings sharing the router with unqualified preference `y` and
     // lane-only inventory `{id:"y", lane:"codex"}` must BOTH resolve `y` cleanly (Codex must NOT
     // emit a router-wide invalidation for the preference OpenCode resolved).
-    let oc_sib3 = SpillwayProxyProvider::new("oc313c", "OpenCode", "opencode", "router-313c", &base3, &token_path)
+    let oc_sib3 = SpillwayProxyProvider::new("oc313c", "OpenAI", "openai", "router-313c", &base3, &token_path)
         .unwrap()
         .with_sibling_provider("cx313c", "codex");
     let codex_sib3 = SpillwayProxyProvider::new("cx313c", "Codex", "codex", "router-313c", &base3, &token_path)
         .unwrap()
-        .with_sibling_provider("oc313c", "opencode");
+        .with_sibling_provider("oc313c", "openai");
     let oc3_r45_13 = oc_sib3.collect().await.unwrap().unwrap().routing_status.unwrap();
     let cx3_r45_13 = codex_sib3.collect().await.unwrap().unwrap().routing_status.unwrap();
     assert_eq!(oc3_r45_13.policy.preferred_account_id.as_deref(), Some("oc313c:y"), "R45.13: OpenCode must resolve lane-only codex row");
@@ -3744,7 +3744,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                 "X-Routing-Revision: 5\r\n".into(),
                 json!({"credentials": [
                     {"id": "z", "auth_index": "idx-z", "lane": "codex", "disabled": false, "preferred": false, "windows": []},
-                    {"id": "pair", "auth_index": "idx-pair", "provider": "opencode", "disabled": false, "preferred": false, "windows": []},
+                    {"id": "pair", "auth_index": "idx-pair", "provider": "openai", "disabled": false, "preferred": false, "windows": []},
                     {"id": "pair", "auth_index": "idx-pair", "provider": "codex", "disabled": false, "preferred": false, "windows": []},
                     {"id": "col-a", "auth_index": "enr-shared", "provider": "codex", "disabled": false, "preferred": false, "windows": []},
                     {"id": "col-b", "auth_index": "idx-col-b", "enrollment": "enr-shared", "provider": "codex", "disabled": false, "preferred": false, "windows": []}
@@ -3772,8 +3772,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
 
     let codex_r46 = SpillwayProxyProvider::new("cx46", "Codex", "codex", "router-46", &base4, &token_path)
         .unwrap()
-        .with_sibling_provider("oc46", "opencode");
-    let oc_r46 = SpillwayProxyProvider::new("oc46", "OpenCode", "opencode", "router-46", &base4, &token_path)
+        .with_sibling_provider("oc46", "openai");
+    let oc_r46 = SpillwayProxyProvider::new("oc46", "OpenAI", "openai", "router-46", &base4, &token_path)
         .unwrap()
         .with_sibling_provider("cx46", "codex");
 
@@ -3799,7 +3799,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     assert!(col_err.is_err(), "R46.1: Spillway must reject override when auth_index collides with another row's enrollment");
     assert_eq!(r46_puts.load(Ordering::SeqCst), 0, "R46.1: rejected collision must send 0 PUTs");
 
-    // R46.10: Override targeting `pair` (consistent umbrella `"opencode"` + child `"codex"` rows in `/usage/windows`) must succeed!
+    // R46.10: Override targeting `pair` (consistent umbrella `"openai"` + child `"codex"` rows in `/usage/windows`) must succeed!
     let mut pair_intent = intent("oc46");
     pair_intent.target_account_id = Some("oc46:pair".into());
     pair_intent.target_router_id = Some("router-46".into());
@@ -3906,8 +3906,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                 200,
                 "X-Routing-Revision: 5\r\n".into(),
                 json!({"files": [
-                    {"id": "x", "auth_index": "idx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex"},
-                    {"id": "z", "auth_index": "opencode:a", "provider": "codex"},
+                    {"id": "x", "auth_index": "idx-x", "hub_id": "openai:atlas:can:x", "provider": "codex"},
+                    {"id": "z", "auth_index": "openai:a", "provider": "codex"},
                     {"id": "a", "auth_index": "idx-a", "provider": "codex"},
                     {"id": "col-a", "auth_index": "enr-shared", "provider": "codex"},
                     {"id": "col-b", "auth_index": "idx-col-b", "enrollment": "enr-shared", "provider": "codex"},
@@ -3917,8 +3917,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
             ),
             "GET /v8/management/usage/windows" => {
                 let creds = vec![
-                    json!({"id": "x", "auth_index": "idx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
-                    json!({"id": "z", "auth_index": "opencode:a", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
+                    json!({"id": "x", "auth_index": "idx-x", "hub_id": "openai:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
+                    json!({"id": "z", "auth_index": "openai:a", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                     json!({"id": "a", "auth_index": "idx-a", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                     json!({"id": "col-a", "auth_index": "enr-shared", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                     json!({"id": "col-b", "auth_index": "idx-col-b", "enrollment": "enr-shared", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
@@ -3937,7 +3937,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
             "GET /v8/management/config/routing/strategy" => (200, "X-Routing-Revision: 5\r\n".into(), json!("fill-first")),
             "GET /v8/management/config" => (200, "X-Routing-Revision: 5\r\n".into(), json!({"routing": {"strategy": "fill-first"}})),
             "GET /v8/management/routing/policy" => {
-                let pref = if mode == 0 { "opencode:atlas:can:x" } else { "f-cl" };
+                let pref = if mode == 0 { "openai:atlas:can:x" } else { "f-cl" };
                 (
                     200,
                     "X-Routing-Revision: 5\r\n".into(),
@@ -3964,17 +3964,17 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     })
     .await;
 
-    let oc47 = SpillwayProxyProvider::new("opencode", "OpenCode", "opencode", "router-47", &base5, &token_path).unwrap();
+    let oc47 = SpillwayProxyProvider::new("openai", "OpenAI", "openai", "router-47", &base5, &token_path).unwrap();
     let cx47 = SpillwayProxyProvider::new("cx47", "Codex", "codex", "router-47", &base5, &token_path).unwrap();
     let cl47 = SpillwayProxyProvider::new("cl47", "Claude", "claude", "router-47", &base5, &token_path).unwrap();
 
-    // R47.5: native host-qualified `opencode:atlas:can:x` resolves on OpenCode and classifies ForeignFamily on Claude.
+    // R47.5: native host-qualified `openai:atlas:can:x` resolves on OpenCode and classifies ForeignFamily on Claude.
     r47_mode.store(0, Ordering::SeqCst);
     let oc47_batch = oc47.collect().await.unwrap().unwrap();
     let oc47_routing = oc47_batch.routing_status.unwrap();
     assert_eq!(
         oc47_routing.policy.preferred_account_id.as_deref(),
-        Some("opencode:x"),
+        Some("openai:x"),
         "R47.5: native 4-part hub_id must resolve on OpenCode"
     );
     assert!(oc47_routing.unresolvable_policy_fields.is_empty());
@@ -3986,21 +3986,21 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     );
 
     // R47.7: `col-b` (unique ID + unique auth_index) must survive collection and remain switchable even though `col-a.auth_index == col-b.enrollment`!
-    assert!(oc47_batch.accounts.iter().any(|a| a.id == "opencode:col-b"), "R47.7: safe account col-b must remain in collection");
-    assert!(!oc47_batch.accounts.iter().any(|a| a.id == "opencode:col-a"), "R47.7: colliding col-a must be omitted");
-    let mut b_intent = intent("opencode");
-    b_intent.target_account_id = Some("opencode:col-b".into());
+    assert!(oc47_batch.accounts.iter().any(|a| a.id == "openai:col-b"), "R47.7: safe account col-b must remain in collection");
+    assert!(!oc47_batch.accounts.iter().any(|a| a.id == "openai:col-a"), "R47.7: colliding col-a must be omitted");
+    let mut b_intent = intent("openai");
+    b_intent.target_account_id = Some("openai:col-b".into());
     b_intent.target_router_id = Some("router-47".into());
     oc47.facets()
         .routing
         .unwrap()
-        .submit(&b_intent, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:col-b".into()), lane: Some("codex".into()) })
+        .submit(&b_intent, &RoutingCommand::SetPoolOverride { account_id: Some("openai:col-b".into()), lane: Some("codex".into()) })
         .await
         .expect("R47.7: col-b override via unique auth_index must succeed");
     assert_eq!(r47_mutations.load(Ordering::SeqCst), 1);
 
-    // R47.6: `SetRoutePolicy(preferred = opencode:z)` where `z.auth_index = "opencode:a"` collides with Codex `id = "a"` must reject with 0 PUTs!
-    let mut z_intent = intent("opencode");
+    // R47.6: `SetRoutePolicy(preferred = openai:z)` where `z.auth_index = "openai:a"` collides with Codex `id = "a"` must reject with 0 PUTs!
+    let mut z_intent = intent("openai");
     z_intent.target_router_id = Some("router-47".into());
     let z_err = oc47
         .facets()
@@ -4009,7 +4009,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
         .submit(
             &z_intent,
             &RoutingCommand::SetRoutePolicy {
-                policy: RoutingPolicy { preferred_account_id: Some("opencode:z".into()), ..RoutingPolicy::default() },
+                policy: RoutingPolicy { preferred_account_id: Some("openai:z".into()), ..RoutingPolicy::default() },
             },
         )
         .await;
@@ -4062,13 +4062,13 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                         json!({"id": "cl-no-idx", "auth_index": "idx-from-creds", "provider": "claude"}),
                         json!({"id": "cl-grants", "auth_index": "idx-cl-grants", "provider": "claude"}),
                     ],
-                    // mode 4: R48.6 — `y.auth_index == "atlas:can:x"` must NOT hijack 4-part `opencode:atlas:can:x`
+                    // mode 4: R48.6 — `y.auth_index == "atlas:can:x"` must NOT hijack 4-part `openai:atlas:can:x`
                     4 => vec![
                         json!({"id": "x", "auth_index": "idx-x", "provider": "codex"}),
                         json!({"id": "y", "auth_index": "atlas:can:x", "provider": "codex"}),
                     ],
-                    // mode 5: R49.6 — `x` has matching `hub_id == "opencode:atlas:can:x"`, so BOTH owner and configured sibling accept `opencode:atlas:can:x`
-                    5 => vec![json!({"id": "x", "auth_index": "atlas:can:x", "hub_id": "opencode:atlas:can:x", "provider": "codex"})],
+                    // mode 5: R49.6 — `x` has matching `hub_id == "openai:atlas:can:x"`, so BOTH owner and configured sibling accept `openai:atlas:can:x`
+                    5 => vec![json!({"id": "x", "auth_index": "atlas:can:x", "hub_id": "openai:atlas:can:x", "provider": "codex"})],
                     // mode 6/7: R49.7 + R49.9 + R50.8 + R50.9 + R50.10 + R52.9 + R53.1 + R54.1
                     6 | 7 => vec![
                         json!({"id": "om-x", "auth_index": "idx-om", "provider": "codex"}),
@@ -4081,21 +4081,21 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                         json!({"id": "cx-badexp", "auth_index": "idx-cx-be", "provider": "codex"}),
                         json!({"id": "cx-confexp", "auth_index": "idx-cx-ce", "provider": "codex"}),
                     ],
-                    // mode 8: R50.7 + R51.7 — Codex row `id=x, auth_index=opencode:atlas:can:alias, enrollment=alias`
-                    8 => vec![json!({"id": "x", "auth_index": "opencode:atlas:can:alias", "enrollment": "alias", "provider": "codex"})],
-                    // mode 9: R53.7 — Claude `a` has full `auth_index == opencode:atlas:can:x` while Codex has `id == x`
+                    // mode 8: R50.7 + R51.7 — Codex row `id=x, auth_index=openai:atlas:can:alias, enrollment=alias`
+                    8 => vec![json!({"id": "x", "auth_index": "openai:atlas:can:alias", "enrollment": "alias", "provider": "codex"})],
+                    // mode 9: R53.7 — Claude `a` has full `auth_index == openai:atlas:can:x` while Codex has `id == x`
                     9 => vec![
-                        json!({"id": "a", "auth_index": "opencode:atlas:can:x", "provider": "claude"}),
-                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex"}),
+                        json!({"id": "a", "auth_index": "openai:atlas:can:x", "provider": "claude"}),
+                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:atlas:can:x", "provider": "codex"}),
                     ],
-                    // mode 10: R54.6 — Codex `x` on host `atlas`, while preferred selector names retired host `opencode:retired:can:x`
-                    10 => vec![json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex"})],
+                    // mode 10: R54.6 — Codex `x` on host `atlas`, while preferred selector names retired host `openai:retired:can:x`
+                    10 => vec![json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:atlas:can:x", "provider": "codex"})],
                     // mode 11: R55.7 + R55.8 + R56.5 + R56.6 — distinct-host & non-alias short auth_index + NBSP/blank-label scope preservation
                     11 => vec![
-                        json!({"id": "retired", "auth_index": "opencode:retired:can:x", "provider": "codex"}),
+                        json!({"id": "retired", "auth_index": "openai:retired:can:x", "provider": "codex"}),
                         json!({"id": "cx-short", "auth_index": "codex:x", "provider": "codex"}),
-                        json!({"id": "cx-collide", "auth_index": "opencode:x", "provider": "codex"}),
-                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex"}),
+                        json!({"id": "cx-collide", "auth_index": "openai:x", "provider": "codex"}),
+                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:atlas:can:x", "provider": "codex"}),
                     ],
                     _ => unreachable!(),
                 };
@@ -4144,10 +4144,10 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                         json!({"id": "x", "auth_index": "idx-x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                         json!({"id": "y", "auth_index": "atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                     ],
-                    5 => vec![json!({"id": "x", "auth_index": "atlas:can:x", "hub_id": "opencode:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []})],
+                    5 => vec![json!({"id": "x", "auth_index": "atlas:can:x", "hub_id": "openai:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []})],
                     6 => vec![
                         json!({
-                            "id": "om-x", "provider": "opencode", "disabled": false, "preferred": false, "tier_multiplier": 5.0,
+                            "id": "om-x", "provider": "openai", "disabled": false, "preferred": false, "tier_multiplier": 5.0,
                             "windows": [
                                 {"key": "weekly", "label": "Weekly", "used_percent": 30.0, "duration_seconds": 604800, "status": "allowed"},
                                 {"key": "model_cap", "label": "Model A", "used_percent": 10.0, "scoped": true, "scope_model": "model-a"}
@@ -4201,7 +4201,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                             ]
                         }),
                         json!({
-                            "id": "om-x", "provider": "opencode", "disabled": false, "preferred": false, "tier_multiplier": 5.0,
+                            "id": "om-x", "provider": "openai", "disabled": false, "preferred": false, "tier_multiplier": 5.0,
                             "windows": [
                                 {"key": "weekly", "label": "Weekly", "used_percent": 30.0, "duration_seconds": 604800, "status": "allowed"},
                                 {"key": "model_cap", "label": "Model A", "used_percent": 10.0, "scoped": true, "scope_model": "model-a"}
@@ -4270,17 +4270,17 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                             "reset_credits": {"available": 1, "applicable": true, "expires_at": "2099-01-01T00:00:00Z", "expiries": ["2020-01-01T00:00:00Z"]}
                         }),
                     ],
-                    8 => vec![json!({"id": "x", "auth_index": "opencode:atlas:can:alias", "enrollment": "alias", "provider": "codex", "disabled": false, "preferred": false, "windows": []})],
+                    8 => vec![json!({"id": "x", "auth_index": "openai:atlas:can:alias", "enrollment": "alias", "provider": "codex", "disabled": false, "preferred": false, "windows": []})],
                     9 => vec![
-                        // R53.7: Claude row `a` has full auth_index == `opencode:atlas:can:x` while Codex row has id == `x`!
-                        json!({"id": "a", "auth_index": "opencode:atlas:can:x", "provider": "claude", "disabled": false, "preferred": false, "windows": []}),
-                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
+                        // R53.7: Claude row `a` has full auth_index == `openai:atlas:can:x` while Codex row has id == `x`!
+                        json!({"id": "a", "auth_index": "openai:atlas:can:x", "provider": "claude", "disabled": false, "preferred": false, "windows": []}),
+                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                     ],
-                    10 => vec![json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []})],
+                    10 => vec![json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []})],
                     11 => vec![
                         // R55.7 + R55.8 + R56.5 + R56.6: distinct-host & `codex:x` auth_index + NBSP + blank label on scoped window
                         json!({
-                            "id": "retired", "auth_index": "opencode:retired:can:x", "provider": "codex",
+                            "id": "retired", "auth_index": "openai:retired:can:x", "provider": "codex",
                             "disabled": false, "preferred": false,
                             "windows": [
                                 {"key": "model_cap", "label": "\u{00a0}Model A", "used_percent": 10.0, "scoped": true, "scope_model": "\u{00a0}model-a"},
@@ -4289,8 +4289,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
                             ]
                         }),
                         json!({"id": "cx-short", "auth_index": "codex:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
-                        json!({"id": "cx-collide", "auth_index": "opencode:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
-                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "opencode:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
+                        json!({"id": "cx-collide", "auth_index": "openai:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
+                        json!({"id": "x", "auth_index": "idx-cx-x", "hub_id": "openai:atlas:can:x", "provider": "codex", "disabled": false, "preferred": false, "windows": []}),
                     ],
                     _ => unreachable!(),
                 };
@@ -4300,9 +4300,9 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
             "GET /v8/management/config" => (200, "X-Routing-Revision: 9\r\n".into(), json!({"routing": {"strategy": "fill-first"}})),
             "GET /v8/management/routing/policy" => {
                 let pref = match mode {
-                    4 | 5 | 9 => Some("opencode:atlas:can:x".to_string()),
-                    8 => Some("opencode:atlas:can:alias".to_string()),
-                    10 => Some("opencode:retired:can:x".to_string()),
+                    4 | 5 | 9 => Some("openai:atlas:can:x".to_string()),
+                    8 => Some("openai:atlas:can:alias".to_string()),
+                    10 => Some("openai:retired:can:x".to_string()),
                     _ => None,
                 };
                 (
@@ -4335,7 +4335,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     })
     .await;
 
-    let oc48 = SpillwayProxyProvider::new("opencode", "OpenCode", "opencode", "router-48", &base6, &token_path).unwrap();
+    let oc48 = SpillwayProxyProvider::new("openai", "OpenAI", "openai", "router-48", &base6, &token_path).unwrap();
     let cx48 = SpillwayProxyProvider::new("cx48", "Codex", "codex", "router-48", &base6, &token_path).unwrap();
     let cl48 = SpillwayProxyProvider::new("cl48", "Claude", "claude", "router-48", &base6, &token_path).unwrap();
 
@@ -4406,26 +4406,26 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
         logs_done_at
     );
 
-    // R48.6: 4-part `opencode:atlas:can:x` with `{id:"x"}` + `{id:"y", auth_index:"atlas:can:x"}`
-    // MUST NOT certify `opencode:y` (must treat as unresolvable).
+    // R48.6: 4-part `openai:atlas:can:x` with `{id:"x"}` + `{id:"y", auth_index:"atlas:can:x"}`
+    // MUST NOT certify `openai:y` (must treat as unresolvable).
     r48_mode.store(4, Ordering::SeqCst);
     let oc48_routing = oc48.collect().await.unwrap().unwrap().routing_status.unwrap();
     assert!(
         oc48_routing.unresolvable_policy_fields.contains(&ObservedPolicyField::PreferredAccountId),
-        "R48.6: colliding y.auth_index == atlas:can:x must not hijack opencode:atlas:can:x, got pref={:?} unresolvable={:?}",
+        "R48.6: colliding y.auth_index == atlas:can:x must not hijack openai:atlas:can:x, got pref={:?} unresolvable={:?}",
         oc48_routing.policy.preferred_account_id,
         oc48_routing.unresolvable_policy_fields
     );
-    assert_eq!(oc48_routing.policy.preferred_account_id, None, "R48.6: must not emit opencode:y");
+    assert_eq!(oc48_routing.policy.preferred_account_id, None, "R48.6: must not emit openai:y");
 
     // R49.6: When `x` genuinely has `auth_index == "atlas:can:x"`, BOTH owner (`opencode`) AND a
-    // configured sibling (`cl48_sib`) MUST agree on `opencode:atlas:can:x`!
+    // configured sibling (`cl48_sib`) MUST agree on `openai:atlas:can:x`!
     r48_mode.store(5, Ordering::SeqCst);
     let cl48_sib = SpillwayProxyProvider::new("cl48-sib", "Claude", "claude", "router-48", &base6, &token_path)
         .unwrap()
-        .with_sibling_providers([("opencode".to_string(), "opencode".to_string())].into());
+        .with_sibling_providers([("openai".to_string(), "openai".to_string())].into());
     let oc49_6 = oc48.collect().await.unwrap().unwrap().routing_status.unwrap();
-    assert_eq!(oc49_6.policy.preferred_account_id.as_deref(), Some("opencode:x"));
+    assert_eq!(oc49_6.policy.preferred_account_id.as_deref(), Some("openai:x"));
     assert!(oc49_6.unresolvable_policy_fields.is_empty());
     let cl49_6 = cl48_sib.collect().await.unwrap().unwrap().routing_status.unwrap();
     assert!(
@@ -4440,16 +4440,16 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     r48_mode.store(6, Ordering::SeqCst);
     let oc49_7 = oc48.collect().await.unwrap().unwrap();
     assert!(
-        oc49_7.accounts.iter().any(|a| a.id == "opencode:om-x"),
+        oc49_7.accounts.iter().any(|a| a.id == "openai:om-x"),
         "R49.7: omitting auth_index on one compatible row must not drop account"
     );
-    let mut om_override = intent("opencode");
-    om_override.target_account_id = Some("opencode:om-x".into());
+    let mut om_override = intent("openai");
+    om_override.target_account_id = Some("openai:om-x".into());
     om_override.target_router_id = Some("router-48".into());
     oc48.facets()
         .routing
         .unwrap()
-        .submit(&om_override, &RoutingCommand::SetPoolOverride { account_id: Some("opencode:om-x".into()), lane: Some("codex".into()) })
+        .submit(&om_override, &RoutingCommand::SetPoolOverride { account_id: Some("openai:om-x".into()), lane: Some("codex".into()) })
         .await
         .expect("R49.7: targeted SetPoolOverride must accept one row omitting auth_index");
     let cl49_9_a = cl48.collect().await.unwrap().unwrap();
@@ -4461,7 +4461,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     // in both orders, keep distinct scoped model windows (`model-a` vs `model-b`), deterministically
     // pick the worse status (`Rejected` over `Allowed`) on tied `weekly`, and pick conservative min
     // `tier_multiplier` (1.0 over 5.0) regardless of row order!
-    let om_a = oc49_7.accounts.iter().find(|a| a.id == "opencode:om-x").unwrap();
+    let om_a = oc49_7.accounts.iter().find(|a| a.id == "openai:om-x").unwrap();
     let om_win_keys_a: Vec<(&str, Option<&str>)> = om_a.windows.iter().map(|w| (w.window_key.as_str(), w.scope_model.as_deref())).collect();
     assert_eq!(
         om_win_keys_a,
@@ -4496,7 +4496,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
 
     r48_mode.store(7, Ordering::SeqCst);
     let oc50_8_b = oc48.collect().await.unwrap().unwrap();
-    let om_b = oc50_8_b.accounts.iter().find(|a| a.id == "opencode:om-x").unwrap();
+    let om_b = oc50_8_b.accounts.iter().find(|a| a.id == "openai:om-x").unwrap();
     let om_win_keys_b: Vec<(&str, Option<&str>)> = om_b.windows.iter().map(|w| (w.window_key.as_str(), w.scope_model.as_deref())).collect();
     assert_eq!(om_win_keys_b, om_win_keys_a, "R50.8 + R51.9: merged windows must be order-independent");
     assert_eq!(
@@ -4543,24 +4543,20 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
 
     // R50.7 + R51.7 + R52.6: Owner ID `opencode`, custom OpenCode + Codex instances, AND Claude
     // (both with AND without configured sibling `opencode`) MUST all agree on
-    // `opencode:atlas:can:alias` for `{id: "x", auth_index: "opencode:atlas:can:alias", enrollment: "alias"}`!
+    // `openai:atlas:can:alias` for `{id: "x", auth_index: "openai:atlas:can:alias", enrollment: "alias"}`!
     r48_mode.store(8, Ordering::SeqCst);
-    let my_oc = SpillwayProxyProvider::new("my-oc", "My OpenCode", "opencode", "router-48", &base6, &token_path).unwrap();
+    let my_oc = SpillwayProxyProvider::new("my-oc", "My OpenCode", "openai", "router-48", &base6, &token_path).unwrap();
     let my_cx = SpillwayProxyProvider::new("my-cx", "My Codex", "codex", "router-48", &base6, &token_path).unwrap();
     let oc52_6_r = oc48.collect().await.unwrap().unwrap().routing_status.unwrap();
     let cl52_6_sib_r = cl48_sib.collect().await.unwrap().unwrap().routing_status.unwrap();
     let my_oc_r = my_oc.collect().await.unwrap().unwrap().routing_status.unwrap();
     let my_cx_r = my_cx.collect().await.unwrap().unwrap().routing_status.unwrap();
     let cl51_7_r = cl48.collect().await.unwrap().unwrap().routing_status.unwrap();
-    assert_eq!(
-        oc52_6_r.policy.preferred_account_id.as_deref(),
-        Some("opencode:x"),
-        "R52.6: owner ID opencode must resolve full auth_index"
-    );
+    assert_eq!(oc52_6_r.policy.preferred_account_id.as_deref(), Some("openai:x"), "R52.6: owner ID opencode must resolve full auth_index");
     assert!(oc52_6_r.unresolvable_policy_fields.is_empty());
     assert!(
         cl52_6_sib_r.unresolvable_policy_fields.is_empty(),
-        "R52.6: configured sibling Claude must classify opencode:atlas:can:alias as ForeignFamily, got {:?}",
+        "R52.6: configured sibling Claude must classify openai:atlas:can:alias as ForeignFamily, got {:?}",
         cl52_6_sib_r.unresolvable_policy_fields
     );
     assert_eq!(my_oc_r.policy.preferred_account_id.as_deref(), Some("my-oc:x"));
@@ -4573,7 +4569,7 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     assert!(my_cx_r.unresolvable_policy_fields.is_empty());
     assert!(
         cl51_7_r.unresolvable_policy_fields.is_empty(),
-        "R51.7: third family (Claude) must classify opencode:atlas:can:alias as ForeignFamily, got {:?}",
+        "R51.7: third family (Claude) must classify openai:atlas:can:alias as ForeignFamily, got {:?}",
         cl51_7_r.unresolvable_policy_fields
     );
 
@@ -4596,9 +4592,9 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     );
     assert_eq!(r48_mutations.load(Ordering::SeqCst), mut_before_r53_1, "R53.1: rejected claim must issue 0 POSTs");
 
-    // R53.7: Cross-family full-selector collision — Claude account `a` has `auth_index = opencode:atlas:can:x`
+    // R53.7: Cross-family full-selector collision — Claude account `a` has `auth_index = openai:atlas:can:x`
     // while Codex account has `id = x`. Owner `opencode` AND configured sibling `cl48_sib` MUST both
-    // report `Unresolvable` (never silently certifying `opencode:x` from the suffix!).
+    // report `Unresolvable` (never silently certifying `openai:x` from the suffix!).
     r48_mode.store(9, Ordering::SeqCst);
     let oc53_7 = oc48.collect().await.unwrap().unwrap().routing_status.unwrap();
     let cl53_7_sib = cl48_sib.collect().await.unwrap().unwrap().routing_status.unwrap();
@@ -4629,8 +4625,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     assert!(cx_nc_err.is_err(), "R54.1: explicit inapplicable grant omitting count must block legacy spend");
     assert_eq!(r48_mutations.load(Ordering::SeqCst), mut_before_r54_1, "R54.1: rejected claim must issue 0 POSTs");
 
-    // R54.6: 4-part selector for a DIFFERENT host (`opencode:retired:can:x`) against Codex row `x`
-    // with `hub_id = opencode:atlas:can:x` MUST return Unresolvable (matching native `Pool::find`),
+    // R54.6: 4-part selector for a DIFFERENT host (`openai:retired:can:x`) against Codex row `x`
+    // with `hub_id = openai:atlas:can:x` MUST return Unresolvable (matching native `Pool::find`),
     // never resolving by suffix!
     r48_mode.store(10, Ordering::SeqCst);
     let oc54_6 = oc48.collect().await.unwrap().unwrap().routing_status.unwrap();
@@ -4661,8 +4657,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     assert!(cx_pu_err.is_err(), "R55.14: whitespace-padded ' unknown ' scope must be rejected on ClaimResetGrant");
     assert_eq!(r48_mutations.load(Ordering::SeqCst), mut_before_r55_14, "R55.14: rejected claim must issue 0 POSTs");
 
-    // R55.7 + R55.8: outbound RefreshQuota for row `retired` (auth_index `opencode:retired:can:x`)
-    // MUST succeed without false suffix collision against row `x` (`hub_id = opencode:atlas:can:x`),
+    // R55.7 + R55.8: outbound RefreshQuota for row `retired` (auth_index `openai:retired:can:x`)
+    // MUST succeed without false suffix collision against row `x` (`hub_id = openai:atlas:can:x`),
     // and Spillway poll must preserve leading NBSP (`\u{00a0}`) on scope_model and label while
     // trimming ASCII whitespace identically to direct ingestion!
     r48_mode.store(11, Ordering::SeqCst);
@@ -4690,8 +4686,8 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
     assert_eq!(blank_scoped.label, "", "R56.6: blank label on scoped window must not fall back to window_key");
     assert_eq!(quota_window_scope_key(blank_scoped), "", "R56.6: blank-label scoped window must keep empty scope key");
 
-    // R56.5: `codex:x` is NOT a native short alias of Codex row `x` (whose native alias is `opencode:x`),
-    // so `cx-short` succeeds while `cx-collide` (`opencode:x`) is rejected with 0 POSTs!
+    // R56.5: `codex:x` is NOT a native short alias of Codex row `x` (whose native alias is `openai:x`),
+    // so `cx-short` succeeds while `cx-collide` (`openai:x`) is rejected with 0 POSTs!
     let mut r56_5_ok = intent("cx48");
     r56_5_ok.target_account_id = Some("cx48:cx-short".into());
     r56_5_ok.target_router_id = Some("router-48".into());
@@ -4701,14 +4697,14 @@ async fn astra_a313_a314_spillway_explicit_null_lane_collect_and_dispatch() {
         .unwrap()
         .submit(&r56_5_ok, &QuotaCommand::RefreshQuota { account_id: Some("cx48:cx-short".into()) })
         .await
-        .expect("R56.5: codex:x must not falsely collide with Codex row x's opencode:x short alias");
+        .expect("R56.5: codex:x must not falsely collide with Codex row x's openai:x short alias");
     assert_eq!(r48_mutations.load(Ordering::SeqCst), mut_before_r56_5 + 1);
     let mut r56_5_bad = intent("cx48");
     r56_5_bad.target_account_id = Some("cx48:cx-collide".into());
     r56_5_bad.target_router_id = Some("router-48".into());
     let collide_err =
         cx48.facets().quota.unwrap().submit(&r56_5_bad, &QuotaCommand::RefreshQuota { account_id: Some("cx48:cx-collide".into()) }).await;
-    assert!(collide_err.is_err(), "R56.5: opencode:x MUST collide with Codex row x's native short alias");
+    assert!(collide_err.is_err(), "R56.5: openai:x MUST collide with Codex row x's native short alias");
     assert_eq!(r48_mutations.load(Ordering::SeqCst), mut_before_r56_5 + 1, "R56.5: collision must send 0 POSTs");
 
     // R56.12: malformed aggregate `expiries: ["invalid"]` must fail closed on ClaimResetGrant (0 POSTs)!

@@ -19,7 +19,7 @@ use crate::{
     pool::{Lane, Pool},
 };
 
-const FAMILIES: [&str; 3] = ["claude", "antigravity", "opencode"];
+const FAMILIES: [&str; 4] = ["claude", "antigravity", "openai", "opencode-go"];
 const DEADLINE: Duration = Duration::from_secs(10);
 
 pub(crate) fn apply_observation_forecast(
@@ -186,19 +186,56 @@ async fn run(proxy: Arc<Proxy>, url: Arc<String>, token: String, mut activity_bo
     }
 }
 
+fn legacy_activity_family(row: &ActivityExchangeIn) -> &'static str {
+    let go_account =
+        |id: &str| id.starts_with("opencode-go:") || id.splitn(4, ':').last().is_some_and(|id| id.starts_with("local-opencode-go-"));
+    if matches!(row.client.as_str(), "opencode" | "opencode-go")
+        || row.account_id.as_deref().is_some_and(go_account)
+        || row.attempts.iter().any(|a| a.provider_id == "opencode-go" || a.account_id.as_deref().is_some_and(go_account))
+    {
+        Lane::Go.family()
+    } else {
+        Lane::Codex.family()
+    }
+}
+
+fn rewrite_legacy_activity(row: &mut ActivityExchangeIn, family: &str) {
+    let rewrite_account = |id: &mut Option<String>, family: &str| {
+        if let Some(id) = id.as_mut().filter(|id| id.starts_with("opencode:")) {
+            id.replace_range(.."opencode".len(), family);
+        }
+    };
+    row.provider_id.replace_range(.., family);
+    rewrite_account(&mut row.account_id, family);
+    for attempt in &mut row.attempts {
+        if attempt.provider_id == "opencode" {
+            attempt.provider_id.replace_range(.., family);
+        }
+        rewrite_account(&mut attempt.account_id, &attempt.provider_id);
+        rewrite_account(&mut attempt.moved_from_account_id, &attempt.provider_id);
+    }
+}
+
 pub(crate) async fn deliver_activity(proxy: &Proxy, hub: &HubClient) {
     let activity = proxy.activity.clone();
     let batches = tokio::task::spawn_blocking(move || {
         let mut spool = activity.blocking_lock();
         spool.purge_expired(Utc::now())?;
-        let mut batches = BTreeMap::<&str, Vec<_>>::new();
+        let mut batches = BTreeMap::new();
         for row in spool.rows() {
-            let batch = batches.entry(&row.provider_id).or_default();
+            let replacement = (row.provider_id == "opencode").then(|| legacy_activity_family(row));
+            let batch: &mut Vec<_> = batches.entry((row.provider_id.as_str(), replacement)).or_default();
             if batch.len() < 64 {
-                batch.push(row.clone());
+                let mut row = row.clone();
+                if let Some(family) = replacement {
+                    rewrite_legacy_activity(&mut row, family);
+                }
+                batch.push(row);
             }
         }
-        Ok::<_, anyhow::Error>(batches.into_iter().map(|(provider, rows)| (provider.to_owned(), rows)).collect::<Vec<_>>())
+        Ok::<_, anyhow::Error>(
+            batches.into_iter().map(|((stored, replacement), rows)| (stored.to_owned(), replacement, rows)).collect::<Vec<_>>(),
+        )
     })
     .await;
     let batches = match batches {
@@ -212,7 +249,8 @@ pub(crate) async fn deliver_activity(proxy: &Proxy, hub: &HubClient) {
             return;
         }
     };
-    let completed = futures_util::future::join_all(batches.into_iter().map(|(provider, exchanges)| async move {
+    let results = futures_util::future::join_all(batches.into_iter().map(|(stored_provider, replacement, exchanges)| async move {
+        let provider = replacement.unwrap_or(&stored_provider);
         let batch = ActivityIngestBatch { source_host: proxy.source_host.clone(), source_user: proxy.source_user.clone(), exchanges };
         let denied = match timeout(DEADLINE, hub.ingest_activity(&batch)).await {
             Ok(Ok(ack)) if ack.accepted.saturating_add(ack.deduplicated) == batch.exchanges.len() => false,
@@ -225,12 +263,14 @@ pub(crate) async fn deliver_activity(proxy: &Proxy, hub: &HubClient) {
         if denied {
             tracing::warn!(%provider, discarded_rows = batch.exchanges.len(), "discarding proxy activity rejected by Hub authorization");
         }
-        Some((provider, batch.exchanges.into_iter().map(|row| row.source_exchange_id).collect()))
+        Some((stored_provider, batch.exchanges.into_iter().map(|row| row.source_exchange_id)))
     }))
-    .await
-    .into_iter()
-    .flatten()
-    .collect::<BTreeMap<_, _>>();
+    .await;
+    // Compaction matches the original spool provider. Several replacement families may share it.
+    let mut completed = BTreeMap::<_, BTreeSet<_>>::new();
+    for (stored_provider, ids) in results.into_iter().flatten() {
+        completed.entry(stored_provider).or_default().extend(ids);
+    }
     if !completed.is_empty() {
         let activity = proxy.activity.clone();
         match tokio::task::spawn_blocking(move || activity.blocking_lock().acknowledge(&completed)).await {
@@ -268,9 +308,11 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                 UndoClientWiring,
             ]
             .into();
-            capabilities.insert(ConfigureRollingStarter);
-            let lanes =
-                [Lane::Claude, Lane::Codex, Lane::Google, Lane::Go].into_iter().filter(|lane| lane.family() == family).collect::<Vec<_>>();
+            let lanes = family_lanes(family).collect::<Vec<_>>();
+            let starter_supported = lanes.iter().any(|&lane| !crate::rolling::scopes(lane).is_empty());
+            if starter_supported {
+                capabilities.insert(ConfigureRollingStarter);
+            }
             if lanes.iter().copied().any(crate::rolling::supports_synthetic) {
                 capabilities.insert(TriggerRollingStart);
             }
@@ -397,7 +439,8 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                 provider_label: match family {
                     "claude" => "Claude",
                     "antigravity" => "Antigravity",
-                    _ => "OpenCode",
+                    "openai" => "OpenAI",
+                    _ => "OpenCode Go",
                 }
                 .into(),
                 provider_family: family.into(),
@@ -460,11 +503,11 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                     }),
                     lockouts: vec![],
                     recent_logs: state.logs.iter().cloned().collect(),
-                    rolling_starter: pool.rolling_starter.clone(),
+                    rolling_starter: if starter_supported { pool.rolling_starter.clone() } else { RollingWindowStarterConfig::default() },
                     provenance_version: contracts::providers::ROUTING_PROVENANCE_VERSION,
                     revision_observed: true,
                     policy_revision: policy_resolved.then_some(pool.config_revision),
-                    rolling_starter_revision: Some(pool.config_revision),
+                    rolling_starter_revision: starter_supported.then_some(pool.config_revision),
                     preferences_revision: Some(pool.config_revision),
                     preferences_observed: true,
                     observed_policy_fields,
@@ -473,7 +516,7 @@ pub(crate) async fn observations(proxy: &Proxy, host: &str, user: &str) -> Vec<O
                     } else {
                         std::collections::BTreeSet::from([contracts::providers::ObservedPolicyField::PreferredAccountId])
                     },
-                    rolling_starter_observed: true,
+                    rolling_starter_observed: starter_supported,
                 }),
                 proxy_logs: vec![],
             }
@@ -537,6 +580,11 @@ pub(crate) async fn execute(proxy: Arc<Proxy>, op: &ProviderOperation) -> Result
             if !errors.is_empty() {
                 return Err(Failure(StatusCode::BAD_GATEWAY, "one or more quota probes failed"));
             }
+        }
+        ProviderCommand::Quota(QuotaCommand::ConfigureRollingStarter { .. } | QuotaCommand::ResetRollingStarter)
+            if family_lanes(family).all(|lane| crate::rolling::scopes(lane).is_empty()) =>
+        {
+            return Err(Failure(StatusCode::BAD_REQUEST, "unsupported rolling starter provider"));
         }
         ProviderCommand::Quota(QuotaCommand::ConfigureRollingStarter { config }) => {
             let (view, policy, revision) = management::configure_starter(&proxy, Some(config.clone()), op.expected_revision).await?;

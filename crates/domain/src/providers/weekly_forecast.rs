@@ -148,7 +148,10 @@ fn aggregate(samples: &[Sample], now: DateTime<Utc>, min_coverage_secs: u64, max
         let measured = s.measured();
         if let (Some((prev, Some((_, old)))), Some((bucket, used))) = (entry.last, measured) {
             let elapsed = (s.observed_at - prev.observed_at).num_seconds();
-            if used >= old && (1..=21600).contains(&elapsed) && !reset_boundary_crossed(prev.resets_at, s.resets_at) {
+            if used >= old
+                && (1..=21600).contains(&elapsed)
+                && !reset_boundary_crossed(prev.resets_at, s.resets_at, s.observed_at, old, used)
+            {
                 entry.bucket = Some(bucket);
                 entry.elapsed += elapsed;
                 entry.delta += used - old;
@@ -225,6 +228,21 @@ mod tests {
         let short_buckets = aggregate(&short, now + TimeDelta::seconds(20), 20, 900);
         assert_eq!(short_buckets[0].elapsed_seconds, 20);
         assert_eq!(short_buckets[0].demand_pro_pp_per_hour, 3600.0);
+
+        let expired = [
+            Sample { resets_at: Some(now + TimeDelta::hours(1)), ..point(0, 8.0) },
+            Sample { resets_at: None, ..point(1, 8.0) },
+            Sample { resets_at: None, ..point(2, 10.0) },
+        ];
+        let after_reset = aggregate(&expired, now + TimeDelta::hours(2), 3600, 900);
+        assert_eq!(after_reset[0].elapsed_seconds, 3600);
+        assert_eq!(after_reset[0].demand_pro_pp_per_hour, 40.0);
+
+        let reset_hint_lost = [point(0, 0.5), Sample { resets_at: None, ..point(1, 0.8) }];
+        let continued = aggregate(&reset_hint_lost, now + TimeDelta::hours(1), 3600, 900);
+        assert_eq!(continued[0].elapsed_seconds, 3600);
+        assert!((continued[0].demand_pro_pp_per_hour - 6.0).abs() < 1e-10);
+
         assert!(aggregate(&short, now + TimeDelta::seconds(20), 21, 900).is_empty());
 
         let mut rows = [

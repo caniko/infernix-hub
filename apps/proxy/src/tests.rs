@@ -741,7 +741,7 @@ fn capacity_window(key: &str, left: f64, reset: Option<DateTime<Utc>>, now: Date
 #[test]
 fn audit_capacity_scores_use_rolling_duration_and_weekly_not_monthly() {
     let now = Utc::now();
-    for (lane, kind, model) in [(Lane::Claude, "claude", "claude-fixture"), (Lane::Go, "opencode", "test-model")] {
+    for (lane, kind, model) in [(Lane::Claude, "claude", "claude-fixture"), (Lane::Go, "opencode-go", "test-model")] {
         let mut pool = Pool::default();
         pool.policy.strategy = CapacityBalanced;
         for (id, windows) in if lane == Lane::Claude {
@@ -1919,7 +1919,7 @@ fn quota_matching_uses_bucket_keys_before_display_names() {
     healthy_o4.window_key = "model-o4-mini".into();
     healthy_o4.label = "o4-mini".into();
     healthy_o4.scope_model = Some("o4-mini".into());
-    merge_probe_windows(&mut g62, vec![healthy_o4], false, now61);
+    merge_probe_windows(&mut g62, vec![healthy_o4], false, &BTreeSet::new(), now61);
     assert!(
         g62.windows.iter().any(|w| w.window_key == "model-o3-mini" && w.status == contracts::providers::QuotaStatus::Rejected),
         "R62.7: partial healthy probe for o4-mini must not erase exhausted o3-mini window"
@@ -5107,13 +5107,13 @@ fn codex_recovery_clears_synthetic_denial_and_google_merge_prefers_active_over_e
     let mut codex = pool::parse_credentials("codex.json", &json!({"type":"codex","access_token":"tok"}), false).unwrap().pop().unwrap();
     let (_, denied, _) = integrations::providers::opencode::parse_chatgpt_wham_usage(&json!({"rate_limit":{"allowed":false}}), now);
     assert_eq!(denied[0].window_key, "rate_limit_denied");
-    merge_probe_windows(&mut codex, denied, false, now);
+    merge_probe_windows(&mut codex, denied, false, &BTreeSet::new(), now);
     assert!(!codex.eligible(now, "gpt-5"));
     let (_, recovered, _) = integrations::providers::opencode::parse_chatgpt_wham_usage(
         &json!({"rate_limit":{"allowed":true,"secondary_window":{"used_percent":12,"reset_at":(now + TimeDelta::days(3)).timestamp()}}}),
         now,
     );
-    merge_probe_windows(&mut codex, recovered, false, now);
+    merge_probe_windows(&mut codex, recovered, false, &BTreeSet::new(), now);
     assert!(codex.eligible(now, "gpt-5"));
 
     let mut expired = integrations::providers::antigravity::parse_antigravity_summary(
@@ -5766,7 +5766,7 @@ async fn hub_sync_pushes_observations_and_receipts_while_activity_spool_is_unava
         .route("/v1/providers/operations/claim", post(move |Json(body): Json<ClaimOperationsIn>| {
             let mut operation = claiming.clone();
             async move {
-                assert_eq!(body.provider_ids, ["claude","antigravity","opencode"]);
+                assert_eq!(body.provider_ids, ["claude", "antigravity", "openai", "opencode-go"]);
                 operation.target_router_id = body.router_id;
                 Json(vec![operation])
             }
@@ -5800,7 +5800,7 @@ async fn hub_sync_pushes_observations_and_receipts_while_activity_spool_is_unava
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), receipts.recv()).await.unwrap(), Some(OperationStatus::Succeeded));
     let mut families = families.lock().await.clone();
     families.sort_unstable();
-    assert_eq!(families, ["antigravity", "claude", "opencode"]);
+    assert_eq!(families, ["antigravity", "claude", "openai", "opencode-go"]);
     assert_eq!(proxy.activity.lock().await.rows().len(), 1, "failed spool bind must not discard queued activity");
     std::fs::remove_dir(&spool_lock).unwrap();
     proxy.hub_sync_notify.notify_one();
@@ -5983,7 +5983,7 @@ async fn activity_spool_discards_denied_provider_and_delivers_authorized_rows_be
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 assert_eq!(batch.exchanges.len(), 1);
-                assert_eq!(batch.exchanges[0].provider_id, "opencode");
+                assert_eq!(batch.exchanges[0].provider_id, "openai");
                 delivered.try_send(batch.exchanges[0].source_exchange_id.clone()).unwrap();
                 Json(json!({"accepted": 1, "deduplicated": 0, "recorded_at": Utc::now()})).into_response()
             }
@@ -6004,11 +6004,81 @@ async fn activity_spool_discards_denied_provider_and_delivers_authorized_rows_be
             spool.push(spool_exchange(&format!("denied-{i}")));
         }
         let mut authorized = spool_exchange("allowed");
-        authorized.provider_id = "opencode".into();
+        authorized.provider_id = "openai".into();
         spool.push(authorized);
     }
     hub_sync::deliver_activity(&proxy, &HubClient::new(mock.0.to_string(), "hub-fixture")).await;
     assert_eq!(received.try_recv().unwrap(), "allowed");
+    assert!(proxy.activity.lock().await.is_empty());
+    assert_eq!(fs::metadata(dir.join("state/activity-spool.jsonl")).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn activity_spool_replays_legacy_rows_under_split_provider_grants() {
+    use axum::Json;
+    use contracts::{client::HubClient, providers::ActivityIngestBatch};
+
+    let (delivered, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mock = serve(Router::new().route(
+        "/v1/activity/ingest",
+        post(move |Json(batch): Json<ActivityIngestBatch>| {
+            let delivered = delivered.clone();
+            async move {
+                if batch.exchanges.iter().any(|row| !matches!(row.provider_id.as_str(), "openai" | "opencode-go")) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let accepted = batch.exchanges.len();
+                delivered.send(batch.exchanges).unwrap();
+                Json(json!({"accepted": accepted, "deduplicated": 0, "recorded_at": Utc::now()})).into_response()
+            }
+        }),
+    ))
+    .await;
+    let dir = Scratch::new();
+    let proxy = fixture(&dir, &mock);
+    let identity = spool::Identity {
+        hub_url: mock.0.as_str().trim_end_matches('/'),
+        source_host: &proxy.source_host,
+        source_user: &proxy.source_user,
+    };
+    let cases = [
+        ("codex", "codex", "codex.json", "opencode", "openai"),
+        ("go-by-account", "unknown", "local-opencode-go-1", "opencode", "opencode-go"),
+        ("go-by-client", "opencode-go", "go.json", "opencode", "opencode-go"),
+        ("go-by-old-client", "opencode", "custom.json", "opencode", "opencode-go"),
+        ("current", "codex", "current.json", "openai", "openai"),
+    ];
+    {
+        let mut spool = spool::Spool::open(&dir.join("state"), &identity, 4096, 16 * 1024 * 1024).unwrap();
+        for (id, client, account, provider, _) in cases {
+            let mut row = spool_exchange(id);
+            row.client = client.into();
+            row.provider_id = provider.into();
+            row.account_id = Some(format!("{provider}:host:user:{account}"));
+            row.attempts.push(serde_json::from_value(json!({
+                "source_attempt_id": format!("{id}:0"), "attempt_index": 0,
+                "provider_id": provider, "account_id": row.account_id, "moved_from_account_id": format!("{provider}:host:user:previous.json"),
+                "requested_model": "fixture", "effective_model": "fixture", "outcome": "ok", "started_at": row.occurred_at
+            })).unwrap());
+            spool.push(row);
+        }
+    }
+    proxy.activity.lock().await.bind(&dir.join("state"), &identity).unwrap();
+    hub_sync::deliver_activity(&proxy, &HubClient::new(mock.0.to_string(), "hub-fixture")).await;
+    let mut rows = BTreeMap::new();
+    while let Ok(batch) = received.try_recv() {
+        assert!(batch.iter().all(|row| row.provider_id == batch[0].provider_id));
+        rows.extend(batch.into_iter().map(|row| (row.source_exchange_id.clone(), row)));
+    }
+    for (id, _, account, _, expected) in cases {
+        let row = rows.remove(id).unwrap_or_else(|| panic!("{id} was not delivered"));
+        let expected_account = format!("{expected}:host:user:{account}");
+        assert_eq!(row.provider_id, expected);
+        assert_eq!(row.account_id.as_deref(), Some(expected_account.as_str()));
+        assert_eq!(row.attempts[0].provider_id, expected);
+        assert_eq!(row.attempts[0].account_id, row.account_id);
+        assert_eq!(row.attempts[0].moved_from_account_id, Some(format!("{expected}:host:user:previous.json")));
+    }
     assert!(proxy.activity.lock().await.is_empty());
     assert_eq!(fs::metadata(dir.join("state/activity-spool.jsonl")).unwrap().len(), 0);
 }
@@ -10651,6 +10721,145 @@ async fn google_quota_summary_permission_denial_does_not_veto_valid_fallback() {
 }
 
 #[tokio::test]
+async fn google_quota_uses_primary_host_until_it_has_no_usable_observation() {
+    use integrations::providers::antigravity::parse_antigravity_summary;
+
+    const DAILY: &str = "daily-cloudcode-pa.googleapis.com";
+    const STANDARD: &str = "cloudcode-pa.googleapis.com";
+    const SUMMARY: &str = "/v1internal:retrieveUserQuotaSummary";
+    const MODELS: &str = "/v1internal:fetchAvailableModels";
+    let at = Utc::now();
+    let cached = at + TimeDelta::hours(2);
+    let fresh = at + TimeDelta::days(4);
+    let weekly =
+        |fraction: Option<f64>, reset| json!({"bucketId":"gemini-weekly","window":"weekly","remainingFraction":fraction,"resetTime":reset});
+    let session = json!({"bucketId":"gemini-5h","window":"5h","remainingFraction":0,"resetTime":cached});
+    let disabled = json!({"bucketId":"gemini-5h","window":"5h","disabled":true});
+    for (case, expected_calls, expected_usage, expected_reset, keeps_session) in [
+        ("reset", vec![(DAILY, SUMMARY)], Some(25.0), fresh, true),
+        ("disabled", vec![(DAILY, SUMMARY)], Some(100.0), cached, false),
+        ("disabled-only", vec![(DAILY, SUMMARY)], Some(100.0), cached, false),
+        ("reset-only", vec![(DAILY, SUMMARY)], None, fresh, true),
+        ("omitted-reset", vec![(DAILY, SUMMARY)], Some(100.0), cached, true),
+        ("invalid-reset", vec![(DAILY, SUMMARY)], Some(100.0), cached, true),
+        ("models", vec![(DAILY, SUMMARY), (DAILY, MODELS)], Some(50.0), fresh, true),
+        ("unavailable", vec![(DAILY, SUMMARY), (DAILY, MODELS), (STANDARD, SUMMARY)], Some(100.0), cached, true),
+        ("empty", vec![(DAILY, SUMMARY), (DAILY, MODELS), (STANDARD, SUMMARY)], Some(100.0), cached, true),
+    ] {
+        let primary = match case {
+            "reset" => json!({"buckets":[weekly(Some(0.75), fresh)]}),
+            "disabled" => json!({"buckets":[weekly(Some(0.0), cached), disabled]}),
+            "disabled-only" => json!({"buckets":[disabled]}),
+            "reset-only" => json!({"buckets":[weekly(None, fresh)]}),
+            "omitted-reset" => json!({"buckets":[{"bucketId":"gemini-weekly","window":"weekly"}, session]}),
+            "invalid-reset" => json!({"buckets":[{"bucketId":"gemini-weekly","window":"weekly","resetTime":"invalid"}, session]}),
+            _ => json!({"buckets":[{"bucketId":"gemini-weekly","window":"weekly"}]}),
+        };
+        let standard = json!({"buckets":[weekly(Some(0.0), cached), session]});
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock = serve(Router::new().fallback({
+            let calls = calls.clone();
+            move |headers: HeaderMap, uri: axum::http::Uri| {
+                let host = headers["host"].to_str().unwrap().split(':').next().unwrap();
+                calls.lock().unwrap().push((host.to_owned(), uri.path().to_owned()));
+                let body = match (host, uri.path(), case) {
+                    (DAILY, SUMMARY, "unavailable") => Err(StatusCode::SERVICE_UNAVAILABLE),
+                    (DAILY, SUMMARY, _) => Ok(primary.clone()),
+                    (DAILY, MODELS, "models") => {
+                        Ok(json!({"models":{"gemini-neon":{"weeklyQuotaInfo":{"remainingFraction":0.5,"resetTime":fresh}}}}))
+                    }
+                    (DAILY, MODELS, "empty") => Ok(json!({"models":{}})),
+                    (STANDARD, SUMMARY, _) => Ok(standard.clone()),
+                    _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+                };
+                async move { body.map(axum::Json).into_response() }
+            }
+        }))
+        .await;
+        let dir = Scratch::new();
+        let mut proxy = google_routing_fixture(&dir, &mock).await;
+        let setup = Arc::get_mut(&mut proxy).unwrap();
+        setup.config.antigravity.set_host(Some(DAILY)).unwrap();
+        let addr = mock.0.socket_addrs(|| None).unwrap()[0];
+        setup.http = reqwest::Client::builder().no_proxy().resolve(DAILY, addr).resolve(STANDARD, addr).build().unwrap();
+        let account = {
+            let mut state = proxy.state.write().await;
+            let account = state.pool.accounts.get_mut("google-a.json").unwrap();
+            account.project = Some("fixture-project".into());
+            account.windows = parse_antigravity_summary(&json!({"buckets":[weekly(Some(0.0), cached), session]}), at);
+            account.clone()
+        };
+        assert_eq!(proxy.refresh_usage(&account).await.unwrap(), QuotaRefreshOutcome::Updated, "{case}");
+        let state = proxy.state.read().await;
+        let windows = &state.pool.accounts[&account.id].windows;
+        let weekly = windows.iter().find(|w| w.window_key == "gemini-weekly").unwrap();
+        assert_eq!((weekly.used_percent, weekly.resets_at), (expected_usage, Some(expected_reset)), "{case}");
+        assert_eq!(windows.iter().any(|w| w.window_key == "gemini-5h"), keeps_session, "{case}");
+        assert_eq!(calls.lock().unwrap().iter().map(|(h, p)| (h.as_str(), p.as_str())).collect::<Vec<_>>(), expected_calls, "{case}");
+    }
+}
+
+#[test]
+fn google_quota_reset_displacement_keeps_unmeasured_jitter_and_replaces_changed_schedules() {
+    use integrations::providers::antigravity::parse_antigravity_summary;
+
+    let at = Utc::now();
+    let reset = at + TimeDelta::hours(2);
+    let mut account = pool::parse_credentials("a.json", &json!({"type":"google","access_token":"a"}), false).unwrap().remove(0);
+    for (old_reset, new_reset, observed_at, expected_usage) in [
+        (Some(reset), Some(reset + TimeDelta::minutes(6)), at, None),
+        (Some(reset), Some(reset + TimeDelta::minutes(5)), at, Some(100.0)),
+        (None, Some(reset), at, None),
+        (Some(reset), None, at, Some(100.0)),
+        (None, None, at, Some(100.0)),
+        (Some(reset), None, at - TimeDelta::seconds(1), Some(100.0)),
+    ] {
+        account.windows = parse_antigravity_summary(
+            &json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0,"resetTime":old_reset}]}),
+            at - TimeDelta::seconds(1),
+        );
+        let windows =
+            parse_antigravity_summary(&json!({"buckets":[{"bucketId":"gemini-5h","window":"5h","resetTime":new_reset}]}), observed_at);
+        merge_probe_windows(&mut account, windows, true, &BTreeSet::new(), at);
+        assert_eq!(account.windows[0].used_percent, expected_usage, "{old_reset:?} -> {new_reset:?} at {observed_at}");
+        assert_eq!(account.windows[0].resets_at, if expected_usage.is_none() { new_reset } else { old_reset });
+    }
+}
+
+#[test]
+fn google_quota_summary_omissions_only_replace_bucket_wide_windows_in_covered_scopes() {
+    use integrations::providers::antigravity::parse_antigravity_summary;
+
+    let at = Utc::now();
+    let reset = at + TimeDelta::hours(2);
+    let mut account = pool::parse_credentials("a.json", &json!({"type":"google","access_token":"a"}), false).unwrap().remove(0);
+    account.windows = parse_antigravity_summary(
+        &json!({"buckets":[
+            {"bucketId":"gemini-5h","window":"5h","remainingFraction":0,"resetTime":reset},
+            {"bucketId":"3p-5h","window":"5h","remainingFraction":0,"resetTime":reset},
+            {"bucketId":"gemini-argon-5h","window":"5h","remainingFraction":0,"resetTime":reset}
+        ]}),
+        at - TimeDelta::seconds(1),
+    );
+    let mut concrete = account.windows.iter().find(|w| w.window_key == "3p-5h").unwrap().clone();
+    concrete.window_key = "model-o3-mini".into();
+    concrete.scope_model = Some("o3-mini".into());
+    account.windows.push(concrete);
+    let windows = parse_antigravity_summary(
+        &json!({"buckets":[
+            {"bucketId":"gemini-session","window":"5h","remainingFraction":1,"resetTime":reset},
+            {"bucketId":"3p-session","window":"5h","remainingFraction":1,"resetTime":reset}
+        ]}),
+        at,
+    );
+    merge_probe_windows(&mut account, windows, true, &BTreeSet::new(), at);
+    assert_eq!(
+        account.windows.iter().map(|w| (w.window_key.as_str(), w.used_percent)).collect::<Vec<_>>(),
+        [("3p-session", Some(0.0)), ("gemini-argon-5h", Some(100.0)), ("gemini-session", Some(0.0)), ("model-o3-mini", Some(100.0))]
+    );
+}
+
+#[tokio::test]
 async fn sse_quota_exhaustion_cools_only_the_requested_google_scope() {
     let mock = serve(Router::new().route(
         "/v1internal:streamGenerateContent",
@@ -13383,7 +13592,7 @@ async fn hub_pool_override_clear_is_lane_scoped_and_reports_actual_use() {
         proxy.clone(),
         &ProviderOperation {
             id: Uuid::new_v4(),
-            provider_id: "opencode".into(),
+            provider_id: "openai".into(),
             actor: "test".into(),
             idempotency_key: "test".into(),
             command_kind: command.kind_name().into(),
@@ -13404,20 +13613,19 @@ async fn hub_pool_override_clear_is_lane_scoped_and_reports_actual_use() {
     .unwrap();
     assert_eq!(receipt["lane"], "codex");
     assert!(receipt["applied_account_id"].is_null());
-    assert_eq!(receipt["applied_preferred_by_lane"], json!({"opencode-go":go_hub_id}));
+    assert_eq!(receipt["applied_preferred_by_lane"], json!({}));
     let reloaded = Pool::load(&proxy.config).unwrap();
     assert_eq!(reloaded.overrides, BTreeMap::from([(Lane::Go, "go.json".into())]));
-    let observation = hub_sync::observations(&proxy, &proxy.source_host, &proxy.source_user)
-        .await
-        .into_iter()
-        .find(|batch| batch.provider_id == "opencode")
-        .unwrap();
+    let mut observations = hub_sync::observations(&proxy, &proxy.source_host, &proxy.source_user).await.into_iter();
+    let observation = observations.find(|batch| batch.provider_id == "openai").unwrap();
+    let go = observations.find(|batch| batch.provider_id == "opencode-go").unwrap();
     let codex = observation.accounts.iter().find(|a| a.lane.as_deref() == Some("codex")).unwrap();
     let policy = observation.routing_status.unwrap().policy;
     assert_eq!(policy.last_used_by_lane["codex"], codex.id);
     assert_eq!(policy.last_used_at_by_lane["codex"], now);
     assert_eq!(policy.last_used_account_id.as_deref(), Some(codex.id.as_str()));
-    assert_eq!(policy.applied_preferred_by_lane["opencode-go"], go_hub_id);
+    assert!(policy.applied_preferred_by_lane.is_empty());
+    assert_eq!(go.routing_status.unwrap().policy.applied_preferred_by_lane["opencode-go"], go_hub_id);
 }
 
 #[tokio::test]
@@ -13650,7 +13858,7 @@ fn batch_a_probe_reconciliation_preserves_exhausted_scopes_and_later_429s() {
         ]}),
         measured,
     );
-    merge_probe_windows(&mut account, windows, true, measured);
+    merge_probe_windows(&mut account, windows, true, &BTreeSet::new(), measured);
     assert!(reconcile_probe_cooldowns(&mut account, requested, measured));
     assert!(!account.scoped_cooldowns.contains_key("gemini"));
     assert!(account.scoped_cooldowns.contains_key("gemini-argon"));
@@ -13921,6 +14129,32 @@ async fn batch_a_google_start_window_chooses_scope_model_and_replays_401() {
 }
 
 #[tokio::test]
+async fn persisted_legacy_opencode_preferences_resolve_after_restart() {
+    let dir = Scratch::new();
+    let mock = serve(Router::new()).await;
+    let config = fixture_config(&dir, &mock);
+    let mut setup = Pool::load(&config).unwrap();
+    for (lane, id) in [(Lane::Codex, "codex.json"), (Lane::Go, "go.json")] {
+        let credential = serde_json::to_vec(&json!({"type":lane.name(),"access_token":id})).unwrap();
+        config::write_private(&config.auth_dir.join(id), &credential, false).unwrap();
+    }
+    setup
+        .set_policy(Some(contracts::providers::RoutingPolicy {
+            preferred_account_id: Some("opencode:host:user:codex.json".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+    setup.set_overrides(BTreeMap::from([(Lane::Go, "opencode:host:user:go.json".into())])).unwrap();
+    drop(setup);
+
+    let mut reloaded = Pool::load(&config).unwrap();
+    reloaded.set_source("host".into(), "user".into());
+    assert_eq!(reloaded.preferred(Lane::Codex), Some("codex.json"));
+    assert_eq!(reloaded.preferred(Lane::Go), Some("go.json"));
+    assert!(reloaded.find("opencode:another-host:user:go.json").is_none());
+}
+
+#[tokio::test]
 async fn batch_a_routing_config_precedence_put_patch_delete_and_reload() {
     let dir = Scratch::new();
     let mock = serve(Router::new()).await;
@@ -13931,12 +14165,21 @@ async fn batch_a_routing_config_precedence_put_patch_delete_and_reload() {
         config.routing_config_file = path;
         Pool::load(&config).unwrap()
     };
+    let legacy_starter = config.state_dir.join("rolling-starter.json");
+    fs::write(&legacy_starter, r#"{"enabled":true,"provider_id":"opencode"}"#).unwrap();
+    let migrated = load(None);
+    assert_eq!(migrated.rolling_starter.provider_id.as_deref(), Some("openai"));
+    let routing_state = config.state_dir.join("routing-state.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&routing_state).unwrap()).unwrap();
+    assert_eq!(saved["starter_override"]["provider_id"], "openai");
+    fs::remove_file(legacy_starter).unwrap();
+    fs::remove_file(routing_state).unwrap();
     assert_eq!(load(None).policy.near_reset_wait_secs, 15);
     let startup = dir.join("routing.json");
     fs::write(
         &startup,
         json!({"version":1,"routing_policy":{"strategy":"tier_ascending","near_reset_wait_secs":9},
-        "rolling_starter":{"enabled":true,"mode":"live_only","opportunistic_grace_mins":23}})
+        "rolling_starter":{"enabled":true,"provider_id":"opencode","mode":"live_only","opportunistic_grace_mins":23}})
         .to_string(),
     )
     .unwrap();
@@ -13975,6 +14218,7 @@ async fn batch_a_routing_config_precedence_put_patch_delete_and_reload() {
     assert_eq!(reset.policy.near_reset_wait_secs, 9);
     assert_eq!(reset.rolling_starter.opportunistic_grace_mins, 23);
     assert_eq!(reset.rolling_starter.mode, contracts::providers::RollingTouchMode::LiveOnly);
+    assert_eq!(reset.rolling_starter.provider_id.as_deref(), Some("openai"));
 }
 
 #[tokio::test]
@@ -14494,11 +14738,18 @@ async fn batch_b_hub_starter_commands_publish_account_scope_status() {
         scope_models: BTreeMap::from([("gemini".into(), "gemini-flash".into())]),
         ..Default::default()
     };
+    let mut go_op = op(QuotaCommand::ConfigureRollingStarter { config: config.clone() });
+    go_op.provider_id = "opencode-go".into();
+    assert_eq!(hub_sync::execute(proxy.clone(), &go_op).await.unwrap_err().0, StatusCode::BAD_REQUEST);
     hub_sync::execute(proxy.clone(), &op(QuotaCommand::ConfigureRollingStarter { config: config.clone() })).await.unwrap();
     let trigger = QuotaCommand::TriggerRollingStart { account_id: "google-a.json".into(), model_id: None, scope: Some("gemini".into()) };
     let receipt = hub_sync::execute(proxy.clone(), &op(trigger)).await.unwrap();
     assert_eq!(receipt["model"], "gemini-flash");
-    let batch = hub_sync::observations(&proxy, "host", "user").await.into_iter().find(|b| b.provider_id == "antigravity").unwrap();
+    let batches = hub_sync::observations(&proxy, "host", "user").await;
+    let go = batches.iter().find(|b| b.provider_id == "opencode-go").unwrap();
+    assert!(!go.capabilities.contains(&ProviderCapability::ConfigureRollingStarter));
+    assert!(!go.routing_status.as_ref().unwrap().rolling_starter_verified());
+    let batch = batches.into_iter().find(|b| b.provider_id == "antigravity").unwrap();
     assert!(batch.capabilities.contains(&ProviderCapability::ConfigureRollingStarter));
     assert!(batch.capabilities.contains(&ProviderCapability::TriggerRollingStart));
     assert_eq!(batch.routing_status.unwrap().rolling_starter, config);

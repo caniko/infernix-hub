@@ -458,7 +458,12 @@ async fn fixture_providers_and_activity_over_http() {
     let post = |path: &str| http.post(format!("http://{addr}/v1/{path}")).bearer_auth(&token);
 
     let list: Vec<ProviderSummary> = get("providers").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
-    assert_eq!(list.len(), 4);
+    assert_eq!(list.len(), 5);
+    for (id, label) in [("openai", "OpenAI"), ("opencode-go", "OpenCode Go")] {
+        let provider = list.iter().find(|p| p.descriptor.id == id).unwrap();
+        assert_eq!(provider.descriptor.label, label);
+        assert_eq!(provider.descriptor.family, id);
+    }
     let claude = list.iter().find(|p| p.descriptor.id == "claude").unwrap();
     assert!(claude.descriptor.capabilities.contains(&ProviderCapability::SelectLocalAccount));
     let readonly = list.iter().find(|p| p.descriptor.id == "acme-readonly").unwrap();
@@ -750,7 +755,7 @@ async fn fixture_providers_and_activity_over_http() {
         .unwrap();
     assert_eq!(bad_ingest_source.status(), 403);
     foreign_ev.source_exchange_id = format!("{name}-forged-2");
-    foreign_ev.provider_id = "opencode".into();
+    foreign_ev.provider_id = "openai".into();
     let bad_ingest_provider = http
         .post(format!("http://{addr}/v1/activity/ingest"))
         .bearer_auth(&collector_b)
@@ -1013,23 +1018,23 @@ async fn fixture_providers_and_activity_over_http() {
     assert!(!historical.samples.is_empty());
     assert!(historical.samples.iter().all(|s| s.account_id == seeded.accounts[0].id));
 
-    let other_path = "providers/opencode";
+    let other_path = "providers/openai";
     let before: ProviderSummary = get(other_path).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(before.account_count > 0 && !before.pools.is_empty());
-    let mut routing: Value = get("providers/opencode/routing").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let mut routing: Value = get("providers/openai/routing").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     routing["router_id"] = json!("fleetix-proxy");
-    batch["provider_id"] = json!("opencode");
-    batch["provider_label"] = json!("OpenCode");
-    batch["provider_family"] = json!("opencode");
+    batch["provider_id"] = json!("openai");
+    batch["provider_label"] = json!("OpenAI");
+    batch["provider_family"] = json!("openai");
     batch["router_id"] = json!("fleetix-proxy");
     batch["accounts"] = json!([]);
     batch["routing_status"] = routing;
-    post("providers/opencode/observations").json(&batch).send().await.unwrap().error_for_status().unwrap();
+    post("providers/openai/observations").json(&batch).send().await.unwrap().error_for_status().unwrap();
     let after: ProviderSummary = get(other_path).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(after.account_count, before.account_count, "providers outside Antigravity keep existing quota sources");
     assert!(after.routed_account_ids.is_none());
     let quota: contracts::providers::ProviderQuotaReport =
-        get("providers/opencode/quota").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        get("providers/openai/quota").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert_eq!(quota.accounts.len(), before.account_count);
     assert!(!quota.samples.is_empty());
 
@@ -1038,6 +1043,9 @@ async fn fixture_providers_and_activity_over_http() {
     assert_collector_operation_lookup(&db, &http, addr, &token).await;
     assert_activity_capture_retention(&hub, &post).await;
     assert_activity_ingest_replay_and_clear(&db, &post).await;
+    assert_proxy_inventory_reconciles_collectors(&hub).await;
+    assert_proxy_quota_reconciles_disabled_windows(&hub).await;
+    assert_split_operation_replay(&hub).await;
 
     server.abort();
     let _ = server.await;
@@ -1086,9 +1094,9 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     let post = |path: &str, token: &str| http.post(format!("http://{addr}/v1/{path}")).bearer_auth(token);
     let at = chrono::Utc::now();
 
-    post("providers/opencode/observations", &operator)
+    post("providers/openai/observations", &operator)
         .json(&json!({
-            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
             "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
             "collected_at": at, "router_id": "fleetix-proxy", "capabilities": ["set_pool_override"],
         }))
@@ -1097,9 +1105,8 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    let opencode_routing = || async {
-        get("providers/opencode/routing").send().await.unwrap().error_for_status().unwrap().json::<RoutingView>().await.unwrap()
-    };
+    let opencode_routing =
+        || async { get("providers/openai/routing").send().await.unwrap().error_for_status().unwrap().json::<RoutingView>().await.unwrap() };
     let before = opencode_routing().await;
     assert_eq!(before.router_id.as_deref(), Some("fleetix-proxy"));
 
@@ -1158,9 +1165,9 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     assert_eq!(sample_count, 2);
 
     // Scoped omp-collector must be denied other providers, ungranted evidence kinds, routing claims, and activity ingest.
-    let forbidden_opencode = post("providers/opencode/observations", &collector)
+    let forbidden_opencode = post("providers/openai/observations", &collector)
         .json(&json!({
-            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
             "source_host": "atlas", "source_user": "can", "collected_at": at,
         }))
         .send()
@@ -1229,9 +1236,9 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     .unwrap();
     // S2: mixed ["omp", "*"] must not act as an unrestricted wildcard for opencode.
     assert_eq!(
-        post("providers/opencode/observations", &meta_collector)
+        post("providers/openai/observations", &meta_collector)
             .json(&json!({
-                "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+                "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
                 "source_host": "atlas", "source_user": "can", "collected_at": at,
             }))
             .send()
@@ -1320,7 +1327,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     );
     assert_eq!(
         post("activity/ingest", &meta_collector)
-            .json(&activity_payload("opencode", "metadata_only", Value::Null))
+            .json(&activity_payload("openai", "metadata_only", Value::Null))
             .send()
             .await
             .unwrap()
@@ -1496,22 +1503,22 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
 
     // S4 + S11 + S12: restricted collector updating an existing routed provider preserves `family`,
     // lane preferences, `is_preferred`, `is_next_pick`, and stored account `capabilities`.
-    let opencode_acct = "opencode:atlas:can:acct-1";
-    post("providers/opencode/observations", &operator)
+    let opencode_acct = "openai:atlas:can:acct-1";
+    post("providers/openai/observations", &operator)
         .json(&json!({
-            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
             "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
             "collected_at": at + chrono::Duration::seconds(1), "router_id": "fleetix-proxy",
             "capabilities": ["set_pool_override"],
             "accounts": [{
-                "provider_id": "opencode", "id": opencode_acct, "source_account_id": "acct-1",
+                "provider_id": "openai", "id": opencode_acct, "source_account_id": "acct-1",
                 "display_name": "Primary Codex", "lane": "codex", "lane_observed": true,
                 "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(1),
                 "is_preferred": true, "is_preferred_observed": true, "is_next_pick": true,
                 "capabilities": ["select_local_account"], "windows": [],
             }],
             "routing_status": {
-                "provider_id": "opencode", "router_id": "fleetix-proxy", "revision": 1,
+                "provider_id": "openai", "router_id": "fleetix-proxy", "revision": 1,
                 "provenance_version": contracts::providers::ROUTING_PROVENANCE_VERSION,
                 "revision_observed": true, "preferences_observed": true,
                 "policy": {
@@ -1530,21 +1537,21 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     domain::system::issue_token(&db, "passive-opencode", contracts::Role::Collector, Some(passive_opencode.clone())).await.unwrap();
     sqlx::query(
         "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
-         values ($1, 'passive-opencode', 'atlas', 'can', '[\"opencode\"]', '[\"account_inventory\",\"quota_windows\"]', false)",
+         values ($1, 'passive-opencode', 'atlas', 'can', '[\"openai\"]', '[\"account_inventory\",\"quota_windows\"]', false)",
     )
     .bind(Uuid::new_v4())
     .execute(&db)
     .await
     .unwrap();
     for (offset_secs, incoming_lane) in [(6, Some("claude")), (7, None)] {
-        post("providers/opencode/observations", &passive_opencode)
+        post("providers/openai/observations", &passive_opencode)
             .json(&json!({
-                "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "custom",
+                "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "custom",
                 "source_host": "atlas", "source_user": "can", "source_publisher": "passive-mirror",
                 "collected_at": at + chrono::Duration::seconds(offset_secs),
                 "evidence_kinds": ["account_inventory"],
                 "accounts": [{
-                    "provider_id": "opencode", "id": opencode_acct, "source_account_id": "acct-1",
+                    "provider_id": "openai", "id": opencode_acct, "source_account_id": "acct-1",
                     "display_name": "Primary Codex", "lane": incoming_lane, "lane_observed": true,
                     "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(offset_secs),
                     "is_next_pick": false, "capabilities": [], "windows": [],
@@ -1557,15 +1564,15 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
             .unwrap();
     }
     let opencode_family: String =
-        sqlx::query_scalar("select family from model_provider_instances where id = 'opencode'").fetch_one(&db).await.unwrap();
-    assert_eq!(opencode_family, "opencode");
-    let lane_clearances: i64 = sqlx::query_scalar("select count(*) from provider_account_lane_clearances where provider_id = 'opencode'")
+        sqlx::query_scalar("select family from model_provider_instances where id = 'openai'").fetch_one(&db).await.unwrap();
+    assert_eq!(opencode_family, "openai");
+    let lane_clearances: i64 = sqlx::query_scalar("select count(*) from provider_account_lane_clearances where provider_id = 'openai'")
         .fetch_one(&db)
         .await
         .unwrap();
     assert_eq!(lane_clearances, 0);
     let opencode_accounts: Vec<ModelAccount> =
-        get("providers/opencode/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        get("providers/openai/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let acct1 = opencode_accounts.iter().find(|a| a.id == opencode_acct).unwrap();
     assert_eq!(acct1.lane.as_deref(), Some("codex"));
     assert!(acct1.is_preferred);
@@ -1575,14 +1582,14 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
 
     // S4/S11: restricted collector cannot hijack an existing account by swapping `source_account_id`
     // or prune another publisher's inventory via spoofed `source_publisher` + `account_inventory_complete`.
-    let forged_swap: ObservationAck = post("providers/opencode/observations", &passive_opencode)
+    let forged_swap: ObservationAck = post("providers/openai/observations", &passive_opencode)
         .json(&json!({
-            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
             "source_host": "atlas", "source_user": "can", "source_publisher": "passive-mirror",
             "collected_at": at + chrono::Duration::seconds(8),
             "evidence_kinds": ["account_inventory"],
             "accounts": [{
-                "provider_id": "opencode", "id": opencode_acct, "source_account_id": "forged-src",
+                "provider_id": "openai", "id": opencode_acct, "source_account_id": "forged-src",
                 "display_name": "Forged", "lane": "claude", "lane_observed": true,
                 "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(8),
                 "is_next_pick": false, "capabilities": [], "windows": [],
@@ -1598,9 +1605,9 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
         .unwrap();
     assert_eq!(forged_swap.accounts_upserted, 0);
     assert_eq!(
-        post("providers/opencode/observations", &passive_opencode)
+        post("providers/openai/observations", &passive_opencode)
             .json(&json!({
-                "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+                "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
                 "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
                 "collected_at": at + chrono::Duration::seconds(9),
                 "account_inventory_complete": true,
@@ -1614,7 +1621,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
         403
     );
     let opencode_accounts: Vec<ModelAccount> =
-        get("providers/opencode/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        get("providers/openai/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let acct1 = opencode_accounts.iter().find(|a| a.id == opencode_acct).unwrap();
     assert_eq!(acct1.source_account_id, "acct-1");
     assert_eq!(acct1.lane.as_deref(), Some("codex"));
@@ -1622,7 +1629,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     assert!(acct1.is_next_pick);
     assert_eq!(acct1.capabilities, std::collections::BTreeSet::from([contracts::providers::ProviderCapability::SelectLocalAccount]));
     let lane_clearances_after_prune: i64 =
-        sqlx::query_scalar("select count(*) from provider_account_lane_clearances where provider_id = 'opencode'")
+        sqlx::query_scalar("select count(*) from provider_account_lane_clearances where provider_id = 'openai'")
             .fetch_one(&db)
             .await
             .unwrap();
@@ -1630,13 +1637,13 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     assert_eq!(opencode_routing().await.policy.applied_preferred_by_lane.get("codex").map(String::as_str), Some(opencode_acct));
 
     // Authorized writer can still explicitly clear an account's capabilities with an empty list.
-    post("providers/opencode/observations", &operator)
+    post("providers/openai/observations", &operator)
         .json(&json!({
-            "provider_id": "opencode", "provider_label": "OpenCode", "provider_family": "opencode",
+            "provider_id": "openai", "provider_label": "OpenAI", "provider_family": "openai",
             "source_host": "atlas", "source_user": "can", "source_publisher": "fleetix-agent-proxy",
             "collected_at": at + chrono::Duration::seconds(10), "router_id": "fleetix-proxy",
             "accounts": [{
-                "provider_id": "opencode", "id": opencode_acct, "source_account_id": "acct-1",
+                "provider_id": "openai", "id": opencode_acct, "source_account_id": "acct-1",
                 "display_name": "Primary Codex", "lane": "codex", "lane_observed": true,
                 "status": "ready", "enrollment_state": "verified", "last_observed_at": at + chrono::Duration::seconds(10),
                 "is_next_pick": true, "capabilities": [], "windows": [],
@@ -1648,7 +1655,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
         .error_for_status()
         .unwrap();
     let opencode_accounts: Vec<ModelAccount> =
-        get("providers/opencode/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        get("providers/openai/accounts").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let acct1 = opencode_accounts.iter().find(|a| a.id == opencode_acct).unwrap();
     assert!(acct1.capabilities.is_empty());
 
@@ -1668,7 +1675,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     domain::system::issue_token(&db, "bad-grant-ops", contracts::Role::Collector, Some(bad_grant_ops.clone())).await.unwrap();
     sqlx::query(
         "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
-         values ($1, 'bad-grant-ops', 'atlas', 'can', '\"opencode\"'::jsonb, '[\"*\"]', true)",
+         values ($1, 'bad-grant-ops', 'atlas', 'can', '\"openai\"'::jsonb, '[\"*\"]', true)",
     )
     .bind(Uuid::new_v4())
     .execute(&db)
@@ -1678,7 +1685,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     domain::system::issue_token(&db, "opencode-ops", contracts::Role::Collector, Some(opencode_ops.clone())).await.unwrap();
     sqlx::query(
         "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
-         values ($1, 'opencode-ops', 'atlas', 'can', '[\"opencode\"]', '[\"*\"]', true)",
+         values ($1, 'opencode-ops', 'atlas', 'can', '[\"openai\"]', '[\"*\"]', true)",
     )
     .bind(Uuid::new_v4())
     .execute(&db)
@@ -1688,7 +1695,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     sqlx::query(
         "insert into model_operations
             (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, target_host, target_user)
-         values ($1, 'opencode', 'operator', $2, 'fixture', 'account.select_local', $3, 'atlas', 'can')",
+         values ($1, 'openai', 'operator', $2, 'fixture', 'account.select_local', $3, 'atlas', 'can')",
     )
     .bind(op_id)
     .bind(op_id.to_string())
@@ -1715,7 +1722,7 @@ async fn omp_partial_observations_preserve_weekly_quota_and_opencode_routing() {
     );
     assert_eq!(
         post("providers/operations/claim", &mixed_ops)
-            .json(&json!({"host": "atlas", "unix_user": "can", "provider_ids": ["opencode"], "limit": 5}))
+            .json(&json!({"host": "atlas", "unix_user": "can", "provider_ids": ["openai"], "limit": 5}))
             .send()
             .await
             .unwrap()
@@ -1782,7 +1789,7 @@ async fn assert_collector_operation_lookup(db: &domain::sqlx::PgPool, http: &req
         ("lookup-a", "host-a", "user-a", json!(["claude"])),
         ("lookup-b", "host-b", "user-a", json!(["claude"])),
         ("lookup-b", "host-a", "user-b", json!(["claude"])),
-        ("lookup-b", "host-a", "user-a", json!(["opencode"])),
+        ("lookup-b", "host-a", "user-a", json!(["openai"])),
     ] {
         sqlx::query(
             "insert into model_source_grants (id, principal_name, host, unix_user, provider_ids, can_claim_operations)
@@ -2026,10 +2033,264 @@ async fn assert_activity_ingest_replay_and_clear(db: &domain::sqlx::PgPool, post
     assert_eq!(total().await, (1, 11));
 }
 
+async fn assert_proxy_inventory_reconciles_collectors(hub: &domain::Hub) {
+    let mut hub = hub.clone();
+    let providers = std::sync::Arc::make_mut(&mut hub.providers);
+    for provider in ["antigravity", "openai", "opencode-go", "claude"] {
+        providers.remove(provider);
+    }
+    let db = &hub.db;
+    let operator = domain::providers::internal_operator("inventory-test");
+    let at = chrono::Utc::now();
+    for (provider, lane, live_sources) in [
+        ("antigravity", "antigravity", &["local"][..]),
+        ("openai", "codex", &["codex", "openai"][..]),
+        ("opencode-go", "opencode-go", &["go"][..]),
+        ("claude", "claude", &[][..]),
+    ] {
+        domain::sqlx::query(
+            "insert into model_accounts
+                (provider_id, id, source_account_id, display_name, lane, host, unix_user,
+                 publisher_host, publisher_user, source_publisher, observation_batch_at, last_observed_at)
+             select $1, $1 || ':' || prefix || src, src, src, lane, host, 'can',
+                    publisher_host, case when publisher_host is not null then 'can' end, publisher,
+                    $2::timestamptz + batch_age, $2 + observed_age
+             from (values
+                 ('atlas:can:', 'ws-c-cli', $3, 'atlas', null, 'fleetix-cli-collector', null, null),
+                 ('atlas:can:', 'ws-c-legacy', $3, 'atlas', null, null, null, null),
+                 ('atlas:can:', 'ws-c-publisher', $3, null, 'atlas', 'fleetix-cli-collector', null, null),
+                 ('', 'ws-c-native', null, 'atlas', null, 'fleetix-cli-collector', null, null),
+                 ('atlas:can:', 'ws-c-new-batch', $3, 'atlas', null, 'fleetix-cli-collector', interval '1 minute', null),
+                 ('atlas:can:', 'ws-c-new-observation', $3, 'atlas', null, null, null, interval '1 minute'),
+                 ('atlas:can:', 'ws-c-independent', $3, 'atlas', 'atlas', 'independent-collector', null, null),
+                 ('', 'ws-c-foreign', null, 'ws-c-foreign', 'atlas', null, null, null)
+             ) rows(prefix, src, lane, host, publisher_host, publisher, batch_age, observed_age)",
+        )
+        .bind(provider)
+        .bind(at)
+        .bind(lane)
+        .execute(db)
+        .await
+        .unwrap();
+        let observe = |host, accounts, collected_at| {
+            let batch = serde_json::from_value(json!({
+                "provider_id": provider, "provider_label": provider, "provider_family": provider,
+                "source_host": host, "source_user": "can", "collected_at": collected_at,
+                "source_publisher": "fleetix-agent-proxy", "account_inventory_complete": true, "accounts": accounts,
+            }))
+            .unwrap();
+            domain::providers::ingest_pushed_observations(&hub, &operator, provider, batch)
+        };
+        let account_ids = || {
+            domain::sqlx::query_scalar::<_, String>(
+                "select id from model_accounts where provider_id = $1 and source_account_id like 'ws-c-%' order by id",
+            )
+            .bind(provider)
+            .fetch_all(db)
+        };
+        let original = account_ids().await.unwrap();
+        observe("atlas", json!([]), at).await.unwrap();
+        assert_eq!(account_ids().await.unwrap(), original, "empty proxy inventory must keep direct logins");
+
+        let account = |id, source_account_id| {
+            json!({
+                "id": id, "provider_id": provider, "source_account_id": source_account_id,
+                "display_name": "Proxy account", "lane": lane, "enabled": true, "status": "ready",
+            })
+        };
+        let other_id = format!("{provider}:ws-c-other:can:ws-c-other");
+        observe("ws-c-other", json!([account(other_id.clone(), "ws-c-other")]), at).await.unwrap();
+        let after_other = account_ids().await.unwrap();
+        assert!(original.iter().all(|id| after_other.contains(id)), "another host cannot prune these rows");
+
+        domain::sqlx::query(
+            "insert into model_accounts (provider_id, id, source_account_id, display_name, lane, host, unix_user,
+                 publisher_host, publisher_user, source_publisher)
+             values
+                 ($1, $1 || ':ws-c-unowned', 'ws-c-unowned', 'Unowned catalog account', null, null, null, null, null, null),
+                 ($1, $1 || ':atlas:bob:ws-c-bob', 'ws-c-bob', 'Bob local account', $2, 'atlas', 'bob', null, null, 'fleetix-cli-collector'),
+                 ($1, $1 || ':ws-c-bob-catalog', 'ws-c-bob-catalog', 'Bob catalog account', null, 'atlas', 'bob', null, null, null),
+                 ($1, $1 || ':ws-c-bob-publisher', 'ws-c-bob-publisher', 'Bob publisher account', null,
+                    'atlas', 'can', 'atlas', 'bob', 'fleetix-cli-collector')",
+        )
+        .bind(provider)
+        .bind(lane)
+        .execute(db)
+        .await
+        .unwrap();
+        let mut live_ids = Vec::new();
+        if !live_sources.is_empty() {
+            for source_id in live_sources {
+                let source_id = format!("atlas:can:{source_id}");
+                let id = format!("{provider}:{source_id}");
+                domain::sqlx::query(
+                    "insert into model_accounts (provider_id, id, source_account_id, display_name, lane, host, unix_user, source_publisher)
+                     values ($1, $2, $3, 'Stale local account', $4, 'atlas', 'can', 'fleetix-cli-collector')",
+                )
+                .bind(provider)
+                .bind(&id)
+                .bind(source_id)
+                .bind(lane)
+                .execute(db)
+                .await
+                .unwrap();
+                live_ids.push(id);
+            }
+            live_ids.push(format!("{provider}:caniko2"));
+            domain::sqlx::query(
+                "insert into model_accounts (provider_id, id, source_account_id, display_name)
+                 values ($1, $2, 'caniko2', 'Stale catalog account')",
+            )
+            .bind(provider)
+            .bind(live_ids.last().unwrap())
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        let proxy_id = format!("{provider}:atlas:can:ws-c-native");
+        observe("atlas", json!([account(proxy_id.clone(), "ws-c-native")]), at + chrono::Duration::seconds(1)).await.unwrap();
+        let mut expected = if provider == "claude" {
+            let mut retained = original;
+            retained.push(format!("{provider}:ws-c-unowned"));
+            retained
+        } else {
+            vec![
+                format!("{provider}:ws-c-foreign"),
+                format!("{provider}:atlas:can:ws-c-independent"),
+                format!("{provider}:atlas:can:ws-c-new-batch"),
+                format!("{provider}:atlas:can:ws-c-new-observation"),
+            ]
+        };
+        expected.extend([
+            format!("{provider}:atlas:bob:ws-c-bob"),
+            format!("{provider}:ws-c-bob-catalog"),
+            format!("{provider}:ws-c-bob-publisher"),
+            proxy_id,
+            other_id,
+        ]);
+        expected.sort();
+        assert_eq!(account_ids().await.unwrap(), expected, "complete proxy inventory for {provider}");
+        let stale: Vec<String> = domain::sqlx::query_scalar("select id from model_accounts where provider_id = $1 and id = any($2)")
+            .bind(provider)
+            .bind(&live_ids)
+            .fetch_all(db)
+            .await
+            .unwrap();
+        assert!(stale.is_empty(), "complete proxy inventory left stale live-shape accounts: {stale:?}");
+    }
+}
+
+async fn assert_proxy_quota_reconciles_disabled_windows(hub: &domain::Hub) {
+    let operator = domain::providers::internal_operator("disabled-windows-test");
+    let provider = "proxy-window-test";
+    let at = chrono::Utc::now();
+    let window = |key, observed_at| {
+        json!({"window_key": key, "kind": "session", "label": key, "unit": "percent",
+               "used_percent": 42.0, "observed_at": observed_at, "observation_state": "measured"})
+    };
+    let survivor = window("claude-5h", at);
+    let initial = json!([survivor, window("gemini-5h", at + chrono::Duration::seconds(1))]);
+    let observe = |publisher, at, status, error, windows| {
+        let batch = serde_json::from_value(json!({
+            "provider_id": provider, "provider_label": provider, "provider_family": "antigravity",
+            "source_host": "atlas", "source_user": "can", "source_publisher": publisher, "collected_at": at,
+            "accounts": [{"id": "test-account", "provider_id": provider, "source_account_id": "test-account",
+                          "display_name": "Test account", "status": status, "last_observed_at": at,
+                          "last_error": error, "windows": windows}],
+        }))
+        .unwrap();
+        domain::providers::ingest_pushed_observations(hub, &operator, provider, batch)
+    };
+    let latest = || {
+        domain::sqlx::query_scalar::<_, String>("select window_key from model_quota_latest where provider_id = $1 order by window_key")
+            .bind(provider)
+            .fetch_all(&hub.db)
+    };
+    let collector = "fleetix-cli-collector";
+    let proxy = "fleetix-agent-proxy";
+    observe(collector, at, "ready", Value::Null, initial).await.unwrap();
+    observe(
+        collector,
+        at + chrono::Duration::seconds(2),
+        "ready",
+        Value::Null,
+        json!([window("claude-5h", at + chrono::Duration::seconds(2))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(latest().await.unwrap(), ["claude-5h", "gemini-5h"], "partial collector update");
+    observe(proxy, at + chrono::Duration::seconds(3), "error", Value::Null, json!([])).await.unwrap();
+    assert_eq!(latest().await.unwrap(), ["claude-5h", "gemini-5h"], "unstructured probe failure");
+    observe(
+        proxy,
+        at + chrono::Duration::seconds(4),
+        "ready",
+        json!({"kind":"probe_failed","source":"quota_probe","message":"probe failed","occurred_at":at}),
+        json!([window("claude-5h", at + chrono::Duration::seconds(4))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(latest().await.unwrap(), ["claude-5h", "gemini-5h"], "structured probe failure");
+    observe(proxy, at + chrono::Duration::seconds(5), "ready", Value::Null, json!([survivor])).await.unwrap();
+    assert_eq!(latest().await.unwrap(), ["claude-5h"], "new account observation with old surviving window");
+    observe(proxy, at + chrono::Duration::seconds(6), "ready", Value::Null, json!([])).await.unwrap();
+    assert!(latest().await.unwrap().is_empty(), "all buckets disabled");
+    let history: Vec<String> =
+        domain::sqlx::query_scalar("select distinct window_key from model_quota_samples where provider_id = $1 order by window_key")
+            .bind(provider)
+            .fetch_all(&hub.db)
+            .await
+            .unwrap();
+    assert_eq!(history, ["claude-5h", "gemini-5h"]);
+}
+
+async fn assert_split_operation_replay(hub: &domain::Hub) {
+    let op_id = uuid::Uuid::new_v4();
+    let old_account = "opencode:atlas:can:go";
+    let new_account = "opencode-go:atlas:can:go";
+    let note = "opencode:keep this note";
+    let request = |account, note| json!({"facet":"account","payload":{"op":"set_note","account_id":account,"note":note}});
+    let original = request(old_account, note);
+    let canonical = json!({
+        "command": original, "expected_revision": null, "target_account_id": old_account, "target_host": null, "target_user": null,
+    });
+    let mut tx = hub.db.begin().await.unwrap();
+    domain::sqlx::query(
+        "insert into model_operations (id, provider_id, actor, idempotency_key, request_sha256, command_kind, command, target_account_id)
+         values ($1, 'opencode', 'operator:test', 'split-note', encode(sha256($2), 'hex'), 'account.set_note', $3, $4)",
+    )
+    .bind(op_id)
+    .bind(canonical.to_string().into_bytes())
+    .bind(original)
+    .bind(old_account)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let split = domain::MIGRATOR.iter().find(|m| m.version == 35).unwrap();
+    domain::sqlx::raw_sql(&split.sql).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let operator = domain::providers::internal_operator("split-test");
+    let replay = |account, note| {
+        let input = serde_json::from_value(json!({
+            "idempotency_key": "split-note", "target_account_id": account, "command": request(account, note),
+        }))
+        .unwrap();
+        domain::providers::submit_operation(hub, &operator, "opencode-go", input)
+    };
+    assert_eq!(replay(old_account, note).await.unwrap().id, op_id);
+    assert_eq!(replay(new_account, note).await.unwrap().id, op_id);
+    assert!(
+        matches!(replay(new_account, "different note").await, Err(domain::DomainError::Conflict { code, .. }) if code == "idempotency_conflict")
+    );
+}
+
 async fn assert_sql_forecast_parity(db: &domain::sqlx::PgPool, get: &impl Fn(&str) -> reqwest::RequestBuilder) {
     use chrono::{Duration, Utc};
     use contracts::providers::{ProviderQuotaReport, QuotaQuery};
-    use domain::{providers::compute_forecasts, sqlx};
+    use domain::{
+        providers::{compute_forecasts, compute_past_windows},
+        sqlx,
+    };
 
     sqlx::query(
         "insert into model_provider_instances (id, label, family, mode, verification)
@@ -2102,6 +2363,7 @@ async fn assert_sql_forecast_parity(db: &domain::sqlx::PgPool, get: &impl Fn(&st
     let wide = quota(query.clone()).await;
     let expected = compute_forecasts(&wide.samples, &wide.accounts, 24, 2, wide.as_of);
     assert_eq!(wide.forecasts, expected);
+    assert_eq!(wide.past_windows, compute_past_windows(&wide.samples));
     let weekly = wide.forecasts.iter().find(|f| f.window_key == "weekly" && f.account_id.as_deref() == Some("acct")).unwrap();
     assert!((weekly.drain_pct_per_hour - 4.75).abs() < 1e-10);
     assert_eq!(weekly.points[0].remaining_percent, 30.0, "latest snapshot takes precedence over historical usage");
@@ -2120,6 +2382,74 @@ async fn assert_sql_forecast_parity(db: &domain::sqlx::PgPool, get: &impl Fn(&st
     let mut expected = compute_forecasts(&wide.samples, &narrow.accounts, 24, 2, narrow.as_of);
     expected.retain(|f| f.window_key == "5h");
     assert_eq!(narrow.forecasts, expected);
+
+    let old = chrono::DateTime::from_timestamp((base - Duration::days(4)).timestamp(), 0).unwrap();
+    sqlx::query(
+        "insert into model_quota_samples
+            (provider_id, account_id, window_key, kind, label, unit, used_percent, resets_at, observed_at, observation_state)
+         select 'forecast-parity', 'acct', 'gemini-weekly', 'weekly', 'Gemini Weekly', 'percent', used,
+                $1::timestamptz + reset_hour * interval '1 hour', $1 + hour * interval '1 hour', 'measured'
+         from (values (0, 3, 8.0), (1, null, 0.0), (3, 4, 8.0), (4, 4, 6.0)) rows(hour, reset_hour, used)",
+    )
+    .bind(old)
+    .execute(db)
+    .await
+    .unwrap();
+    let weekly = QuotaQuery {
+        account_id: Some("acct".into()),
+        window_key: Some("gemini-weekly".into()),
+        range_hours: Some(168),
+        ..Default::default()
+    };
+    let uncapped = quota(weekly.clone()).await;
+    let expected = compute_past_windows(&uncapped.samples);
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].ended_at, old + Duration::hours(4));
+    assert!(!expected[0].early_replaced);
+    assert_eq!(expected[0].sample_count, 2);
+    assert_eq!(expected[1].ended_at, old + Duration::hours(3));
+    assert!(expected[1].early_replaced);
+    assert_eq!(uncapped.past_windows, expected);
+
+    sqlx::query(
+        "insert into model_quota_samples
+            (provider_id, account_id, window_key, kind, label, unit, used_percent, resets_at, observed_at, observation_state)
+         select 'forecast-parity', 'acct', 'gemini-weekly', 'weekly', 'Gemini Weekly', 'percent', 6.0,
+                $1::timestamptz, $1 + n * interval '1 second', 'measured'
+         from generate_series(1, 4001) n",
+    )
+    .bind(old + Duration::hours(4))
+    .execute(db)
+    .await
+    .unwrap();
+    let capped = quota(weekly).await;
+    assert!(capped.history_truncated);
+    assert_eq!(capped.samples.len(), 4000);
+    assert!(compute_past_windows(&capped.samples).is_empty());
+    assert_eq!(capped.past_windows, expected);
+
+    sqlx::query(
+        "insert into model_quota_samples
+            (provider_id, account_id, window_key, kind, label, unit, used_percent, resets_at, observed_at, observation_state)
+         select 'forecast-parity', 'acct', series, 'weekly', series, 'percent', used,
+                $1::timestamptz + reset_hour * interval '1 hour', $1 + hour * interval '1 hour', 'measured'
+         from (values ('rising', 0, 5, 0.5), ('rising', 1, null, 0.8),
+                      ('small-drop', 0, 5, 0.8), ('small-drop', 1, null, 0.0),
+                      ('larger-drop', 0, 5, 8.0), ('larger-drop', 1, null, 0.0)) rows(series, hour, reset_hour, used)",
+    )
+    .bind(base - Duration::hours(2))
+    .execute(db)
+    .await
+    .unwrap();
+    for (key, completed) in [("rising", 0), ("small-drop", 1), ("larger-drop", 1)] {
+        let report = quota(QuotaQuery { window_key: Some(key.into()), range_hours: Some(24), ..Default::default() }).await;
+        assert_eq!(report.past_windows.len(), completed, "{key}");
+        assert_eq!(report.past_windows, compute_past_windows(&report.samples), "{key}");
+        if key == "rising" {
+            let rising = report.forecasts.iter().find(|f| f.window_key == key).unwrap();
+            assert!((rising.drain_pct_per_hour - 0.3).abs() < 1e-10);
+        }
+    }
 }
 
 async fn assert_capacity_over_http(
@@ -2445,8 +2775,8 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
     let latest_count: i64 = domain::sqlx::query_scalar("select count(*) from model_quota_latest").fetch_one(&hub.db).await.unwrap();
     assert!(latest_count > 0, "fixture seed should populate model_quota_latest");
 
-    // 2. Live provider ingestion purges `fixture-host` accounts, reconciles `model_quota_latest`,
-    //    prunes legacy pre-0017 proxy/local rows, and dedupes superseded unscoped windows.
+    // 2. Live ingestion purges fixture leaks and reconciles quota windows without
+    //    treating a noncanonical provider as proxy-owned collector inventory.
     let now = chrono::Utc::now();
     domain::sqlx::query(
         "insert into model_provider_instances (id, label, family, mode, verification)
@@ -2568,11 +2898,12 @@ async fn quota_latest_reconciliation_fixture_purge_and_retention() {
     domain::providers::ingest_pushed_observations(hub, &operator, "live-ag", batch).await.unwrap();
 
     let post_accounts = domain::providers::list_accounts(hub, &operator, "live-ag").await.unwrap();
-    assert_eq!(post_accounts.len(), 1, "fixture-host and legacy pre-0017 proxy accounts must be pruned");
-    assert_eq!(post_accounts[0].id, "live-ag:real");
-    assert_eq!(post_accounts[0].windows.len(), 1, "stale legacy-quota and superseded unscoped 3p-5h must be pruned");
-    assert_eq!(post_accounts[0].windows[0].window_key, "3p-5h");
-    assert_eq!(post_accounts[0].windows[0].scope_model.as_deref(), Some("claude"));
+    assert_eq!(post_accounts.len(), 2, "the legacy account on a noncanonical provider must survive, unlike the fixture leak");
+    assert!(post_accounts.iter().any(|a| a.id == "live-ag:legacy-proxy"));
+    let real = post_accounts.iter().find(|a| a.id == "live-ag:real").unwrap();
+    assert_eq!(real.windows.len(), 1, "stale legacy-quota and superseded unscoped 3p-5h must be pruned");
+    assert_eq!(real.windows[0].window_key, "3p-5h");
+    assert_eq!(real.windows[0].scope_model.as_deref(), Some("claude"));
 
     // 3. `purge_fixture_data` deletes fixture providers and fixture-host accounts.
     domain::providers::purge_fixture_data(hub).await.unwrap();

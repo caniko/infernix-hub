@@ -117,20 +117,25 @@ pub async fn probe_opencode_go_usage(http: &Client, api_key: &str) -> Result<Vec
 }
 
 /// OpenCode Go key and/or Codex OAuth credentials explicitly owned by this adapter.
-pub struct OpenCodeProvider {
+pub struct OpenAiUsageProvider {
     descriptor: ProviderDescriptor,
-    go: Vec<AccountTokenFile>,
-    chatgpt: Vec<AccountTokenFile>,
+    accounts: Vec<AccountTokenFile>,
     http: Client,
 }
 
-impl OpenCodeProvider {
-    pub fn new(id: &str, label: &str, go: Vec<AccountTokenFile>, chatgpt: Vec<AccountTokenFile>) -> PortResult<Self> {
-        let mut descriptor = descriptor(id, label, "opencode", AdapterMode::Live);
-        if !chatgpt.is_empty() {
-            descriptor.evidence_kinds.insert(EvidenceKind::ResetGrants);
-        }
-        Ok(Self { descriptor, go, chatgpt, http: http_client()? })
+impl OpenAiUsageProvider {
+    pub fn openai(id: &str, label: &str, accounts: Vec<AccountTokenFile>) -> PortResult<Self> {
+        let mut provider = Self::new(id, label, "openai", accounts)?;
+        provider.descriptor.evidence_kinds.insert(EvidenceKind::ResetGrants);
+        Ok(provider)
+    }
+
+    pub fn opencode_go(id: &str, label: &str, accounts: Vec<AccountTokenFile>) -> PortResult<Self> {
+        Self::new(id, label, "opencode-go", accounts)
+    }
+
+    fn new(id: &str, label: &str, family: &str, accounts: Vec<AccountTokenFile>) -> PortResult<Self> {
+        Ok(Self { descriptor: descriptor(id, label, family, AdapterMode::Live), accounts, http: http_client()? })
     }
 
     async fn go_file(&self, account: &mut ModelAccount, path: &Path) -> Result<Vec<QuotaWindow>, String> {
@@ -164,7 +169,7 @@ impl OpenCodeProvider {
 }
 
 #[async_trait]
-impl ModelProvider for OpenCodeProvider {
+impl ModelProvider for OpenAiUsageProvider {
     fn descriptor(&self) -> ProviderDescriptor {
         self.descriptor.clone()
     }
@@ -172,13 +177,19 @@ impl ModelProvider for OpenCodeProvider {
         ProviderFacets::observation_only(self.descriptor.evidence_kinds.clone())
     }
     async fn collect(&self) -> PortResult<Option<ObservationBatch>> {
-        let mut accounts = Vec::with_capacity(self.go.len() + self.chatgpt.len());
-        for (file, go) in self.go.iter().map(|f| (f, true)).chain(self.chatgpt.iter().map(|f| (f, false))) {
+        let mut accounts = Vec::with_capacity(self.accounts.len());
+        for file in &self.accounts {
             let mut account = account(&self.descriptor, &file.id, &file.label);
-            let result = if go { self.go_file(&mut account, &file.path).await } else { self.chatgpt_file(&mut account, &file.path).await };
+            let (lane, result) = if self.descriptor.family == "opencode-go" {
+                ("opencode-go", self.go_file(&mut account, &file.path).await)
+            } else {
+                ("codex", self.chatgpt_file(&mut account, &file.path).await)
+            };
+            account.lane = Some(lane.into());
+            account.lane_observed = true;
             record_probe(&mut account, result, Utc::now());
             accounts.push(account);
         }
-        Ok(Some(batch(&self.descriptor, "opencode", accounts, Utc::now())))
+        Ok(Some(batch(&self.descriptor, &self.descriptor.family, accounts, Utc::now())))
     }
 }

@@ -10,7 +10,7 @@ pub mod spillway_proxy;
 pub use antigravity::AntigravityProvider;
 pub use claude::ClaudeProvider;
 pub use fixture::{FullFixtureModelProvider, ReadOnlyFixtureModelProvider};
-pub use opencode::OpenCodeProvider;
+pub use opencode::OpenAiUsageProvider;
 pub use push::PushModelProvider;
 pub use spillway_proxy::SpillwayProxyProvider;
 
