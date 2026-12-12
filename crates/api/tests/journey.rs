@@ -114,7 +114,7 @@ impl H {
 
     async fn finish_look(&self, persona: Uuid, pass: Uuid, variants: usize) -> LookPass {
         self.tick().await;
-        self.wait_queued(variants).await;
+        self.wait_queued(pass, variants).await;
         let comfy = self.fx.comfy.as_ref().unwrap();
         for _ in 0..variants as u64 * (comfy.steps + 1) {
             comfy.tick();
@@ -259,7 +259,7 @@ async fn a_second_look_pass_waits_for_the_gpu_gate() {
     let persona = h.persona().await.id;
     let p1 = h.op.request_look_pass(persona, &look_input(None, 1)).await.unwrap();
     h.tick().await;
-    h.wait_queued(1).await;
+    h.wait_queued(p1.generation.id, 1).await;
     let p2 = h.op.request_look_pass(persona, &look_input(None, 1)).await.unwrap();
     h.tick().await;
     let look = h.op.individual_look(persona).await.unwrap();
@@ -983,7 +983,7 @@ impl H {
             .await
             .unwrap();
         self.tick().await; // outbox → fixture Windmill procedure
-        self.wait_queued(variants as usize).await;
+        self.wait_queued(g.id, variants as usize).await;
         let comfy = self.fx.comfy.as_ref().unwrap();
         for _ in 0..(variants as u64 * (comfy.steps + 1)) {
             comfy.tick();
@@ -992,15 +992,25 @@ impl H {
         self.generation(content, g.id).await
     }
 
-    async fn wait_queued(&self, n: usize) {
+    async fn wait_queued(&self, generation: Uuid, n: usize) {
+        // The fixture enqueues each prompt before posting its receipt. Wait for
+        // the procedure to finish so reconciliation cannot skip a locked row.
+        let root = domain::production::get_generation(&self.hub, generation)
+            .await
+            .unwrap()
+            .attempts
+            .into_iter()
+            .find(|a| a.kind == AttemptKind::WindmillRoot)
+            .expect("generation procedure submitted");
         let comfy = self.fx.comfy.as_ref().unwrap();
         for _ in 0..100 {
-            if comfy.queued().len() + comfy.running().iter().count() >= n {
+            if self.hub.windmill.job(&root.external_id).await.unwrap().status == domain::ports::JobStatus::Succeeded {
+                assert!(comfy.queued().len() + usize::from(comfy.running().is_some()) >= n);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("procedure did not submit {n} prompts");
+        panic!("generation procedure {} did not finish submitting {n} prompts", root.external_id);
     }
 
     async fn generation(&self, content: Uuid, id: Uuid) -> GenerationRequest {
@@ -1784,7 +1794,7 @@ async fn targeted_cancel_leaves_unrelated_work_running() {
     let wf = h.workflow("poster-txt2img").await;
     let g = h.op.generate(item.id, &GenerateIn { workflow_id: wf.id, inputs: json!({ "prompt": "x" }), variants: 2 }).await.unwrap();
     h.tick().await;
-    h.wait_queued(3).await;
+    h.wait_queued(g.id, 3).await;
     let out = h.op.cancel_generation(g.id).await.unwrap();
     assert_eq!(out.state, GenerationState::Cancelled, "{out:?}");
     assert_eq!(comfy.running().as_deref(), Some("unrelated-job"), "unrelated job still running");
@@ -1837,7 +1847,7 @@ async fn assets_survive_engine_history_cleanup_and_restart() {
     let wf = h.workflow("poster-txt2img").await;
     let g = h.op.generate(item.id, &GenerateIn { workflow_id: wf.id, inputs: json!({ "prompt": "y" }), variants: 1 }).await.unwrap();
     h.tick().await;
-    h.wait_queued(1).await;
+    h.wait_queued(g.id, 1).await;
     // Hub "restarts" mid-production with no progress socket: state is durable.
     let comfy = h.fx.comfy.clone().unwrap();
     for _ in 0..(comfy.steps + 1) {
