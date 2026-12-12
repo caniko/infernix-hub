@@ -154,6 +154,60 @@ async fn imap_rejects_nil_missing_duplicate_and_unrequested_fetch_uids() {
     }
 }
 
+#[tokio::test]
+async fn imap_archives_large_mail_and_continues_to_the_next_uid() {
+    const SIZE: usize = 15 * 1024 * 1024 + 1;
+    let mut fetch = String::with_capacity(SIZE + 256);
+    fetch.push_str(&format!("* 1 FETCH (UID 42 BODY[] {{{SIZE}}}\r\n"));
+    let start = fetch.len();
+    fetch.push_str("Subject: Large message\r\n\r\n");
+    fetch.extend(std::iter::repeat_n('x', start + SIZE - fetch.len()));
+    let raw = &fetch.as_bytes()[start..];
+    let hash = hex::encode(Sha256::digest(raw));
+    assert_eq!(mail_parse::parse_eml(raw, "INBOX").unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    fetch.push_str(")\r\n* 2 FETCH (UID 43 BODY[] \"\")\r\nH4 OK\r\n");
+    let (port, server) = imap_fetch_fixture("42,43", fetch).await;
+    let connection = imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+    let (batch, cursor) = imap_sync::sync_imap(&connection, &["INBOX".into()], &serde_json::Value::Null, |message, raw| {
+        let uid = message.imap_location.as_ref().unwrap().uid;
+        if uid == 42 {
+            assert_eq!(raw.len(), SIZE);
+            assert_eq!(hex::encode(Sha256::digest(raw)), hash);
+            assert_eq!(message.content_sha256.as_deref(), Some(hash.as_str()));
+            assert_eq!(message.size_bytes, SIZE as i64);
+            assert_eq!(message.subject, "Large message");
+        } else {
+            assert!(raw.is_empty());
+        }
+        Ok(Some(format!("archive/{uid}.eml")))
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(
+        batch.iter().map(|message| message.raw_path.as_deref()).collect::<Vec<_>>(),
+        [Some("archive/42.eml"), Some("archive/43.eml")]
+    );
+    assert_eq!(cursor, serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":43}}));
+}
+
+#[tokio::test]
+async fn imap_distinguishes_invalid_oversized_and_truncated_literals() {
+    for (literal, expected) in [
+        ("{+4}\r\n", "invalid IMAP literal length"),
+        ("{67108865}\r\n", "IMAP literal exceeds 64 MiB"),
+        ("{4}\r\nabc", "IMAP literal read failed"),
+    ] {
+        let (port, server) = imap_fetch_fixture("42", format!("* 1 FETCH (UID 42 BODY[] {literal}")).await;
+        let connection =
+            imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+        let result =
+            imap_sync::sync_imap(&connection, &["INBOX".into()], &serde_json::Value::Null, |_, _| panic!("unexpected archive")).await;
+        assert_eq!(result.unwrap_err(), imap_sync::ImapSyncError::ProtocolError(expected));
+        server.await.unwrap();
+    }
+}
+
 #[test]
 fn gmail_app_password_strips_display_spaces_only() {
     assert_eq!(imap_sync::normalize_gmail_app_password("abcd efgh ijkl mnop"), "abcdefghijklmnop");

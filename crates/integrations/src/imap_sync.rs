@@ -1,6 +1,6 @@
 //! Incremental read-only retrieval of message bodies over IMAP.
 
-use crate::mail_parse::{MAX_RAW_BYTES, parse_eml};
+use crate::mail_parse::parse_bounded_eml;
 use contracts::{MailImapLocationIn, MailMessageIn};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
+
+// Gmail accepts messages up to 50 MB. Bound one wire message at a time,
+// independently of the smaller local export limit.
+const MAX_LITERAL_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImapSyncError {
@@ -210,11 +214,14 @@ async fn command(
         let mut literal = None;
         if let Some(length) = text.strip_suffix('}').and_then(|s| s.rsplit_once('{')).map(|(_, n)| n) {
             let length = length.strip_suffix('+').unwrap_or(length);
-            let length = length
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n <= MAX_RAW_BYTES)
-                .ok_or(ImapSyncError::ProtocolError("invalid or oversized IMAP literal"))?;
+            let invalid = ImapSyncError::ProtocolError("invalid IMAP literal length");
+            if !length.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            let length = length.parse::<usize>().map_err(|_| invalid)?;
+            if length > MAX_LITERAL_BYTES {
+                return Err(ImapSyncError::ProtocolError("IMAP literal exceeds 64 MiB"));
+            }
             let mut bytes = vec![0; length];
             socket.read_exact(&mut bytes).await.map_err(|_| ImapSyncError::ProtocolError("IMAP literal read failed"))?;
             text.push(' ');
@@ -425,7 +432,7 @@ pub async fn sync_imap(
                             ..Default::default()
                         }
                     } else {
-                        parse_eml(&raw, folder).map_err(|_| ImapSyncError::MessageParseFailed)?
+                        parse_bounded_eml(&raw, folder).map_err(|_| ImapSyncError::MessageParseFailed)?
                     };
                     message.is_read = seen;
                     message.imap_location =
