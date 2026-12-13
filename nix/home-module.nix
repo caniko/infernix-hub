@@ -145,6 +145,7 @@
       ));
   workerCfg = proxyCfg.workerListener;
   googleWorkerCfg = proxyCfg.googleWorkerListener;
+  paperclipSocket = "%t/fleetix-agent-proxy/paperclip-omp.sock";
   # The socket's leading %t is the only intentional systemd specifier.
   escapeSocketArg = socket: let
     escaped = escapeSystemdExecArgs [socket];
@@ -411,6 +412,7 @@ in {
         default = "127.0.0.1:8317";
         description = "Loopback bind address for fleetix-agent-proxy.";
       };
+      paperclipListener = lib.mkEnableOption "the private Paperclip GPT-6.3 Astra medium-only worker socket";
       workerListener = {
         enable = lib.mkEnableOption "the OAuth-only Codex worker socket";
         unixSocket = lib.mkOption {
@@ -628,6 +630,10 @@ in {
           assertion = !(workerCfg.enable && googleWorkerCfg.enable && workerSocketsCollide workerCfg.unixSocket googleWorkerCfg.unixSocket);
           message = "Fleetix Agent Proxy Codex and Google worker sockets must use distinct paths (and cannot mix %t/ with /run/user/ when UID is unavailable).";
         }
+        {
+          assertion = !proxyCfg.paperclipListener || lib.all (worker: !worker.enable || !workerSocketsCollide worker.unixSocket paperclipSocket) [workerCfg googleWorkerCfg];
+          message = "Paperclip requires a dedicated worker socket.";
+        }
       ];
     }
     (lib.mkIf ompTracker.enable {
@@ -712,6 +718,7 @@ in {
                   " \"--worker-unix-socket\" ${workerSocketArg} "
                   + escapeSystemdExecArgs (map (model: "--worker-allowed-models=${model}") workerCfg.allowedModels)
                 )
+                + lib.optionalString proxyCfg.paperclipListener " \"--paperclip-unix-socket\" ${escapeSocketArg paperclipSocket}"
                 + lib.optionalString googleWorkerCfg.enable (
                   " \"--google-worker-unix-socket\" ${googleWorkerSocketArg} "
                   + escapeSystemdExecArgs (map (model: "--google-worker-allowed-models=${model}") googleWorkerCfg.allowedModels)

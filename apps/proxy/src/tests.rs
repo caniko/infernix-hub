@@ -2901,6 +2901,54 @@ async fn scoped_worker_rechecks_oauth_after_renewal() {
 }
 
 #[tokio::test]
+async fn scoped_worker_paperclip_only_forwards_astra_medium_on_a_separate_socket() {
+    let dir = Scratch::new();
+    let upstream = serve(Router::new().fallback(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+        assert!(!headers.contains_key("x-codex-routing-hint"));
+        assert!(body.get("client_metadata").is_none());
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        axum::Json(json!({"id":"resp-ok","status":"completed","output":[{"type":"message"}]}))
+    }))
+    .await;
+    let config = fixture_config(&dir, &upstream);
+    let existing = WorkerOptions {
+        worker_unix_socket: Some(dir.join("worker.sock")),
+        worker_allowed_models: vec!["gpt-6.2-sol".into()],
+        ..Default::default()
+    }
+    .validate(&config)
+    .unwrap();
+    let paperclip = |name| crate::worker::WorkerConfig::paperclip(dir.join(name), existing.as_ref(), None);
+    assert!(paperclip("worker.sock").is_err());
+    let scoped = paperclip("paperclip.sock").unwrap().with_test_upstream(upstream.0.join(CODEX_RESPONSES).unwrap());
+    let proxy = Arc::new(Proxy::new(config).unwrap());
+    proxy.state.write().await.pool.insert(
+        pool::parse_credentials("oauth.json", &json!({"type":"codex","auth_type":"oauth","access_token":"upstream-oauth"}), false).unwrap(),
+    );
+    let server = serve(scoped.app(proxy.clone())).await;
+    let legacy = serve(existing.unwrap().app(proxy)).await;
+    let http = Http::new(&server);
+    for body in [
+        json!({"model":"gpt-6.2-sol","reasoning":{"effort":"medium"}}),
+        json!({"model":"gpt-6.3-astra"}),
+        json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}),
+        json!({"model":"gpt-6.3-astra","reasoning":{"effort":"low"}}),
+    ] {
+        assert_eq!(http.request("POST", CODEX_RESPONSES).json(&body).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}});
+    let old = Http::new(&legacy).request("POST", CODEX_RESPONSES).json(&body).send().await.unwrap();
+    assert_eq!(old.status(), StatusCode::FORBIDDEN);
+    let mut omp = http.request("POST", CODEX_RESPONSES);
+    for name in ["session-id", "thread-id", "version", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id"] {
+        omp = omp.header(name, "local");
+    }
+    let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":"medium","summary":"auto"},"client_metadata":{"local":"only"}});
+    assert_eq!(omp.json(&body).send().await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn scoped_worker_denies_all_other_routes_models_and_overrides_before_forwarding() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
