@@ -41,12 +41,19 @@ fn secret_raises_follow_the_contract() {
         raises.iter().map(|(_, r)| r.dedupe_key.as_str()).collect::<Vec<_>>(),
         vec!["secrets:expired:expired", "secrets:unknown", "secrets:warning:expiring"]
     );
-    // The live writer emits `rotation: null` until a how-to is documented.
-    let mut undocumented = serde_json::to_value(&inventory).unwrap();
-    undocumented["secrets"][0]["rotation"] = serde_json::Value::Null;
-    let undocumented: contracts::SecretInventory = serde_json::from_value(undocumented).unwrap();
-    let body = &secret_raises(&undocumented, now, &Default::default()).unwrap()[0].1.body;
-    assert!(body.contains("rotation: not documented"), "{body}");
+    for (rotation, expected) in [
+        (Value::Null, "not documented"),
+        (json!({"method":"manual","command":null,"note":null}), "manual"),
+        (json!({"method":"manual","command":null,"note":"private note"}), "manual"),
+        (json!({"method":"manual"}), "manual"),
+        (json!({"method":"manual","command":""}), "manual"),
+        (json!({"method":"manual","command":" \t"}), "manual"),
+        (json!({"method":"replace","command":"rotate","note":"private note"}), "replace — rotate"),
+    ] {
+        inventory.secrets[0].rotation = serde_json::from_value(rotation).unwrap();
+        let raises = secret_raises(&inventory, now, &Default::default()).unwrap();
+        assert_eq!(raises[0].1.body, format!("expired; date: 2026-11-16; custodian: can; rotation: {expected}"));
+    }
     assert!(!secret_inventory_stale(&inventory, now));
     assert!(secret_inventory_stale(&inventory, now + chrono::Duration::hours(26)));
     inventory.generated_at = (now + chrono::Duration::seconds(61)).to_rfc3339();
@@ -71,6 +78,7 @@ fn unassigned_root_secrets_parse_and_notify_the_operator() {
     let raises = secret_raises(&inventory, "2026-11-10T03:10:00Z".parse().unwrap(), &Default::default()).unwrap();
     assert_eq!(raises.len(), 2);
     assert!(raises.iter().all(|(owner, raise)| owner.is_none() && raise.body.contains("custodian: unassigned")));
+    assert!(raises.iter().all(|(_, raise)| raise.body.ends_with("rotation: not documented")));
 }
 
 #[test]
@@ -542,16 +550,20 @@ pub fn secret_raises(
             key.truncate(128 - (prefix.len() - 1));
         }
         let key = stored_key(owner.as_deref(), &key)?;
+        let (method, command) = match &secret.rotation {
+            Some(rotation) => (rotation.method.as_str(), rotation.command.as_deref().unwrap_or_default().trim()),
+            None => ("not documented", ""),
+        };
+        let separator = if command.is_empty() { "" } else { " — " };
         groups.entry(owner).or_default().push(Raise {
             source: "secrets".into(),
             dedupe_key: key,
             severity,
             title: format!("Secret {}: {state}", secret.id),
             body: format!(
-                "{}; date: {date}; custodian: {}; rotation: {}",
+                "{}; date: {date}; custodian: {}; rotation: {method}{separator}{command}",
                 secret.id,
                 secret.custodian.as_deref().unwrap_or("unassigned"),
-                secret.rotation.as_ref().map_or("not documented".to_string(), |r| format!("{} — {}", r.method, r.command)),
             ),
             subject_type: None,
             subject_id: None,

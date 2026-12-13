@@ -1293,6 +1293,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_secret_inventory_accepts_mixed_rotation_metadata() {
+        use serde_json::json;
+
+        let mut secrets = vec![json!({
+            "id":"unannotated","tree":"root","scope":"host-a","category":"oauth","kind":"external",
+            "expiry":{"type":"unknown"},"rotation":null,"consumers":[]
+        })];
+        for (i, note) in [None, Some("dashboard"), None, Some("portal"), None, Some("console")].into_iter().enumerate() {
+            secrets.push(json!({
+                "id":format!("annotated-{i}"),"tree":"home","scope":"can","category":"oauth","kind":"external",
+                "custodian":"can","expiry":{"type":"at","date":"2026-11-10"},"consumers":[],
+                "rotation":{"method":"manual","command":null,"note":note}
+            }));
+        }
+        let input = json!({"schemaVersion":1,"generatedAt":"2026-11-10T03:10:00Z","secrets":secrets});
+        let path = temp_file("secret-rotations", &input.to_string());
+        let result = read_secret_inventory(Some(&path)).await;
+        std::fs::remove_file(path).unwrap();
+        let inventory = result.unwrap();
+        assert_eq!(inventory.secrets.len(), secrets.len());
+        for (secret, row) in inventory.secrets.iter().zip(secrets) {
+            assert_eq!(serde_json::to_value(&secret.rotation).unwrap(), row["rotation"]);
+        }
+    }
+
+    #[tokio::test]
     async fn secret_inventory_rejects_unsupported_schema_and_expiry() {
         let unsupported = temp_file("secret-schema", r#"{"schemaVersion":2,"generatedAt":"invalid","secrets":[]}"#);
         assert!(matches!(read_secret_inventory(Some(&unsupported)).await, Err(FleetStatusError::Invalid(_))));
