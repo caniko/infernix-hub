@@ -1,6 +1,6 @@
 //! Incremental read-only retrieval of message bodies over IMAP.
 
-use crate::mail_parse::{MAX_RAW_BYTES, parse_eml};
+use crate::mail_parse::parse_bounded_eml;
 use contracts::{MailImapLocationIn, MailMessageIn};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
@@ -16,9 +16,19 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_rustls::TlsConnector;
+
+// Gmail accepts messages up to 50 MB. Bound one wire message at a time,
+// independently of the smaller local export limit.
+const MAX_LITERAL_BYTES: usize = 64 * 1024 * 1024;
+
+// Finish the current FETCH before yielding. The hard limit still leaves time
+// to persist the page within the API's eight-minute account sync budget.
+const FETCH_GROUP: usize = 5;
+const PAGE_BUDGET: Duration = Duration::from_secs(90);
+const SYNC_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImapSyncError {
@@ -210,11 +220,14 @@ async fn command(
         let mut literal = None;
         if let Some(length) = text.strip_suffix('}').and_then(|s| s.rsplit_once('{')).map(|(_, n)| n) {
             let length = length.strip_suffix('+').unwrap_or(length);
-            let length = length
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n <= MAX_RAW_BYTES)
-                .ok_or(ImapSyncError::ProtocolError("invalid or oversized IMAP literal"))?;
+            let invalid = ImapSyncError::ProtocolError("invalid IMAP literal length");
+            if !length.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid);
+            }
+            let length = length.parse::<usize>().map_err(|_| invalid)?;
+            if length > MAX_LITERAL_BYTES {
+                return Err(ImapSyncError::ProtocolError("IMAP literal exceeds 64 MiB"));
+            }
             let mut bytes = vec![0; length];
             socket.read_exact(&mut bytes).await.map_err(|_| ImapSyncError::ProtocolError("IMAP literal read failed"))?;
             text.push(' ');
@@ -325,7 +338,15 @@ pub async fn sync_imap(
     if folders.len() > 16 || folders.iter().any(|f| f.is_empty() || f.len() > 1024) {
         return Err(ImapSyncError::InvalidConfig("IMAP folder list exceeds limits or contains an empty folder"));
     }
-    timeout(Duration::from_secs(120), async {
+    let mut cursors: BTreeMap<String, FolderCursor> = if cursor.is_null() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_value(cursor.clone()).map_err(|_| ImapSyncError::InvalidConfig("invalid IMAP cursor"))?
+    };
+    let mut messages = Vec::new();
+    let mut confirmed = 0;
+    let started = Instant::now();
+    let result = timeout(SYNC_TIMEOUT, async {
         let host = connection.host;
         let port = connection.port;
         let tcp = if connection.tls == TlsMode::Plain && host == "localhost" {
@@ -358,13 +379,7 @@ pub async fn sync_imap(
             |_, _| Ok(()),
         )
         .await?;
-        let mut cursors: BTreeMap<String, FolderCursor> = if cursor.is_null() {
-            BTreeMap::new()
-        } else {
-            serde_json::from_value(cursor.clone()).map_err(|_| ImapSyncError::InvalidConfig("invalid IMAP cursor"))?
-        };
-        let mut messages = Vec::new();
-        for folder in folders {
+        'folders: for folder in folders {
             let mut validity = None;
             command(&mut socket, &mut sequence, &format!("SELECT {}", quote(folder)?), ImapSyncError::FolderSelectionFailed, |line, _| {
                 if let Some(value) = line
@@ -403,52 +418,59 @@ pub async fn sync_imap(
                 Ok(())
             })
             .await?;
-            if uids.is_empty() {
-                continue;
-            }
-            let set = uids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-            let mut fetched = BTreeSet::new();
-            command(
-                &mut socket,
-                &mut sequence,
-                &format!("UID FETCH {set} (UID FLAGS BODY.PEEK[])"),
-                ImapSyncError::FetchFailed,
-                |line, raw| {
-                    let Some((uid, seen, raw)) = fetch_body(line, raw)? else { return Ok(()) };
-                    if !uids.contains(&uid) || !fetched.insert(uid) {
-                        return Err(ImapSyncError::FetchFailed);
-                    }
-                    let mut message = if raw.is_empty() {
-                        MailMessageIn {
-                            folder: folder.clone(),
-                            content_sha256: Some(hex::encode(Sha256::digest(&raw))),
-                            ..Default::default()
+            while let Some(&last) = uids.iter().take(FETCH_GROUP).next_back() {
+                let set = uids.range(..=last).map(ToString::to_string).collect::<Vec<_>>().join(",");
+                command(
+                    &mut socket,
+                    &mut sequence,
+                    &format!("UID FETCH {set} (UID FLAGS BODY.PEEK[])"),
+                    ImapSyncError::FetchFailed,
+                    |line, raw| {
+                        let Some((uid, seen, raw)) = fetch_body(line, raw)? else { return Ok(()) };
+                        if uid > last || !uids.remove(&uid) {
+                            return Err(ImapSyncError::FetchFailed);
                         }
-                    } else {
-                        parse_eml(&raw, folder).map_err(|_| ImapSyncError::MessageParseFailed)?
-                    };
-                    message.is_read = seen;
-                    message.imap_location =
-                        Some(MailImapLocationIn { folder: folder.clone(), uidvalidity: validity.into(), uid: uid.into() });
-                    message.raw_path = archive(&message, &raw).map_err(|_| ImapSyncError::ArchiveFailed)?;
-                    messages.push(message);
-                    Ok(())
-                },
-            )
-            .await?;
-            if fetched.len() != uids.len() {
-                // A concurrent expunge can cause this; retry SEARCH on the next run.
-                return Err(ImapSyncError::FetchFailed);
-            }
-            if let Some(last) = uids.last() {
-                cursor.last_uid = *last;
+                        let mut message = if raw.is_empty() {
+                            MailMessageIn {
+                                folder: folder.clone(),
+                                content_sha256: Some(hex::encode(Sha256::digest(&raw))),
+                                ..Default::default()
+                            }
+                        } else {
+                            parse_bounded_eml(&raw, folder).map_err(|_| ImapSyncError::MessageParseFailed)?
+                        };
+                        message.is_read = seen;
+                        message.imap_location =
+                            Some(MailImapLocationIn { folder: folder.clone(), uidvalidity: validity.into(), uid: uid.into() });
+                        message.raw_path = archive(&message, &raw).map_err(|_| ImapSyncError::ArchiveFailed)?;
+                        messages.push(message);
+                        Ok(())
+                    },
+                )
+                .await?;
+                if uids.first().is_some_and(|&uid| uid <= last) {
+                    // A concurrent expunge can cause this; retry SEARCH on the next run.
+                    return Err(ImapSyncError::FetchFailed);
+                }
+                cursor.last_uid = last;
+                confirmed = messages.len();
+                if started.elapsed() >= PAGE_BUDGET {
+                    break 'folders;
+                }
             }
         }
-        let cursors = serde_json::to_value(cursors).map_err(|_| ImapSyncError::ProtocolError("cannot encode IMAP cursor"))?;
-        Ok((messages, cursors))
+        Ok(())
     })
-    .await
-    .map_err(|_| ImapSyncError::TimedOut)?
+    .await;
+    match result {
+        Ok(result) => result?,
+        Err(_) if confirmed == 0 => return Err(ImapSyncError::TimedOut),
+        // A cancelled FETCH can contain out-of-order bodies without a tagged OK.
+        // Retry the entire unfinished group, never advance past a missing UID.
+        Err(_) => messages.truncate(confirmed),
+    }
+    let cursors = serde_json::to_value(cursors).map_err(|_| ImapSyncError::ProtocolError("cannot encode IMAP cursor"))?;
+    Ok((messages, cursors))
 }
 
 #[cfg(test)]

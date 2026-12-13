@@ -24,6 +24,11 @@ pub fn parse_eml(raw: &[u8], folder: &str) -> io::Result<MailMessageIn> {
     if raw.len() > MAX_RAW_BYTES {
         return Err(invalid("RFC822 message exceeds 15 MiB"));
     }
+    parse_bounded_eml(raw, folder)
+}
+
+/// The caller enforces the size limit for its input transport before parsing.
+pub(crate) fn parse_bounded_eml(raw: &[u8], folder: &str) -> io::Result<MailMessageIn> {
     let mail = MessageParser::default().parse(raw).ok_or_else(|| invalid("invalid RFC822 message"))?;
     let address = mail.from().and_then(Address::first);
     let from_addr = field(address.and_then(|a| a.address()).unwrap_or_default(), 1024);

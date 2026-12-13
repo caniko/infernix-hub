@@ -171,7 +171,8 @@ async fn check_split(db: PgPool) {
     .await
     .unwrap();
     assert_eq!(publishers, ["openai:bob:3", "openai:can:3", "opencode-go:bob:1", "opencode-go:can:3"]);
-    let routing: Vec<(Option<Vec<String>>, serde_json::Value, serde_json::Value, serde_json::Value, Option<String>)> = sqlx::query_as(
+    type RoutingRow = (Option<Vec<String>>, serde_json::Value, serde_json::Value, serde_json::Value, Option<String>);
+    let routing: Vec<RoutingRow> = sqlx::query_as(
         "select routed_account_ids, policy, lane_preference_revisions, lane_transition_cleared_at, rolling_starter ->> 'provider_id'
          from provider_routing_state order by provider_id",
     )
