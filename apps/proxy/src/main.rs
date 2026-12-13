@@ -22,6 +22,17 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct WorkerListeners {
+    #[command(flatten)]
+    worker: WorkerOptions,
+    /// Separate OAuth-only socket for Paperclip (GPT-6.3 Astra, medium effort).
+    #[arg(long)]
+    paperclip_unix_socket: Option<PathBuf>,
+    #[command(flatten)]
+    google_worker: GoogleWorkerOptions,
+}
+
 #[derive(Subcommand)]
 enum Command {
     Serve {
@@ -55,12 +66,7 @@ enum Command {
         #[arg(long = "exclude-local-provider", value_name = "PROVIDER", env = "PROXY_EXCLUDE_LOCAL_PROVIDERS", value_delimiter = ',', value_parser = parse_local_provider)]
         exclude_local_providers: Vec<Lane>,
         #[command(flatten)]
-        worker: Box<WorkerOptions>,
-        /// Separate OAuth-only socket for Paperclip (GPT-6.3 Astra, medium effort).
-        #[arg(long)]
-        paperclip_unix_socket: Option<PathBuf>,
-        #[command(flatten)]
-        google_worker: Box<GoogleWorkerOptions>,
+        listeners: Box<WorkerListeners>,
     },
     RegisterT3code {
         #[arg(long, default_value = DEFAULT_URL)]
@@ -122,19 +128,17 @@ async fn main() -> Result<()> {
             t3code_home,
             discover_local,
             exclude_local_providers,
-            worker,
-            paperclip_unix_socket,
-            google_worker,
+            listeners,
         } => {
             let mut config =
                 Config::new(bind, &state_dir(state)?, auth_dir, discover_local, client_key_file, management_key_file, usage_key_file)?;
             config.account_defaults_file = account_defaults_file;
             config.routing_config_file = routing_config_file;
+            let WorkerListeners { worker, paperclip_unix_socket, google_worker } = *listeners;
             let worker = worker.validate(&config)?;
             let google_worker = google_worker.validate(&config, worker.as_ref())?;
-            let paperclip = paperclip_unix_socket
-                .map(|path| WorkerConfig::paperclip(path, worker.as_ref(), google_worker.as_ref()))
-                .transpose()?;
+            let paperclip =
+                paperclip_unix_socket.map(|path| WorkerConfig::paperclip(path, worker.as_ref(), google_worker.as_ref())).transpose()?;
             config.exclude_local_lanes = exclude_local_providers.into_iter().collect();
             if let Some(home) = t3code_home {
                 config.t3code_home = home;
@@ -278,13 +282,17 @@ mod tests {
             "serve",
             "--worker-unix-socket",
             "/tmp/worker.sock",
+            "--paperclip-unix-socket",
+            "/tmp/paperclip.sock",
             "--worker-allowed-models",
             "gpt-a,gpt-b",
             "--worker-allowed-models",
             "gpt-c",
         ])
         .unwrap();
-        let Command::Serve { worker, .. } = cli.command else { panic!("expected serve command") };
+        let Command::Serve { listeners, .. } = cli.command else { panic!("expected serve command") };
+        assert_eq!(listeners.paperclip_unix_socket, Some(PathBuf::from("/tmp/paperclip.sock")));
+        let worker = listeners.worker;
         assert_eq!(worker.worker_allowed_models, ["gpt-a", "gpt-b", "gpt-c"]);
         assert_eq!(worker.worker_unix_socket, Some(PathBuf::from("/tmp/worker.sock")));
         assert!(
@@ -302,7 +310,8 @@ mod tests {
             "gemini-4-neon-high,gemini-3.8-flash",
         ])
         .unwrap();
-        let Command::Serve { google_worker, .. } = google_cli.command else { panic!("expected serve command") };
+        let Command::Serve { listeners, .. } = google_cli.command else { panic!("expected serve command") };
+        let google_worker = listeners.google_worker;
         assert_eq!(google_worker.google_worker_allowed_models, ["gemini-4-neon-high", "gemini-3.8-flash"]);
         assert_eq!(google_worker.google_worker_unix_socket, Some(PathBuf::from("/tmp/worker-google.sock")));
         assert!(
