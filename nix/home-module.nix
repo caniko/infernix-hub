@@ -412,7 +412,7 @@ in {
         default = "127.0.0.1:8317";
         description = "Loopback bind address for fleetix-agent-proxy.";
       };
-      paperclipListener = lib.mkEnableOption "the private Paperclip GPT-6.3 Astra medium-only worker socket";
+      paperclipListener = lib.mkEnableOption "the private Paperclip GPT-6.3 Astra worker socket";
       workerListener = {
         enable = lib.mkEnableOption "the OAuth-only Codex worker socket";
         unixSocket = lib.mkOption {
