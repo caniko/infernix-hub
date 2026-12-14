@@ -540,7 +540,15 @@ async fn forward(State((proxy, scope)): State<(Arc<Proxy>, Arc<Scope>)>, request
     }
     if scope.paperclip {
         // OMP emits local routing and telemetry metadata. Never pass it upstream.
-        for name in ["session-id", "thread-id", "version", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id"] {
+        for name in [
+            "session-id",
+            "thread-id",
+            "version",
+            "x-codex-routing-hint",
+            "x-codex-turn-metadata",
+            "x-codex-turn-state",
+            "x-codex-window-id",
+        ] {
             parts.headers.remove(name);
         }
     }

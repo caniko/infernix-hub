@@ -2905,6 +2905,7 @@ async fn scoped_worker_paperclip_only_forwards_astra_medium_on_a_separate_socket
     let dir = Scratch::new();
     let upstream = serve(Router::new().fallback(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
         assert!(!headers.contains_key("x-codex-routing-hint"));
+        assert!(!headers.contains_key("x-codex-turn-state"));
         assert!(body.get("client_metadata").is_none());
         assert_eq!(body["model"], "gpt-6.3-astra");
         assert_eq!(body["reasoning"]["effort"], "medium");
@@ -2940,7 +2941,7 @@ async fn scoped_worker_paperclip_only_forwards_astra_medium_on_a_separate_socket
     let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}});
     let old = Http::new(&legacy).request("POST", CODEX_RESPONSES).json(&body).send().await.unwrap();
     assert_eq!(old.status(), StatusCode::FORBIDDEN);
-    let mut omp = http.request("POST", CODEX_RESPONSES);
+    let mut omp = http.request("POST", CODEX_RESPONSES).header("x-codex-turn-state", "after-tool-call");
     for name in ["session-id", "thread-id", "version", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id"] {
         omp = omp.header(name, "local");
     }
