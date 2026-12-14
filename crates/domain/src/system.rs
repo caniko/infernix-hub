@@ -132,6 +132,7 @@ pub async fn status(hub: &Hub, actor: &Actor) -> DResult<SystemStatus> {
         integrations: if member { Vec::new() } else { hub.config.integrations.clone() },
         feeds: if member { Vec::new() } else { hub.feeds.read().map(|f| f.clone()).unwrap_or_default() },
         capabilities: Some(Capabilities {
+            paperclip_activity_read: hub.config.can_read_paperclip_activity(actor),
             intel_read: operator || grant.is_some(),
             intel_write: operator || grant.is_some_and(|g| !g.write_sources.is_empty()),
             intel_review: operator || grant.is_some_and(|g| g.can_review),

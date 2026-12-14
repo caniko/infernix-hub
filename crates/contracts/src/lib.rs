@@ -487,6 +487,7 @@ pub struct SystemStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
+    pub paperclip_activity_read: bool,
     pub intel_read: bool,
     pub intel_write: bool,
     pub intel_review: bool,

@@ -4,7 +4,7 @@ use std::time::Duration;
 use axum::{Json, extract::State as App};
 use chrono::Utc;
 use contracts::paperclip::{Activity, Execution, Organization, Period, State};
-use domain::{Hub, OPERATOR, ports::PortError, sqlx};
+use domain::{DomainError, Hub, ports::PortError, sqlx};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 use uuid::Uuid;
@@ -25,7 +25,9 @@ pub(super) async fn get(
     Caller(actor): Caller,
     axum::Extension(monitor): axum::Extension<Arc<Monitor>>,
 ) -> R<Activity> {
-    actor.require(OPERATOR).map_err(err(&actor))?;
+    if !state.hub.config.can_read_paperclip_activity(&actor) {
+        return Err(err(&actor)(DomainError::Forbidden("Paperclip activity access required".into())));
+    }
     if let Some((at, activity)) = &*monitor.current.lock().await
         && at.elapsed() < CADENCE * 2
     {

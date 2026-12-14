@@ -35,7 +35,11 @@ pub enum Workspace {
 impl Workspace {
     pub fn available(self, status: Option<&SystemStatus>) -> bool {
         if self == Self::Paperclip {
-            return status.is_some_and(|s| s.principal.role == contracts::Role::Operator);
+            return status.is_some_and(|s| {
+                s.principal.role == contracts::Role::Operator
+                    || (s.principal.role == contracts::Role::Member
+                        && s.capabilities.as_ref().is_some_and(|caps| caps.paperclip_activity_read))
+            });
         }
         if self == Self::Intelligence {
             return status.is_some_and(|status| {
@@ -540,12 +544,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paperclip_requires_a_current_operator() {
+    fn paperclip_requires_an_operator_or_a_current_member_grant() {
         assert!(!Workspace::Paperclip.available(None));
         for role in [contracts::Role::Member, contracts::Role::Agent] {
             assert!(!Workspace::Paperclip.available(Some(&crate::api::test_status(role, None))));
         }
         assert!(Workspace::Paperclip.available(Some(&crate::api::test_status(contracts::Role::Operator, None))));
+        let mut status = crate::api::test_status(
+            contracts::Role::Member,
+            Some(contracts::Capabilities { paperclip_activity_read: true, ..Default::default() }),
+        );
+        assert!(Workspace::Paperclip.available(Some(&status)));
+        assert!(!Workspace::Approvals.available(Some(&status)));
+        status.principal.role = contracts::Role::Agent;
+        assert!(!Workspace::Paperclip.available(Some(&status)));
+        status.principal.role = contracts::Role::Member;
+        status.capabilities.as_mut().unwrap().paperclip_activity_read = false;
+        assert!(!Workspace::Paperclip.available(Some(&status)));
     }
 
     #[test]

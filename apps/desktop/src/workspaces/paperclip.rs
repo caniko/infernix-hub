@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use contracts::{
-    Role,
     client::HubClient,
     paperclip::{Activity, CompanyActivity, Organization, State},
 };
@@ -12,7 +11,7 @@ use uuid::Uuid;
 use crate::{
     api::{FLEET_POLL_SECS, open_external, timed},
     format::rel_time,
-    state::{Loaded, Store},
+    state::{Loaded, Store, Workspace},
 };
 
 fn label(state: &State) -> (&'static str, &'static str) {
@@ -62,8 +61,9 @@ pub fn PaperclipView() -> Element {
     let store = use_context::<Store>();
     let principal = use_memo(move || {
         let status = store.status.read();
-        let user = &status.data.as_ref()?.principal;
-        (user.role == Role::Operator && status.error.as_ref().is_none_or(|e| !matches!(e.status, Some(401 | 403)))).then_some(user.id)
+        let current = status.data.as_ref()?;
+        (Workspace::Paperclip.available(Some(current)) && status.error.as_ref().is_none_or(|e| !matches!(e.status, Some(401 | 403))))
+            .then_some(current.principal.id)
     });
     let mut loaded = use_signal(Loaded::<Activity>::default);
     let mut selected = use_signal(|| None::<Uuid>);
@@ -96,7 +96,7 @@ pub fn PaperclipView() -> Element {
     });
     let read = loaded.read();
     if principal().is_none() {
-        return rsx! { main { class: "work", "Operator access required." } };
+        return rsx! { main { class: "work", "Paperclip activity access required." } };
     }
     let Some(data) = &read.data else {
         return rsx! { main { class: "work", role: "status", if read.loading { "Reading Paperclip…" } else { "Could not read Paperclip activity. Retrying in 30 seconds." } } };

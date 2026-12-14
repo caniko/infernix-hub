@@ -69,6 +69,7 @@ pub struct Settings {
     /// Status feeds to poll (`feeds::load`); unset means none.
     pub feeds_config: Option<PathBuf>,
     pub principal_owners_config: Option<PathBuf>,
+    pub paperclip_activity_member: Option<String>,
     pub mail_config: Option<PathBuf>,
     pub calendar_config: Option<PathBuf>,
     pub intel_config: Option<PathBuf>,
@@ -125,6 +126,7 @@ impl Settings {
             secret_inventory_file: env("HUB_SECRET_INVENTORY_FILE").map(PathBuf::from),
             feeds_config: env("HUB_FEEDS_CONFIG").map(PathBuf::from),
             principal_owners_config: env("HUB_PRINCIPAL_OWNERS_CONFIG").map(PathBuf::from),
+            paperclip_activity_member: env("HUB_PAPERCLIP_ACTIVITY_MEMBER"),
             mail_config: env("HUB_MAIL_CONFIG").map(PathBuf::from),
             calendar_config: env("HUB_CALENDAR_CONFIG").map(PathBuf::from),
             intel_config: env("HUB_INTEL_CONFIG").map(PathBuf::from),
@@ -175,6 +177,7 @@ impl Settings {
             secret_inventory_file: None,
             feeds_config: None,
             principal_owners_config: None,
+            paperclip_activity_member: None,
             mail_config: None,
             calendar_config: None,
             intel_config: None,
@@ -496,6 +499,7 @@ async fn build_with_config_policy(
         fleet_issues: s.fleet_issues.clone(),
         summary_stale_hours: s.summary_stale_hours,
         principal_owners,
+        paperclip_activity_member: s.paperclip_activity_member.clone(),
     };
     // Publishing channels are addressed by `accounts.transport`. The built-in
     // adapter answers under its own real name only; a `fixture` deployment

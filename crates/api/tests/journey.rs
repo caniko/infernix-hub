@@ -1904,10 +1904,35 @@ async fn chat_suggestions_are_proposals_not_canon() {
 #[tokio::test]
 async fn paperclip_activity_is_operator_only_even_when_the_directory_is_empty() {
     let Some(h) = harness().await else { return };
+    domain::system::issue_token(&h.hub.db, "personal", Role::Member, Some("personal".into())).await.unwrap();
+    let member = HubClient::new(&h.url, "personal");
+    assert!(!member.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(code(member.paperclip_activity().await.unwrap_err()), "forbidden");
     assert_eq!(code(h.agent.paperclip_activity().await.unwrap_err()), "forbidden");
     assert_eq!(code(h.procedure.paperclip_activity().await.unwrap_err()), "forbidden");
     let data = h.op.paperclip_activity().await.unwrap();
     assert!(data.organizations.is_empty() && data.unavailable.is_empty() && !data.offline);
+}
+
+#[tokio::test]
+async fn paperclip_activity_only_grants_the_named_member_read_access() {
+    let Some(db) = fresh_db().await else { return };
+    let assets = std::env::temp_dir().join(format!("ihub-test-{}", Uuid::new_v4()));
+    let h = start_with(&db, &assets, |s| s.paperclip_activity_member = Some("personal".into())).await;
+    for name in ["personal", "personal-other"] {
+        domain::system::issue_token(&h.hub.db, name, Role::Member, Some(name.into())).await.unwrap();
+    }
+    let member = HubClient::new(&h.url, "personal");
+    assert!(member.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(member.paperclip_activity().await.unwrap(), h.op.paperclip_activity().await.unwrap());
+    assert_eq!(code(member.set_pause(&PauseIn { paused: true, reason: None }).await.unwrap_err()), "forbidden");
+    assert_eq!(code(member.fleet_status().await.unwrap_err()), "forbidden");
+    let other = HubClient::new(&h.url, "personal-other");
+    assert!(!other.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(code(other.paperclip_activity().await.unwrap_err()), "forbidden");
+    domain::system::issue_token(&h.hub.db, "personal", Role::Agent, Some("personal".into())).await.unwrap();
+    assert!(!member.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(code(member.paperclip_activity().await.unwrap_err()), "forbidden");
 }
 
 #[tokio::test]
