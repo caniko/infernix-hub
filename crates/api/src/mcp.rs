@@ -876,21 +876,66 @@ fn assistant_draft_tool(hub: HubClient) -> ToolRoute<()> {
     )
 }
 
-/// The operator's notification set: open rows by default, everything with
-/// `all`. Snapshot only; the feed cursor belongs to the desktop and the tray.
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct NotificationArgs {
+    /// Include acknowledged, snoozed and resolved rows.
+    all: bool,
+    /// Include bodies, links and all other row details.
+    full: bool,
+}
+
+#[derive(Serialize)]
+struct NotificationSnapshot<'a> {
+    #[serde(serialize_with = "serialize_notification_summaries")]
+    items: &'a [contracts::Notification],
+    cursor: i64,
+    open: i64,
+    warning: i64,
+    critical: i64,
+}
+
+fn serialize_notification_summaries<S: Serializer>(items: &[contracts::Notification], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Summary<'a> {
+        severity: Severity,
+        title: &'a str,
+        source: &'a str,
+        dedupe_key: &'a str,
+        open: bool,
+    }
+
+    serializer.collect_seq(items.iter().map(|row| Summary {
+        severity: row.severity,
+        title: &row.title,
+        source: &row.source,
+        dedupe_key: &row.dedupe_key,
+        open: row.open,
+    }))
+}
+
+fn notification_text(page: &contracts::NotificationPage, full: bool) -> String {
+    if full {
+        return json_text!(page);
+    }
+    json_text!(NotificationSnapshot {
+        items: &page.items,
+        cursor: page.cursor,
+        open: page.open,
+        warning: page.warning,
+        critical: page.critical
+    })
+}
+
 fn notifications_tool(hub: HubClient) -> ToolRoute<()> {
+    let schema = schema_for_input::<NotificationArgs>().expect("hub_notifications has a static schema");
     ToolRoute::new(
-        Tool::new(
-            "hub_notifications",
-            "Notifications for the operator: severity, title, body, source, dedupe key and whether each row is still open. `all` includes acknowledged and resolved rows.",
-            schema(json!({ "all": { "type": "boolean", "description": "Include acknowledged and resolved rows." } }), &[]),
-        ),
-        move |Parameters(args): Parameters<Value>| {
+        Tool::new("hub_notifications", "Open notification counts and rows: severity, title, source, dedupe key and open state.", schema),
+        move |Parameters(args): Parameters<NotificationArgs>| {
             let hub = hub.clone();
             async move {
-                let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-                match hub.notifications(None, 0, all).await {
-                    Ok(page) => render(json_text!(page)),
+                match hub.notifications(None, 0, args.all).await {
+                    Ok(page) => render(notification_text(&page, args.full)),
                     Err(error) => failed(error.to_string()),
                 }
             }
@@ -1227,6 +1272,31 @@ mod tests {
         for (_, route) in &routes {
             assert!(route.attr.description.is_some(), "{} has no description", route.name());
         }
+    }
+
+    #[test]
+    fn notification_summary_preserves_counts_and_distinguishes_closed_rows() {
+        let page: contracts::NotificationPage = serde_json::from_value(json!({
+            "items": [{
+                "id": uuid::Uuid::nil(), "seq": 7, "source": "fleet", "dedupe_key": "fleet:offline",
+                "severity": "warning", "title": "Offline", "body": "Details\nand next steps", "open": false,
+                "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-02T00:00:00Z"
+            }],
+            "cursor": 8, "open": 4, "warning": 2, "critical": 1
+        }))
+        .unwrap();
+        let args: NotificationArgs = serde_json::from_value(json!({"all": true})).unwrap();
+        let compact: Value = serde_json::from_str(&notification_text(&page, args.full)).unwrap();
+        assert_eq!(
+            compact,
+            json!({
+                "items": [{"source": "fleet", "dedupe_key": "fleet:offline", "severity": "warning", "title": "Offline", "open": false}],
+                "cursor": 8, "open": 4, "warning": 2, "critical": 1
+            })
+        );
+        let full: NotificationArgs = serde_json::from_value(json!({"full": true})).unwrap();
+        assert!(!full.all);
+        assert_eq!(notification_text(&page, full.full), serde_json::to_string(&page).unwrap());
     }
 
     fn today_row(id: u128, at: Option<&str>) -> TodayItem {
