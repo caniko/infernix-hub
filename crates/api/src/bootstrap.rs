@@ -338,13 +338,13 @@ async fn build_with_config_policy(
     let mut windmill_client: Option<integrations::live::WindmillClient> = None;
 
     let paperclip: Arc<dyn ports::Paperclip> = match s.paperclip {
-        AdapterMode::Live => Arc::new(integrations::live::PaperclipClient::new(
-            http.clone(),
-            integrations::live::PaperclipConfig::new(
+        AdapterMode::Live => {
+            let config = integrations::live::PaperclipConfig::new(
                 env("PAPERCLIP_URL").unwrap_or_else(|| "http://127.0.0.1:3117".into()),
                 secret("PAPERCLIP_TOKEN")?,
-            ),
-        )),
+            );
+            Arc::new(integrations::live::PaperclipClient::new(http.clone(), config).with_public_url(env("PAPERCLIP_PUBLIC_URL")))
+        }
         _ => {
             let f = Arc::new(FixturePaperclip::default());
             fx.paperclip = Some(f.clone());

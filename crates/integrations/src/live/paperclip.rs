@@ -46,11 +46,18 @@ impl std::fmt::Debug for PaperclipConfig {
 pub struct PaperclipClient {
     http: reqwest::Client,
     config: PaperclipConfig,
+    public_url: Option<String>,
 }
 
 impl PaperclipClient {
     pub fn new(http: reqwest::Client, config: PaperclipConfig) -> Self {
-        Self { http, config }
+        Self { http, config, public_url: None }
+    }
+
+    /// The browser origin can differ from the private, authenticated API endpoint.
+    pub fn with_public_url(mut self, url: Option<String>) -> Self {
+        self.public_url = url;
+        self
     }
 
     fn url(&self, path: &str) -> String {
@@ -141,7 +148,7 @@ fn issue_body(req: &IssueRequest) -> Value {
 #[async_trait]
 impl Paperclip for PaperclipClient {
     fn board_url(&self) -> Option<String> {
-        let url = reqwest::Url::parse(&self.config.base_url).ok()?;
+        let url = reqwest::Url::parse(self.public_url.as_deref().unwrap_or(&self.config.base_url)).ok()?;
         matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
     }
 
@@ -378,6 +385,8 @@ mod tests {
             ("GET /api/companies/00000000-0000-0000-0000-000000000000/work-activity", Value::Null, 403, json!({})),
         ])
         .await;
+        let client = client.with_public_url(Some("https://board.example.test/?private=1".into()));
+        assert_eq!(client.board_url().as_deref(), Some("https://board.example.test"));
         let companies = client.activity_companies().await.unwrap();
         assert_eq!(companies[0].name, "Engineering");
         assert!(matches!(client.work_activity(companies[0].id).await, Err(PortError::Rejected { status: 403, .. })));
