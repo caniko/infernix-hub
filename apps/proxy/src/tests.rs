@@ -2901,15 +2901,14 @@ async fn scoped_worker_rechecks_oauth_after_renewal() {
 }
 
 #[tokio::test]
-async fn scoped_worker_paperclip_only_forwards_astra_medium_on_a_separate_socket() {
+async fn scoped_worker_paperclip_only_forwards_admitted_astra_efforts_on_a_separate_socket() {
     let dir = Scratch::new();
     let upstream = serve(Router::new().fallback(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
         assert!(!headers.contains_key("x-codex-routing-hint"));
         assert!(!headers.contains_key("x-codex-turn-state"));
         assert!(body.get("client_metadata").is_none());
         assert_eq!(body["model"], "gpt-6.3-astra");
-        assert_eq!(body["reasoning"]["effort"], "medium");
-        axum::Json(json!({"id":"resp-ok","status":"completed","output":[{"type":"message"}]}))
+        axum::Json(json!({"id":"resp-ok","status":"completed","output":[{"type":"message"}],"reasoning":body["reasoning"]}))
     }))
     .await;
     let config = fixture_config(&dir, &upstream);
@@ -2933,7 +2932,7 @@ async fn scoped_worker_paperclip_only_forwards_astra_medium_on_a_separate_socket
     for body in [
         json!({"model":"gpt-6.2-sol","reasoning":{"effort":"medium"}}),
         json!({"model":"gpt-6.3-astra"}),
-        json!({"model":"gpt-6.3-astra","reasoning":{"effort":"high"}}),
+        json!({"model":"gpt-6.3-astra","reasoning":{"effort":"max"}}),
         json!({"model":"gpt-6.3-astra","reasoning":{"effort":"low"}}),
     ] {
         assert_eq!(http.request("POST", CODEX_RESPONSES).json(&body).send().await.unwrap().status(), StatusCode::FORBIDDEN);
@@ -2941,12 +2940,16 @@ async fn scoped_worker_paperclip_only_forwards_astra_medium_on_a_separate_socket
     let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}});
     let old = Http::new(&legacy).request("POST", CODEX_RESPONSES).json(&body).send().await.unwrap();
     assert_eq!(old.status(), StatusCode::FORBIDDEN);
-    let mut omp = http.request("POST", CODEX_RESPONSES).header("x-codex-turn-state", "after-tool-call");
-    for name in ["session-id", "thread-id", "version", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id"] {
-        omp = omp.header(name, "local");
+    for effort in ["medium", "high", "xhigh"] {
+        let mut omp = http.request("POST", CODEX_RESPONSES).header("x-codex-turn-state", "after-tool-call");
+        for name in ["session-id", "thread-id", "version", "x-codex-routing-hint", "x-codex-turn-metadata", "x-codex-window-id"] {
+            omp = omp.header(name, "local");
+        }
+        let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":effort,"summary":"auto"},"client_metadata":{"local":"only"}});
+        let response = omp.json(&body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["reasoning"]["effort"], effort);
     }
-    let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":"medium","summary":"auto"},"client_metadata":{"local":"only"}});
-    assert_eq!(omp.json(&body).send().await.unwrap().status(), StatusCode::OK);
 }
 
 #[tokio::test]

@@ -26,7 +26,7 @@ struct Cli {
 struct WorkerListeners {
     #[command(flatten)]
     worker: WorkerOptions,
-    /// Separate OAuth-only socket for Paperclip (GPT-6.3 Astra, medium effort).
+    /// Separate OAuth-only socket for Paperclip (GPT-6.3 Astra, medium/high/xhigh).
     #[arg(long)]
     paperclip_unix_socket: Option<PathBuf>,
     #[command(flatten)]

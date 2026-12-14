@@ -573,7 +573,8 @@ async fn forward(State((proxy, scope)): State<(Arc<Proxy>, Arc<Scope>)>, request
     };
     if scope.paperclip {
         object.remove("client_metadata");
-        if object.get("reasoning").and_then(|value| value.get("effort")).and_then(Value::as_str) != Some("medium") {
+        let effort = object.get("reasoning").and_then(|value| value.get("effort")).and_then(Value::as_str);
+        if !matches!(effort, Some("medium" | "high" | "xhigh")) {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
