@@ -13,21 +13,26 @@ use crate::ports::*;
 struct Unused;
 
 macro_rules! unused_port {
-    ($port:ident { $( $name:ident($($arg:ident: $ty:ty),*) -> $out:ty; )* }) => {
+    ($port:ident { $( $name:ident($($arg:ident: $ty:ty),*) -> $out:ty; )* } $(, $sync:ident() -> $result:ty)*) => {
         #[async_trait::async_trait]
         impl $port for Unused {
             $(async fn $name(&self, $($arg: $ty),*) -> $out {
                 panic!("mail/calendar must not call {}", stringify!($name))
+            })*
+            $(fn $sync(&self) -> $result {
+                panic!("mail/calendar must not call {}", stringify!($sync))
             })*
         }
     };
 }
 
 unused_port!(Paperclip {
+    activity_companies() -> PortResult<Vec<PaperclipCompany>>;
+    work_activity(_company: Uuid) -> PortResult<contracts::paperclip::CompanyActivity>;
     create_issue(_req: &IssueRequest) -> PortResult<ForeignRef>;
     create_approval(_req: &ApprovalRequest) -> PortResult<ForeignRef>;
     get_approval(_id: &str) -> PortResult<ApprovalView>;
-});
+}, board_url() -> Option<String>);
 unused_port!(Windmill {
     run_generation(_job: &GenerationJob) -> PortResult<String>;
     schedule_publication(_timer: &PublicationTimer) -> PortResult<String>;
