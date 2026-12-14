@@ -31,6 +31,7 @@ pub fn exit_code(error: &anyhow::Error) -> i32 {
     if error.is::<bootstrap::PendingMigrations>() || error.is::<bootstrap::SchemaAhead>() { 78 } else { 1 }
 }
 pub mod mcp;
+mod paperclip_activity;
 pub mod plugin;
 pub mod providers;
 
@@ -146,10 +147,19 @@ pub fn router(state: AppState) -> Router {
 /// Build the HTTP router, nesting each pack at `/v1/p/<id>`. Pack routers are
 /// `Router<AppState>`; the state is attached once, after registration.
 pub fn router_with(state: AppState, pack_routes: Vec<(String, Router<AppState>)>) -> Router {
+    router_with_activity(state, pack_routes, Default::default())
+}
+
+fn router_with_activity(
+    state: AppState,
+    pack_routes: Vec<(String, Router<AppState>)>,
+    activity: Arc<paperclip_activity::Monitor>,
+) -> Router {
     let mut v1 = Router::new()
         .route("/status", get(status))
         .route("/humanize", post(humanize))
         .route("/fleet/status", get(fleet_status))
+        .route("/paperclip/activity", get(paperclip_activity::get).layer(axum::Extension(activity)))
         .route("/secrets", get(secrets))
         .route("/system/pause", post(set_pause))
         .route("/today", get(today))
@@ -332,6 +342,7 @@ pub async fn run(settings: bootstrap::Settings, packs: Vec<Box<dyn Pack>>) -> an
         }
         None => Vec::new(),
     };
+    let activity = Arc::new(paperclip_activity::Monitor::default());
     if !settings.no_worker {
         state.mail_calendar.spawn(state.hub.clone());
         if let Ok(mut states) = state.hub.feeds.write() {
@@ -339,12 +350,13 @@ pub async fn run(settings: bootstrap::Settings, packs: Vec<Box<dyn Pack>>) -> an
         }
         tokio::spawn(feeds::run(state.hub.clone(), feeds));
         tokio::spawn(providers::run_loop(state.hub.clone()));
+        tokio::spawn(paperclip_activity::run(state.hub.clone(), activity.clone()));
         spawn_worker(&state.hub, Duration::from_secs(2));
         tokio::spawn(notify_loop(state.hub.clone(), state.fleet_status_file.clone(), state.secret_inventory_file.clone()));
     }
     let listener = tokio::net::TcpListener::bind(&settings.bind).await.with_context(|| format!("binding {}", settings.bind))?;
     tracing::info!(bind = %settings.bind, "listening");
-    axum::serve(listener, router_with(state, routes))
+    axum::serve(listener, router_with_activity(state, routes, activity))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

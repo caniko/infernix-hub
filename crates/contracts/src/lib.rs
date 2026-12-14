@@ -19,6 +19,7 @@ pub use mail_calendar::*;
 
 pub mod postiz;
 pub use postiz::*;
+pub mod paperclip;
 
 /// Generic AI model provider, multi-account, quota, activity, routing and export contracts.
 pub mod providers;

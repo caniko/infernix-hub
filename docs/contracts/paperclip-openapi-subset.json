@@ -9,6 +9,7 @@
     "path_count_in_full_spec": 823
   },
   "hub_notes": {
+    "activity": "The accessible directory and work-activity reads require caniko/paperclip a57feaee142aa5c57bb9d99b73488add0cc4dac7 or later. They extend the original approval and issue snapshot.",
     "issue_create": "The OpenAPI body for POST /api/companies/{companyId}/issues is untyped. Field names come from commit 6f1bf175 packages/shared/src/validators/issue.ts createIssueSchema: title, description, status (defaulted), priority (defaulted), idempotencyKey (trimmed, 1..255; the server replays the original issue for a repeated key).",
     "approval_create": "type=request_board_approval is the general board approval type; payload is a free-form object. The hub sends title, summary, release_revision_id, payload_hash and actions in payload, and links the issue via issueIds.",
     "approval_statuses": [
@@ -22,6 +23,18 @@
     "comments": "GET/POST /api/approvals/{id}/comments; POST body {\"body\": string}."
   },
   "paths": {
+    "/api/companies": {
+      "get": {
+        "parameters": [{"name": "scope", "in": "query", "schema": {"const": "accessible"}}],
+        "responses": {"200": {"description": "Board companies accessible to the caller"}}
+      }
+    },
+    "/api/companies/{companyId}/work-activity": {
+      "get": {
+        "parameters": [{"name": "companyId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {"200": {"description": "Visible queue, provider execution intervals and 14 UTC days of outcomes"}, "403": {"description": "Board or company access denied"}}
+      }
+    },
     "/api/companies/{companyId}/issues": {
       "post": {
         "tags": [

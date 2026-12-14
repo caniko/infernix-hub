@@ -139,8 +139,18 @@ pub struct ApprovalView {
     pub raw: Value,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaperclipCompany {
+    pub id: Uuid,
+    pub name: String,
+    pub status: String,
+}
+
 #[async_trait]
 pub trait Paperclip: Send + Sync {
+    fn board_url(&self) -> Option<String>;
+    async fn activity_companies(&self) -> PortResult<Vec<PaperclipCompany>>;
+    async fn work_activity(&self, company: Uuid) -> PortResult<contracts::paperclip::CompanyActivity>;
     async fn create_issue(&self, req: &IssueRequest) -> PortResult<ForeignRef>;
     async fn get_issue(&self, _id: &str) -> PortResult<PaperclipIssueView> {
         Err(PortError::Unsupported("Paperclip issue reads are unavailable".into()))

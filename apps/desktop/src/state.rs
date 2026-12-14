@@ -19,6 +19,7 @@ pub enum Workspace {
     Hosts,
     Alerts,
     Approvals,
+    Paperclip,
     Providers,
     Today,
     News,
@@ -33,6 +34,9 @@ pub enum Workspace {
 
 impl Workspace {
     pub fn available(self, status: Option<&SystemStatus>) -> bool {
+        if self == Self::Paperclip {
+            return status.is_some_and(|s| s.principal.role == contracts::Role::Operator);
+        }
         if self == Self::Intelligence {
             return status.is_some_and(|status| {
                 status.principal.role == contracts::Role::Operator || status.capabilities.as_ref().is_some_and(|caps| caps.intel_read)
@@ -49,12 +53,13 @@ impl Workspace {
         }
     }
 
-    pub const ALL: [Workspace; 15] = [
+    pub const ALL: [Workspace; 16] = [
         Workspace::Notifications,
         Workspace::Command,
         Workspace::Hosts,
         Workspace::Alerts,
         Workspace::Approvals,
+        Workspace::Paperclip,
         Workspace::Providers,
         Workspace::Today,
         Workspace::News,
@@ -74,6 +79,7 @@ impl Workspace {
             Workspace::Hosts => "Hosts",
             Workspace::Alerts => "Alerts",
             Workspace::Approvals => "Approvals",
+            Workspace::Paperclip => "Paperclip",
             Workspace::Providers => "AI Usage",
             Workspace::Today => "Today",
             Workspace::News => "News",
@@ -96,6 +102,7 @@ impl Workspace {
             Workspace::Hosts => "hosts",
             Workspace::Alerts => "alerts",
             Workspace::Approvals => "approvals",
+            Workspace::Paperclip => "paperclip",
             Workspace::Providers => "providers",
             Workspace::Today => "today",
             Workspace::News => "news",
@@ -122,6 +129,7 @@ impl Workspace {
             Workspace::Hosts => "2",
             Workspace::Alerts => "3",
             Workspace::Approvals => "4",
+            Workspace::Paperclip => "w",
             Workspace::Providers => "u",
             Workspace::Today => "5",
             Workspace::News => "6",
@@ -150,6 +158,7 @@ impl Workspace {
             Workspace::Hosts => "Health, revision and failed checks per host",
             Workspace::Alerts => "Monitored services that are down",
             Workspace::Approvals => "Privileged operations waiting for the operator",
+            Workspace::Paperclip => "Live work, waiting time and completed issues by organization",
             Workspace::Providers => "Model provider accounts, remaining quota, activity, routing and exports",
             Workspace::Today => "Reviews, production, due releases, failed work and overdue replies",
             Workspace::News => "Coverage, evidence and brief creation",
@@ -175,6 +184,7 @@ impl Workspace {
             | Workspace::Hosts
             | Workspace::Alerts
             | Workspace::Approvals
+            | Workspace::Paperclip
             | Workspace::Providers => "FLEET",
             _ => "STUDIO",
         }
@@ -528,6 +538,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paperclip_requires_a_current_operator() {
+        assert!(!Workspace::Paperclip.available(None));
+        for role in [contracts::Role::Member, contracts::Role::Agent] {
+            assert!(!Workspace::Paperclip.available(Some(&crate::api::test_status(role, None))));
+        }
+        assert!(Workspace::Paperclip.available(Some(&crate::api::test_status(contracts::Role::Operator, None))));
+    }
 
     #[test]
     fn intelligence_follows_the_current_read_grant_for_non_operators() {

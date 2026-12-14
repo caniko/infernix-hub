@@ -56,10 +56,7 @@
   );
   tray = wrap "fleetix-hub-tray" packages.fleetix-hub-tray "--set HUB_DESKTOP_COMMAND ${lib.escapeShellArg "${desktop}/bin/fleetix-hub-desktop"}";
   hasProxy = packages ? fleetix-agent-proxy;
-  proxyPkg =
-    if hasProxy
-    then packages.fleetix-agent-proxy
-    else null;
+  proxyPkg = proxyCfg.package;
   provenanceOauthPkg =
     if cfg.provenanceOauthPackage != null
     then cfg.provenanceOauthPackage
@@ -357,6 +354,12 @@ in {
     };
     agentProxy = {
       enable = lib.mkEnableOption "Spillway-compatible multi-account AI agent proxy";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = packages.fleetix-agent-proxy;
+        defaultText = lib.literalExpression "packages.fleetix-agent-proxy";
+        description = "Agent proxy to run. Pin separately when worker qualification depends on the exact binary.";
+      };
       externalUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;

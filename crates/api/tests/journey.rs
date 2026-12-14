@@ -1901,6 +1901,47 @@ async fn chat_suggestions_are_proposals_not_canon() {
     assert_eq!(code(h.procedure.news().await.unwrap_err()), "forbidden");
 }
 
+#[tokio::test]
+async fn paperclip_activity_is_operator_only_even_when_the_directory_is_empty() {
+    let Some(h) = harness().await else { return };
+    assert_eq!(code(h.agent.paperclip_activity().await.unwrap_err()), "forbidden");
+    assert_eq!(code(h.procedure.paperclip_activity().await.unwrap_err()), "forbidden");
+    let data = h.op.paperclip_activity().await.unwrap();
+    assert!(data.organizations.is_empty() && data.unavailable.is_empty() && !data.offline);
+}
+
+#[tokio::test]
+async fn paperclip_activity_keeps_company_histories_separate_and_gaps_unknown() {
+    let Some(h) = harness().await else { return };
+    let now = Utc::now().timestamp_millis();
+    let board = h.fx.paperclip.as_ref().unwrap();
+    for (name, state) in [("Beta", "paused"), ("Alpha", "idle")] {
+        let id = Uuid::new_v4();
+        let row = serde_json::from_value(json!({
+            "id":id, "name":name, "prefix":"ORG", "sampledAt":now, "state":state, "partial":false,
+            "ready":0, "queued":0, "blocked":0, "review":0, "completed":0, "held":0,
+            "agents":[], "reasons":{}, "pending":[], "executions":[], "days":[]
+        }))
+        .unwrap();
+        board.activity.lock().unwrap().insert(id, row);
+        domain::sqlx::query("insert into paperclip_activity_samples (company_id,sampled_at,state) values ($1,$2,$3)")
+            .bind(id)
+            .bind(now - 30_000)
+            .bind(json!(state))
+            .execute(&h.hub.db)
+            .await
+            .unwrap();
+    }
+    let data = h.op.paperclip_activity().await.unwrap();
+    assert!(!data.offline && data.unavailable.is_empty());
+    let [alpha, beta] = data.organizations.as_slice() else { panic!("expected both organizations") };
+    assert_eq!(alpha.current.name, "Alpha");
+    assert_eq!(alpha.timeline[0].state, paperclip::State::Unknown);
+    assert_eq!(alpha.timeline[1], paperclip::Period { start: now - 30_000, end: now, state: paperclip::State::Idle });
+    assert_eq!(beta.timeline[1].state, paperclip::State::Paused);
+    assert!(!alpha.current.partial && !beta.current.partial);
+}
+
 #[test]
 fn openapi_lists_every_route() {
     use std::collections::BTreeSet;

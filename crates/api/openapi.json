@@ -3696,6 +3696,36 @@
         "x-roles": "operator, agent, procedure, ingest"
       }
     },
+    "/v1/paperclip/activity": {
+      "get": {
+        "operationId": "paperclip_activity",
+        "x-roles": "operator",
+        "summary": "Operator-only Paperclip organization activity and coverage",
+        "responses": {
+          "200": {
+            "description": "Visible organizations, 24-hour timeline, 14 UTC days and per-company freshness",
+            "content": { "application/json": { "schema": {
+              "type": "object",
+              "required": ["organizations", "unavailable", "offline"],
+              "properties": {
+                "offline": { "type": "boolean" },
+                "unavailable": { "type": "array", "items": { "type": "string" } },
+                "board_url": { "type": ["string", "null"] },
+                "organizations": { "type": "array", "items": {
+                  "type": "object", "required": ["current", "stale", "timeline"],
+                  "properties": {
+                    "current": { "type": "object", "required": ["id", "name", "state", "sampledAt", "days", "executions", "pending"] },
+                    "stale": { "type": "boolean" },
+                    "timeline": { "type": "array", "items": { "type": "object", "required": ["start", "end", "state"] } }
+                  }
+                } }
+              }
+            } } }
+          },
+          "403": { "description": "Operator role required", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }
+        }
+      }
+    },
     "/v1/fleet/status": {
       "get": {
         "operationId": "fleet_status",

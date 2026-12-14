@@ -531,6 +531,7 @@ fn App() -> Element {
                         Workspace::Hosts => rsx! { workspaces::fleet::HostsView {} },
                         Workspace::Alerts => rsx! { workspaces::fleet::AlertsView {} },
                         Workspace::Approvals => rsx! { workspaces::fleet::ApprovalsView {} },
+                        Workspace::Paperclip => rsx! { workspaces::paperclip::PaperclipView {} },
                         Workspace::Providers => rsx! { workspaces::providers::ProvidersView {} },
                         Workspace::Today => rsx! { workspaces::today::TodayView {} },
                         Workspace::News => rsx! { workspaces::news::NewsView {} },

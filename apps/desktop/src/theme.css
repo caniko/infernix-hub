@@ -882,6 +882,43 @@ select.input option { background: var(--card); color: var(--text); }
 /* AI Usage */
 .proxy-endpoint { grid-column: 1 / -1; }
 .proxy-endpoint .kv-value { overflow-x: auto; }
+.pc-work { container-type:inline-size; font-variant-numeric:tabular-nums; }
+.pc-work > * { flex-shrink:0; }
+.pc-work :is(strong,span,p,small) { overflow-wrap:anywhere; }
+.pc-work h2 { font-size:1.2rem; }
+.pc-work h3 { font-size:1rem; }
+.pc-work .row { flex-wrap:wrap; gap:10px; }
+.pc-totals { display:flex; flex-wrap:wrap; gap:14px 28px; padding:14px 0; border-block:1px solid var(--border); }
+.pc-totals dt,.pc-labels,.pc-work small,.pc-legend { font-size:12px; color:var(--text-muted); }
+.pc-totals dd { font:600 1.15rem var(--font-mono); margin:4px 0 0; }
+.pc-filters label { margin-left:auto; }
+.pc-filters select { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px; font:inherit; }
+.pc-line { display:grid; grid-template-columns:1.45fr 1.5fr repeat(4,.72fr) 1fr 1.2fr; width:100%; align-items:center; gap:8px; padding:12px; text-align:left; }
+button.pc-line { background:var(--panel); color:var(--text); border:none; border-bottom:1px solid var(--border); cursor:pointer; font:inherit; }
+button.pc-line:hover,button.pc-line[aria-pressed=true] { background:var(--card); }
+button.pc-line[aria-pressed=true] { box-shadow:inset 3px 0 var(--honey); }
+.pc-line small { display:none; }
+.pc-detail { padding-top:12px; }
+.pc-plot { background:var(--panel); border:1px solid var(--border); padding:14px; border-radius:10px; display:grid; gap:10px; }
+.pc-strip { display:flex; height:18px; border-radius:4px; overflow:hidden; }
+.pc-legend i { display:inline-block; width:9px; height:9px; margin-right:5px; border-radius:2px; }
+.pc-days { display:grid; grid-template-columns:repeat(14,minmax(0,1fr)); gap:4px; }
+.pc-day { text-align:center; }
+.pc-day div { display:flex; height:88px; align-items:end; gap:1px; border-bottom:1px solid var(--text-dim); }
+.pc-day i { flex:1; }
+.pc-task { border-top:1px solid var(--border); padding:8px 0; }
+.pc-work summary { cursor:pointer; color:var(--honey); }
+.pc-work :focus-visible { outline:2px solid var(--focus); outline-offset:-2px; }
+@container (max-width: 800px) {
+  .pc-line { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .pc-line strong { grid-column:span 2; }
+  .pc-line small { display:block; }
+  .pc-labels { display:none; }
+  .pc-filters label { margin:0; }
+  .pc-days { gap:2px; }
+  .pc-day small { font-size:10px; }
+}
+
 .providers-work {
   --chart-1: var(--honey);
   --chart-2: var(--ok);
