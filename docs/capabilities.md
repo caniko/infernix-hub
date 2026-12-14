@@ -251,9 +251,12 @@ holding the request for `wait` seconds;
 `POST /v1/notifications` upserts, and `POST /v1/notifications/ack` and
 `POST /v1/notifications/{id}/snooze` are operator-only. `hubctl notifications
 list|ack|snooze` and `hubctl notify --key --severity --title` drive the same
-routes. The MCP tools are `hub_notifications` (Read, snapshot, optional `all`),
-`hub_notify` (Write, source defaults to `agent` server-side) and
-`hub_post_summary` (Write, one row per day keyed `summary:<YYYY-MM-DD>` with
+routes. `hub_notifications` returns open counts and a snapshot of severity,
+title, source, dedupe key and open state. Pass `full: true` for complete rows,
+including bodies and links. `all: true` includes acknowledged, snoozed and
+resolved rows in either view. The write tools are
+`hub_notify` (source defaults to `agent` server-side) and
+`hub_post_summary` (one row per day keyed `summary:<YYYY-MM-DD>` with
 title `Daily summary <day>`); the producer sources `today`, `fleet`, `hub`,
 `secrets` and `monitor` and their key prefixes stay reserved. No MCP tool acknowledges or snoozes.
 The worker's notification loop syncs Today and fleet conditions and summary

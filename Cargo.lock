@@ -1750,11 +1750,11 @@ dependencies = [
 
 [[package]]
 name = "fleetix"
-version = "0.10.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59419c442593072c6f43f31e8c120c67b97085fc74fc7b23daeb3eb80f616d5b"
+checksum = "8722571292bff129c20507dd08544b3ce6de99b37e78c305fe73b6cbcbf24693"
 dependencies = [
- "futures-util",
+ "chrono",
  "indexmap",
  "miette",
  "rmcp",
