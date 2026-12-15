@@ -10678,14 +10678,10 @@ pub(crate) fn is_current_provider_alert_key(source: &str, dedupe_key: &str) -> b
     let Some(id) = source.strip_prefix("providers:") else { return false };
     let mut prefix = String::from(PROVIDER_KEY_PREFIX);
     prefix.extend(id.chars().map(provider_key_char));
-    let provider_end = prefix.len();
-    prefix.push_str(POOL_MARKER);
+    let current =
+        |prefix: &str| dedupe_key.strip_prefix(prefix).is_some_and(|tail| tail.starts_with(POOL_MARKER) || tail.starts_with(":reset:"));
     // A long tail can trigger truncation even if a shorter tail for this ID fits.
-    dedupe_key.starts_with(&prefix)
-        || (provider_end > MAX_PROVIDER_END && {
-            prefix.replace_range(MAX_PROVIDER_END..provider_end, "");
-            dedupe_key.starts_with(&prefix)
-        })
+    current(&prefix) || (prefix.len() > MAX_PROVIDER_END && current(&prefix[..MAX_PROVIDER_END]))
 }
 
 fn provider_health_raises(provider: &ProviderDescriptor, accounts: &[ModelAccount], now: DateTime<Utc>) -> Vec<Raise> {
@@ -10720,14 +10716,6 @@ fn provider_health_raises(provider: &ProviderDescriptor, accounts: &[ModelAccoun
         subject_id: Some(provider.id.clone()),
         url: None,
     }]
-}
-
-fn quota_alert_eligible(window: &QuotaWindow, now: DateTime<Utc>) -> bool {
-    window.unit == QuotaUnit::Percent
-        && window.observation_state == QuotaObservationState::Measured
-        && !window.stale
-        && window.observed_at.is_some_and(|observed| now - observed < Duration::hours(1))
-        && window.resets_at.is_none_or(|reset| reset > now)
 }
 
 fn antigravity_bucket(provider_id: &str, window: &QuotaWindow) -> Option<&'static str> {
@@ -10812,7 +10800,7 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
     if !settings.notify_limit_hit {
         return Vec::new();
     }
-    let mut by_entitlement = BTreeMap::<(bool, &str), BTreeMap<(String, String), (DateTime<Utc>, f64, &QuotaWindow, f64)>>::new();
+    let mut by_entitlement = BTreeMap::<(bool, &str), BTreeMap<(String, String), (DateTime<Utc>, f64, &QuotaWindow, &ModelAccount)>>::new();
     for account in accounts.iter().filter(|account| account.enabled) {
         let entitlement = account
             .credential_fingerprint
@@ -10821,7 +10809,6 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
             .filter(|fp| !fp.is_empty())
             .map(|fp| (true, fp))
             .unwrap_or((false, account.id.as_str()));
-        let capacity = quota_capacity(account);
         let selected = by_entitlement.entry(entitlement).or_default();
         for window in account.windows.iter().filter(|window| quota_alert_eligible(window, now)) {
             let (Some(observed), Some(raw_rem)) = (window.observed_at, raw_window_remaining(window)) else {
@@ -10830,24 +10817,49 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
             let pool_key = quota_alert_pool_key(provider_id, window);
             selected
                 .entry(pool_key)
-                .and_modify(|(prev_obs, prev_rem, prev_win, prev_cap)| {
+                .and_modify(|(prev_obs, prev_rem, prev_win, prev_account)| {
                     if observed > *prev_obs || (observed == *prev_obs && raw_rem < *prev_rem) {
                         *prev_obs = observed;
                         *prev_rem = raw_rem;
                         *prev_win = window;
-                        *prev_cap = capacity;
+                        *prev_account = account;
                     }
                 })
-                .or_insert((observed, raw_rem, window, capacity));
+                .or_insert((observed, raw_rem, window, account));
         }
     }
     let mut pools = BTreeMap::<_, (usize, f64, f64)>::new();
+    let mut resets = Vec::new();
     for selected in by_entitlement.into_values() {
         let windows: Vec<&QuotaWindow> = selected.values().map(|(_, _, window, _)| *window).collect();
-        for (pool_key, (_, _, window, capacity)) in selected {
+        // A healthy backup cannot replenish another login's weekly allowance.
+        // Use the same winning observation as the pool, once per entitlement.
+        if let Some((account, left, advice)) = selected
+            .values()
+            .find_map(|(_, left, window, account)| weekly_reset_advice(account, window, now).map(|advice| (*account, *left, advice)))
+        {
+            let name = if account.display_name.contains('@') {
+                mask_email(&account.display_name)
+            } else {
+                sanitize_provider_error(&account.display_name)
+            };
+            let digest = hash::sha256_hex(account.id.as_bytes());
+            resets.push(Raise {
+                source: format!("providers:{provider_id}"),
+                dedupe_key: provider_notification_key(provider_id, &format!("reset:{}", &digest[..16])),
+                severity: Severity::Warning,
+                title: format!("{name}: {advice}"),
+                body: format!("{left:.1}% of weekly quota left. A reset credit is available for this account."),
+                subject_type: Some("model_provider".into()),
+                subject_id: Some(provider_id.into()),
+                url: None,
+            });
+        }
+        for (pool_key, (_, _, window, account)) in selected {
             let Some(remaining) = effective_alert_remaining(provider_id, window, &windows, now) else {
                 continue;
             };
+            let capacity = quota_capacity(account);
             let (included, total_capacity, weighted) = pools.entry(pool_key).or_default();
             *included += 1;
             *total_capacity += capacity;
@@ -10881,6 +10893,7 @@ fn quota_raises(provider_id: &str, settings: &ProviderPanelSettings, accounts: &
                 url: None,
             })
         })
+        .chain(resets)
         .collect()
 }
 
@@ -11697,6 +11710,64 @@ mod tests {
         assert_eq!(raises(&accounts, now).len(), 1);
         accounts[0].enabled = false;
         assert!(raises(&accounts, now).is_empty());
+    }
+
+    #[test]
+    fn quota_alert_recommends_a_weekly_reset_even_with_a_healthy_backup() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let weekly = |used| QuotaWindow {
+            kind: QuotaWindowKind::Weekly,
+            window_duration_mins: Some(10080),
+            observed_at: Some(now),
+            resets_at: Some(now + Duration::days(6)),
+            ..sample_window("primary_window", Some(used), QuotaObservationState::Measured)
+        };
+        let mut primary = acct("private-id", true, None, Some("same-login"), weekly(99.0));
+        primary.display_name = "Pro login".into();
+        primary.lane = Some("codex".into());
+        primary.reset_grant = Some(ResetGrant {
+            grant_id: "private-grant".into(),
+            available_count: 1,
+            applicable: false,
+            checked_at: now,
+            expires_at: Some(now + Duration::days(10)),
+            scope: Some("general".into()),
+            cleared_windows: vec![],
+            weekly_credit_back: false,
+            unavailable_reason: None,
+        });
+        let backup = acct("backup", true, None, None, weekly(41.0));
+        let alerts =
+            |primary: &ModelAccount| quota_raises("openai", &ProviderPanelSettings::default(), &[primary.clone(), backup.clone()], now);
+        let initial = alerts(&primary);
+        let [advice] = initial.as_slice() else { panic!("expected only the account recommendation") };
+        assert!(advice.title.contains("Pro login: Use a reset credit when"));
+        assert!(advice.body.contains("1.0%"));
+        assert!(is_current_provider_alert_key(&advice.source, &advice.dedupe_key));
+        assert!(!advice.dedupe_key.contains("private"));
+        let muted = ProviderPanelSettings { notify_limit_hit: false, ..Default::default() };
+        assert!(quota_raises("openai", &muted, std::slice::from_ref(&primary), now).is_empty());
+
+        let mut newer = primary.clone();
+        newer.windows[0] = weekly(0.0);
+        primary.windows[0].observed_at = Some(now - Duration::minutes(1));
+        assert!(quota_raises("openai", &Default::default(), &[primary.clone(), newer, backup.clone()], now).is_empty());
+        primary.windows[0] = weekly(100.0);
+        primary.reset_grant.as_mut().unwrap().applicable = true;
+        let hit = alerts(&primary);
+        assert_eq!(hit[0].dedupe_key, advice.dedupe_key);
+        assert!(hit[0].title.contains("Use a reset credit to restore weekly quota"));
+        let grant = primary.reset_grant.take().unwrap();
+        for invalid in [
+            ResetGrant { available_count: 0, ..grant.clone() },
+            ResetGrant { expires_at: Some(now), ..grant.clone() },
+            ResetGrant { checked_at: now - Duration::hours(1), ..grant.clone() },
+            ResetGrant { cleared_windows: vec!["five_hour".into()], ..grant.clone() },
+            ResetGrant { unavailable_reason: Some("paused".into()), ..grant },
+        ] {
+            primary.reset_grant = Some(invalid);
+            assert!(alerts(&primary).is_empty());
+        }
     }
 
     #[test]
