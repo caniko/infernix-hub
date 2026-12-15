@@ -14,6 +14,7 @@ use contracts::{
         QuotaStatus, QuotaUnit, QuotaWindow, QuotaWindowKind, ResetCadence,
     },
 };
+use integrations::providers::opencode::codex_plan_percent;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -68,6 +69,8 @@ struct Metadata {
     account_id: String,
     email: Option<String>,
     plan_type: Option<String>,
+    allowed: Option<bool>,
+    limit_reached: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -302,7 +305,11 @@ fn normalize_raw_report(report: RawReport<'_>) -> Option<SanitizedReport> {
         fetched_at,
         source_id: hex::encode(&digest.finalize()[..8]),
         plan_type: recognized_plan(report.metadata.plan_type.as_deref()),
-        limits: report.limits.into_iter().filter_map(|raw| raw_chat_limit(serde_json::from_str(raw.get()).ok()?)).collect(),
+        limits: report
+            .limits
+            .into_iter()
+            .filter_map(|raw| raw_chat_limit(serde_json::from_str(raw.get()).ok()?, &report.metadata))
+            .collect(),
     })
 }
 
@@ -347,7 +354,7 @@ fn model_account(source_id: String, plan: Option<String>, at: DateTime<Utc>, hos
     }
 }
 
-fn raw_chat_limit(limit: Limit) -> Option<ChatLimit> {
+fn raw_chat_limit(limit: Limit, metadata: &Metadata) -> Option<ChatLimit> {
     // OMP uses two-part IDs for chat plan slots and three-part IDs for
     // separately metered features (including features with shared=true).
     if !matches!(limit.id.as_str(), "openai-codex:primary" | "openai-codex:secondary")
@@ -358,20 +365,19 @@ fn raw_chat_limit(limit: Limit) -> Option<ChatLimit> {
         return None;
     }
     let duration_mins = (limit.window.duration_ms / 60_000.0).round() as u32;
+    let (used_percent, remaining_percent) = if limit.status.as_deref() == Some("exhausted") {
+        (limit.amount.used, limit.amount.remaining)
+    } else {
+        codex_plan_percent(limit.amount.used, limit.amount.remaining, metadata.allowed, metadata.limit_reached)
+    };
     let status = match limit.status.as_deref() {
         Some("warning") => QuotaStatus::Warning,
         Some("exhausted") => QuotaStatus::Rejected,
-        _ if limit.amount.remaining <= 0.0 => QuotaStatus::Rejected,
+        _ if remaining_percent <= 0.0 => QuotaStatus::Rejected,
         Some("ok") => QuotaStatus::Allowed,
         _ => QuotaStatus::Unknown,
     };
-    Some(ChatLimit {
-        duration_mins,
-        resets_at: limit.window.resets_at,
-        used_percent: limit.amount.used,
-        remaining_percent: limit.amount.remaining,
-        status,
-    })
+    Some(ChatLimit { duration_mins, resets_at: limit.window.resets_at, used_percent, remaining_percent, status })
 }
 
 fn window_kind(mins: u32) -> Option<(&'static str, QuotaWindowKind)> {
@@ -487,6 +493,21 @@ mod tests {
             assert_eq!((session_win.used_percent, session_win.remaining_percent), (Some(0.0), Some(100.0)));
             assert_eq!(weekly_win.observed_at.unwrap().timestamp_millis(), AT);
             assert_eq!(weekly_win.resets_at.unwrap().timestamp_millis(), AT + 604_800_000);
+        }
+    }
+
+    #[test]
+    fn rounded_codex_usage_preserves_the_last_percent_through_sanitization() {
+        let mut row = report("member", AT, vec![window("primary", 604_800_000, 0.0)]);
+        row["limits"][0]["status"] = json!("warning");
+        row["metadata"]["allowed"] = json!(true);
+        for (reached, expected) in [(false, 1.0), (true, 0.0)] {
+            row["metadata"]["limitReached"] = json!(reached);
+            let sanitized = sanitize_bytes(&raw_snapshot(vec![row.clone()])).unwrap();
+            let batches = batches(&serde_json::to_vec(&sanitized).unwrap());
+            let weekly = &batches[0].quota_samples[0].window;
+            assert_eq!(weekly.remaining_percent, Some(expected));
+            assert_eq!(weekly.used_percent, Some(100.0 - expected));
         }
     }
 

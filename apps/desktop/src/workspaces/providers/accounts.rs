@@ -432,6 +432,9 @@ fn AccountInspector(provider: ProviderSummary, account: ModelAccount, mask: bool
                             command: ProviderCommand::Quota(QuotaCommand::RefreshGrants { account_id: Some(account.id.clone()) }) }
                     }
                     if let Some(grant) = &account.reset_grant {
+                        if !retained_unrouted && let Some(advice) = account.windows.iter().find_map(|w| weekly_reset_advice(&account, w, now)) {
+                            p { class: "quota-risk", "{advice}" }
+                        }
                         details {
                             summary { "{grant.available_count} available" }
                             p {
@@ -1092,6 +1095,30 @@ mod tests {
 
     use super::*;
     use crate::workspaces::providers::dashboard::tests::test_panel;
+
+    #[test]
+    fn accounts_show_last_percent_and_reset_advice_without_a_claim_capability() {
+        fn app() -> Element {
+            test_panel();
+            let now = Utc::now();
+            let mut provider = super::super::dashboard::tests::fixture();
+            provider.accounts =
+                vec![serde_json::from_value(serde_json::json!({
+                "id": "pro", "provider_id": "openai", "lane": "codex", "source_account_id": "pro", "display_name": "Pro",
+                "windows": [{
+                    "window_key": "primary_window", "label": "Weekly", "kind": "weekly", "observation_state": "measured",
+                    "remaining_percent": 1.0, "observed_at": now, "resets_at": now + TimeDelta::days(6)
+                }],
+                "reset_grant": {"grant_id": "saved", "available_count": 1, "applicable": false, "scope": "general", "checked_at": now}
+            })).unwrap()];
+            rsx! { Accounts { providers: vec![provider] } }
+        }
+        let rendered = format!("{:?}", VirtualDom::new(app).rebuild_to_vec());
+        for text in ["1% left", "1.0% left", "Use a reset credit when the weekly limit is reached."] {
+            assert!(rendered.contains(text), "missing {text}");
+        }
+        assert!(!rendered.contains("Claim Reset Credit"));
+    }
 
     #[test]
     fn account_sort_updates_when_saved_settings_arrive_after_mount() {

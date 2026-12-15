@@ -2,6 +2,13 @@ use super::*;
 use async_trait::async_trait;
 use domain::ports::{ModelProvider, ProviderFacets};
 
+/// Codex rounds usage to whole points. Keep the last nonempty bucket while
+/// the plan explicitly permits requests and says its limit hasn't been hit.
+/// `allowed` alone can also mean paid overage on an exhausted plan.
+pub fn codex_plan_percent(used: f64, remaining: f64, allowed: Option<bool>, limit_reached: Option<bool>) -> (f64, f64) {
+    if used == 100.0 && remaining == 0.0 && allowed == Some(true) && limit_reached == Some(false) { (99.0, 1.0) } else { (used, remaining) }
+}
+
 pub fn parse_chatgpt_wham_usage(body: &Value, observed_at: DateTime<Utc>) -> (Option<String>, Vec<QuotaWindow>, Option<ResetGrant>) {
     let limits = &body["rate_limit"];
     let mut readings = ["primary_window", "secondary_window"].into_iter().filter_map(|key| limits[key]["used_percent"].as_f64());
@@ -14,6 +21,14 @@ pub fn parse_chatgpt_wham_usage(body: &Value, observed_at: DateTime<Utc>) -> (Op
         let Some(raw) = limits.get(key).filter(|w| w.is_object()) else { continue };
         let used = raw["used_percent"].as_f64().map(|p| (if fractional { p * 100.0 } else { p }).clamp(0.0, 100.0));
         let mut window = percent_window(key, label, used, observed_at);
+        if let (Some(used), Some(remaining)) = (window.used_percent, window.remaining_percent) {
+            let (spent, left) = codex_plan_percent(used, remaining, limits["allowed"].as_bool(), limits["limit_reached"].as_bool());
+            if spent != used {
+                window.used_percent = Some(spent);
+                window.remaining_percent = Some(left);
+                window.status = QuotaStatus::Warning;
+            }
+        }
         window.kind = kind;
         window.resets_at = seconds_or_iso(&raw["reset_at"]);
         window.window_duration_mins = uint(&raw["limit_window_seconds"]).filter(|seconds| *seconds >= 60).map(|seconds| seconds / 60);
