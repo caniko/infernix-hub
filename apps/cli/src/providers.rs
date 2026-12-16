@@ -5,6 +5,7 @@ use clap::{Subcommand, ValueEnum};
 use contracts::{client::HubClient, providers::*};
 use uuid::Uuid;
 
+pub(super) mod codex_reset;
 mod collect;
 mod omp;
 mod transfer;
@@ -64,6 +65,11 @@ pub(super) enum Command {
         command: AccountAction,
     },
     Collect(collect::Options),
+    /// Arm one saved reset for a confirmed weekly Codex denial on the local proxy.
+    CodexReset {
+        #[command(subcommand)]
+        command: codex_reset::Action,
+    },
     /// Upload a raw or sanitized OpenAI Codex quota snapshot produced by OMP.
     IngestOmp(omp::Options),
     /// Convert raw OMP usage JSON to a private quota snapshot without contacting Hub.
@@ -502,7 +508,7 @@ pub(super) async fn run(client: &HubClient, cmd: Command) -> Result<()> {
         }
         Command::Collect(options) => collect::run(client, options).await?,
         Command::IngestOmp(options) => omp::run(client, options).await?,
-        Command::SanitizeOmp { .. } => unreachable!("offline command is handled before Hub client construction"),
+        Command::SanitizeOmp { .. } | Command::CodexReset { .. } => unreachable!("local command is handled before Hub client construction"),
         Command::TransferExport { path } => transfer::export(client, &path).await?,
         Command::TransferImport { path } => transfer::import(client, &path).await?,
     }

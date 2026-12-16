@@ -43,7 +43,11 @@
     postBuild = ''
       wrapProgram "$out/bin/hubctl" \
         --set-default HUB_URL ${lib.escapeShellArg cfg.url} \
-        --set-default HUB_TOKEN_FILE ${lib.escapeShellArg cfg.tokenFile}
+        --set-default HUB_TOKEN_FILE ${lib.escapeShellArg cfg.tokenFile} \
+        ${lib.optionalString localProxy ''
+        --set-default HUB_PROXY_URL ${lib.escapeShellArg "http://${proxyCfg.bind}"} \
+        --set-default HUB_PROXY_MANAGEMENT_KEY_FILE ${lib.escapeShellArg "${proxyCfg.stateDir}/management-key"}
+      ''}
     '';
   };
   desktop = wrap "fleetix-hub-desktop" packages.fleetix-hub-desktop (
@@ -678,6 +682,19 @@ in {
           };
         }
         (lib.mkIf (proxyCfg.enable && hasProxy) {
+          fleetix-hub-codex-reset = {
+            Unit = {
+              Description = "Check an explicitly armed one-shot Codex reset";
+              After = ["fleetix-agent-proxy.service"];
+              ConditionPathExists = "%S/fleetix-hub/codex-reset/once.json";
+            };
+            Service = {
+              Type = "oneshot";
+              ExecStart = "${hubctl}/bin/hubctl providers codex-reset check";
+              UMask = "0077";
+              TimeoutStartSec = "2min";
+            };
+          };
           fleetix-agent-proxy = {
             Unit = {
               Description = "Fleetix Spillway-compatible multi-account AI agent proxy";
@@ -763,6 +780,14 @@ in {
           };
         })
       ];
+      systemd.user.timers.fleetix-hub-codex-reset = lib.mkIf localProxy {
+        Unit.Description = "Watch for OpenAI weekly Codex quota exhaustion";
+        Timer = {
+          OnCalendar = "*-*-* *:00/2:00";
+          AccuracySec = "10s";
+        };
+        Install.WantedBy = ["timers.target"];
+      };
       systemd.user.timers.fleetix-hub-collector = lib.mkIf (collectorCfg.enable && hasProxy) {
         Unit.Description = "Periodic AI provider usage collection for Fleetix Hub";
         Timer = {

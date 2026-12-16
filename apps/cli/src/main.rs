@@ -322,6 +322,9 @@ async fn main() -> Result<()> {
     if let Cmd::Providers { cmd: providers::Command::SanitizeOmp { input } } = cli.cmd {
         return providers::sanitize_omp(&input);
     }
+    if let Cmd::Providers { cmd: providers::Command::CodexReset { command } } = cli.cmd {
+        return providers::codex_reset::run(command).await;
+    }
     let token = resolve_token(cli.token.as_deref(), cli.token_file.as_deref(), |name| std::env::var_os(name))?;
     let c = HubClient::new(&cli.url, &token);
     match cli.cmd {
