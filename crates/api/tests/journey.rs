@@ -952,10 +952,13 @@ impl H {
     }
 
     async fn brief_with(&self, news: Option<Uuid>, producer: Producer) -> ContentItem {
-        let p = self.persona().await;
+        self.brief_for(self.persona().await.id, news, producer).await
+    }
+
+    async fn brief_for(&self, persona_id: Uuid, news: Option<Uuid>, producer: Producer) -> ContentItem {
         self.op
             .create_brief(&CreateBriefIn {
-                persona_id: p.id,
+                persona_id,
                 news_item_id: news,
                 title: "Kiln story".into(),
                 brief: Brief {
@@ -1378,6 +1381,49 @@ async fn intent_date_bounds_include_near_term_intents_beyond_the_default_limit()
 
     let reversed = PublicationIntentsQuery { start_date: Some(next), end_date: Some(near) };
     assert!(matches!(h.op.intents_with_query(&reversed).await.unwrap_err(), ClientError::Api { status: 400, .. }));
+}
+
+#[tokio::test]
+async fn account_owner_scopes_personas_briefs_and_approvals() {
+    let Some(h) = harness().await else { return };
+    let default_persona = h.persona().await;
+    let mut seed: bootstrap::Seed = serde_json::from_value(json!({
+        "personas": [{"company_id":"sorrel","name":default_persona.name,"voice":"Technical"}],
+        "accounts": [{"company_id":"sorrel","id":"reviewed","platform":"mastodon","handle":"sorrel","transport":"fixture",
+            "persona":default_persona.name,"capabilities":{"publish":true,"comments":false,"mentions":false,
+            "replies":false,"dms":false,"analytics":false}}]
+    }))
+    .unwrap();
+    for _ in 0..2 {
+        bootstrap::apply_seed(&h.hub, &seed, "fixture-company").await.unwrap();
+    }
+    let account = h.op.accounts().await.unwrap().into_iter().find(|a| a.id == "reviewed").unwrap();
+    assert_eq!(account.company_id, "sorrel");
+    let persona = account.persona_id.unwrap();
+    assert_ne!(persona, default_persona.id);
+    let item = h.brief_for(persona, None, Producer::Delegated).await;
+    let release = h.freeze(item.id, &["reviewed"], "Reviewed").await;
+    assert_eq!(release.actions[0].company_id, "sorrel");
+    let mixed = FreezeReleaseIn {
+        account_ids: vec!["reviewed".into(), "fixture-mastodon".into()],
+        timing: release.actions[0].timing.clone(),
+        platform_settings: json!({}),
+        text: "Mixed".into(),
+        reply_to: None,
+    };
+    assert_eq!(code(h.op.freeze_release(item.id, &mixed).await.unwrap_err()), "account_owner_mismatch");
+    h.op.request_review(release.id).await.unwrap();
+    for key in [format!("issue:content:{}", item.id), format!("approval:{}", release.id)] {
+        let payload: serde_json::Value =
+            domain::sqlx::query_scalar("select payload from outbox where idempotency_key=$1").bind(key).fetch_one(&h.hub.db).await.unwrap();
+        assert_eq!(payload["company_id"], "sorrel");
+    }
+    seed.accounts[0].company_id = None;
+    seed.accounts[0].handle = "changed".into();
+    assert!(bootstrap::apply_seed(&h.hub, &seed, "fixture-company").await.unwrap_err().to_string().contains("another company"));
+    assert_eq!(h.op.accounts().await.unwrap().into_iter().find(|a| a.id == "reviewed").unwrap(), account);
+    seed.accounts[0].company_id = Some("unrelated".into());
+    assert!(bootstrap::apply_seed(&h.hub, &seed, "fixture-company").await.unwrap_err().to_string().contains("exactly one persona"));
 }
 
 #[tokio::test]

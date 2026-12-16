@@ -651,6 +651,7 @@ pub struct SeedEngine {
 
 #[derive(Debug, Deserialize)]
 pub struct SeedPersona {
+    pub company_id: Option<String>,
     pub name: String,
     pub voice: String,
     #[serde(default)]
@@ -663,6 +664,7 @@ pub struct SeedPersona {
 
 #[derive(Debug, Deserialize)]
 pub struct SeedAccount {
+    pub company_id: Option<String>,
     pub id: String,
     pub platform: String,
     pub handle: String,
@@ -698,9 +700,14 @@ pub async fn apply_seed(hub: &Hub, seed: &Seed, company_id: &str) -> anyhow::Res
         domain::production::register_engine(hub, &e.id, &e.base_url, e.capabilities.clone()).await?;
     }
     for p in &seed.personas {
-        let exists: Option<uuid::Uuid> =
-            domain::sqlx::query_scalar("select id from personas where name = $1").bind(&p.name).fetch_optional(&hub.db).await?;
-        if exists.is_some() {
+        let company_id = p.company_id.as_deref().unwrap_or(company_id);
+        anyhow::ensure!(!company_id.trim().is_empty(), "empty company for persona {}", p.name);
+        let exists: bool = domain::sqlx::query_scalar("select exists(select 1 from personas where company_id = $1 and name = $2)")
+            .bind(company_id)
+            .bind(&p.name)
+            .fetch_one(&hub.db)
+            .await?;
+        if exists {
             continue;
         }
         let id = uuid::Uuid::new_v4();
@@ -722,8 +729,21 @@ pub async fn apply_seed(hub: &Hub, seed: &Seed, company_id: &str) -> anyhow::Res
         .await?;
     }
     for a in &seed.accounts {
+        let company_id = a.company_id.as_deref().unwrap_or(company_id);
+        anyhow::ensure!(!company_id.trim().is_empty(), "empty company for account {}", a.id);
         let persona_id = match &a.persona {
-            Some(n) => domain::sqlx::query_scalar("select id from personas where name = $1").bind(n).fetch_optional(&hub.db).await?,
+            Some(n) => {
+                let ids: Vec<uuid::Uuid> =
+                    domain::sqlx::query_scalar("select id from personas where company_id = $1 and name = $2 limit 2")
+                        .bind(company_id)
+                        .bind(n)
+                        .fetch_all(&hub.db)
+                        .await?;
+                let [id] = ids.as_slice() else {
+                    anyhow::bail!("account {} requires exactly one persona {n:?} in company {company_id}", a.id);
+                };
+                Some(*id)
+            }
             None => None,
         };
         domain::system::upsert_account(

@@ -795,6 +795,11 @@ in {
     personas = mkOption {
       type = types.listOf (types.submodule {
         options = {
+          company_id = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            description = "Owner of this persona. Defaults to the Hub company.";
+          };
           name = mkOption {type = types.str;};
           voice = mkOption {type = types.str;};
           rules = mkOption {
@@ -818,6 +823,11 @@ in {
     accounts = mkOption {
       type = types.listOf (types.submodule {
         options = {
+          company_id = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            description = "Owner of this account and its persona. Defaults to the Hub company.";
+          };
           id = mkOption {type = types.str;};
           platform = mkOption {type = types.str;};
           handle = mkOption {type = types.str;};
