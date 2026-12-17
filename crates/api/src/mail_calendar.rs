@@ -77,13 +77,21 @@ struct BiConfig {
     enable: bool,
     interval_seconds: u64,
     max_batch_per_tick: u32,
+    max_age_days: Option<u32>,
     skip_junk: bool,
     llm: LlmConfig,
 }
 
 impl Default for BiConfig {
     fn default() -> Self {
-        Self { enable: false, interval_seconds: 120, max_batch_per_tick: 10, skip_junk: true, llm: LlmConfig::default() }
+        Self {
+            enable: false,
+            interval_seconds: 300,
+            max_batch_per_tick: 10,
+            max_age_days: Some(30),
+            skip_junk: true,
+            llm: LlmConfig::default(),
+        }
     }
 }
 
@@ -213,6 +221,7 @@ impl Runtime {
             !mail.bi.enable || !mail.bi.llm.enable || !mail.bi.llm.model.trim().is_empty(),
             "a local BI model is required when enabled"
         );
+        anyhow::ensure!(mail.bi.max_age_days != Some(0), "mail BI max_age_days must be at least 1");
         let client =
             reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(45)).build()?;
         Ok(Self { mail, calendar, client, credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY").map(Into::into) })
@@ -295,11 +304,12 @@ impl Runtime {
             let count = owners.len();
             owners.rotate_left(first as usize % count);
         }
+        let received_after = self.mail.bi.max_age_days.map(|days| Utc::now() - chrono::TimeDelta::days(i64::from(days.clamp(1, 3650))));
         for owner in owners {
             if remaining == 0 {
                 break;
             }
-            for message in hub.list_unenriched_mail(&actor, &owner, remaining, self.mail.bi.skip_junk).await? {
+            for message in hub.list_unenriched_mail(&actor, &owner, remaining, self.mail.bi.skip_junk, received_after).await? {
                 remaining -= 1;
                 let snippet: String = message.body_text.chars().take(4000).collect();
                 let input = json!({"subject": message.message.subject, "from": message.message.from_addr, "snippet": snippet});
@@ -618,6 +628,7 @@ async fn analyze_mail(client: &reqwest::Client, llm: &LlmConfig, input: &str) ->
             {"role": "user", "content": &input[..input.char_indices().nth(4000).map_or(input.len(), |(end, _)| end)]}
         ],
         "response_format": {"type": "json_object"},
+        "chat_template_kwargs": {"enable_thinking": false},
         "max_tokens": 1024,
         "temperature": 0
     });
@@ -1047,6 +1058,7 @@ mod tests {
                     let outage = handler_outage.clone();
                     let sent = sent.clone();
                     async move {
+                        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
                         let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
                         let subject = input["subject"].as_str().unwrap();
                         sent.send(subject.to_owned()).unwrap();
@@ -1087,7 +1099,10 @@ mod tests {
         };
         hub.ingest_mail_messages(
             &actor,
-            &MailIngestRequest { account_id: account.id, messages: vec![mail("bad", -1), mail("older", -2), mail("oldest", -3)] },
+            &MailIngestRequest {
+                account_id: account.id,
+                messages: vec![mail("bad", -1), mail("older", -2), mail("oldest", -3), mail("too old", -31 * 86_400)],
+            },
         )
         .await
         .unwrap();
@@ -1110,11 +1125,14 @@ mod tests {
                 ("bad".into(), "heuristic".into(), 1, true, Some("local BI model returned an invalid response".into())),
                 ("older".into(), "local_llm".into(), 0, false, None),
                 ("oldest".into(), "heuristic".into(), 0, false, None),
+                ("too old".into(), "heuristic".into(), 0, false, None),
             ]
         );
         runtime.enrich_mail(hub).await.unwrap();
         assert_eq!(received.try_recv().unwrap(), "oldest");
         assert!(received.try_recv().is_err());
+        runtime.enrich_mail(hub).await.unwrap();
+        assert!(received.try_recv().is_err(), "messages older than max_age_days must not be sent to the LLM");
         hub.ingest_mail_messages(
             &actor,
             &MailIngestRequest { account_id: account.id, messages: vec![mail("invalid request", 2), mail("recipient", 1)] },
@@ -1160,5 +1178,57 @@ mod tests {
         hub.db.close().await;
         sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
         tokio::fs::remove_dir_all(&settings.asset_dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn analyze_mail_disables_thinking_and_bi_config_bounds_history() {
+        let defaults: MailRuntimeConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(defaults.bi.interval_seconds, 300);
+        assert_eq!(defaults.bi.max_age_days, Some(30));
+
+        let unlimited: MailRuntimeConfig = serde_json::from_value(json!({"bi": {"max_age_days": null}})).unwrap();
+        assert_eq!(unlimited.bi.max_age_days, None);
+
+        let invalid: MailRuntimeConfig = serde_json::from_value(json!({"bi": {"max_age_days": 0}})).unwrap();
+        assert!(Runtime::new(invalid, CalendarRuntimeConfig::default()).is_err());
+
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let sent = sent.clone();
+                    async move {
+                        sent.send(body).unwrap();
+                        let content = json!({
+                            "classification": "business",
+                            "priority": "normal",
+                            "is_junk": false,
+                            "summary": "ok",
+                            "action_items": [],
+                            "topics": [],
+                            "vendor": null
+                        })
+                        .to_string();
+                        Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let llm = LlmConfig { enable: true, base_url: format!("http://{address}"), model: "test".into() };
+        let Ok(analysis) = analyze_mail(&client, &llm, "{\"subject\":\"hello\"}").await else {
+            panic!("expected successful mail analysis");
+        };
+        assert_eq!(analysis.classification, "business");
+        let request = received.try_recv().unwrap();
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+        server.abort();
+        let _ = server.await;
     }
 }

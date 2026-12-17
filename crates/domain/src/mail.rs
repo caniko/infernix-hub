@@ -490,19 +490,28 @@ impl Hub {
         Ok(detail)
     }
 
-    pub async fn list_unenriched_mail(&self, actor: &Actor, owner: &str, limit: u32, skip_junk: bool) -> DResult<Vec<MailMessageDetail>> {
+    pub async fn list_unenriched_mail(
+        &self,
+        actor: &Actor,
+        owner: &str,
+        limit: u32,
+        skip_junk: bool,
+        received_after: Option<DateTime<Utc>>,
+    ) -> DResult<Vec<MailMessageDetail>> {
         let owner = Self::sync_owner(actor, owner)?;
         decode(
             sqlx::query_scalar(&format!(
                 "select to_jsonb(t) from (select {MESSAGE_SUMMARY},{MESSAGE_DETAIL} {MESSAGE_SCOPE}
              and (not $4 or not coalesce(n.user_override_junk,n.is_junk)) and n.analyzer_kind='heuristic'
              and (m.enrichment_next_retry_at is null or m.enrichment_next_retry_at<=now())
+             and ($5::timestamptz is null or m.received_at>=$5)
              order by m.received_at desc,m.id limit $2) t",
             ))
             .bind(owner)
             .bind(i64::from(limit.clamp(1, 100)))
             .bind(false)
             .bind(skip_junk)
+            .bind(received_after)
             .fetch_all(&self.db)
             .await?,
         )

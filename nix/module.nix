@@ -332,6 +332,7 @@
       inherit (mail.bi) enable;
       interval_seconds = mail.bi.llm.intervalSeconds;
       max_batch_per_tick = mail.bi.llm.maxBatchPerTick;
+      max_age_days = mail.bi.llm.maxAgeDays;
       skip_junk = mail.bi.llm.skipJunk;
       llm = {
         inherit (mail.bi.llm) enable model;
@@ -478,7 +479,12 @@ in {
             description = "Model to use when LLM enrichment is enabled.";
           };
           maxBatchPerTick = positive 10 "Maximum messages enriched per pass (the daemon caps this at 100).";
-          intervalSeconds = positive 120 "Seconds between enrichment passes.";
+          intervalSeconds = positive 300 "Seconds between enrichment passes.";
+          maxAgeDays = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = 30;
+            description = "Skip local LLM enrichment for messages older than this many days; null enriches all history.";
+          };
           skipJunk = mkOption {
             type = types.bool;
             default = true;

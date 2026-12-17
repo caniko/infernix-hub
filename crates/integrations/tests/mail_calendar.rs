@@ -88,6 +88,59 @@ fn llm_json_is_strict_but_accepts_fences() {
     assert!(local_llm_bi::parse_response("{\"classification\":\"invoice\"}").is_err());
 }
 
+#[tokio::test]
+async fn local_llm_bi_disables_thinking_in_chat_completions() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+
+    let (sent, mut received) = mpsc::unbounded_channel::<Value>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    let is_digest = body["messages"][0]["content"].as_str().unwrap_or("").contains("digest facts");
+                    sent.send(body).unwrap();
+                    let content = if is_digest {
+                        json!({"summary": "All caught up"}).to_string()
+                    } else {
+                        json!({
+                            "classification": "invoice",
+                            "is_junk": false,
+                            "priority": "normal",
+                            "summary": "Monthly bill",
+                            "action_items": [],
+                            "topics": ["billing"],
+                            "vendor": "Acme"
+                        })
+                        .to_string()
+                    };
+                    Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base_url = format!("http://{addr}");
+    let analysis = local_llm_bi::analyze(&client, &base_url, "test-model", "{\"subject\":\"Invoice\"}").await.unwrap();
+    assert_eq!(analysis.classification, "invoice");
+    let req = received.try_recv().unwrap();
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+    let summary = local_llm_bi::digest(&client, &base_url, "test-model", "2 invoices").await.unwrap();
+    assert_eq!(summary, "All caught up");
+    let req = received.try_recv().unwrap();
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+    server.abort();
+    let _ = server.await;
+}
+
 type ImapFixtureSocket = BufReader<TcpStream>;
 
 async fn expect_imap_command(socket: &mut ImapFixtureSocket, expected: &str) {

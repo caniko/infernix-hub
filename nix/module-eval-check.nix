@@ -78,6 +78,16 @@
             expiryKind = "provider";
           }
         ];
+        mail = {
+          enable = true;
+          bi = {
+            enable = true;
+            llm = {
+              enable = true;
+              model = "gemma-4-12b-heretic";
+            };
+          };
+        };
       };
     })
   ];
@@ -314,6 +324,7 @@ in {
         "interval_secs": 300, "stale_after_secs": 2700, "min_status": "warn"
       }' ${liveHub.environment.HUB_FEEDS_CONFIG}
       ! grep -q agenix ${liveHub.environment.HUB_FEEDS_CONFIG}
+      jq -e '.bi.interval_seconds == 300 and .bi.max_age_days == 30' ${liveHub.environment.HUB_MAIL_CONFIG}
       manifest=$(sed -n 's/.*--manifest //p' ${liveCheck.serviceConfig.ExecStart})
       test -f "$manifest"
       grep -F '"migrate","--check"' "$manifest"
