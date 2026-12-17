@@ -314,7 +314,7 @@
     && !lib.hasInfix "/private-" url;
   loopbackHttpUrl = url:
     nonSecretHttpUrl url
-    && builtins.match ''https?://(127\.[0-9.]+|localhost|\[::1\])(:[0-9]+)?(/.*)?'' url != null;
+    && builtins.match ''https?://(127\.[0-9.]+|localhost|\[::1])(:[0-9]+)?(/.*)?'' url != null;
   mail = cfg.mail;
   calendar = cfg.calendar;
   mailConfig = {

@@ -323,30 +323,37 @@ impl Runtime {
                 }
             });
         }
-        if self.llm().is_some() || self.local_llm().is_some() {
-            let runtime = self.clone();
-            tokio::spawn(async move {
-                let mut backoff = ProviderBackoff::default();
-                let normal = Duration::from_secs(runtime.mail.bi.interval_seconds.clamp(1, 86400));
-                loop {
-                    let delay = match runtime.enrich_mail(&hub).await {
-                        Ok(()) => {
-                            backoff = ProviderBackoff::default();
-                            normal
-                        }
-                        Err(MailBiPassFailure::Provider { message, retry_after }) => {
-                            let delay = backoff.failed(normal, retry_after);
-                            tracing::warn!(reason = message, delay_seconds = delay.as_secs(), "mail BI provider unavailable; backing off");
-                            delay
-                        }
-                        Err(MailBiPassFailure::Storage(error)) => {
-                            tracing::warn!(code = error.code(), "mail BI pass could not update storage");
-                            normal
-                        }
-                    };
-                    tokio::time::sleep(delay).await;
-                }
-            });
+        for privacy in [BiPrivacy::CloudAllowed, BiPrivacy::LocalOnly] {
+            if self.llm_for_privacy(privacy).is_some() {
+                let (runtime, hub) = (self.clone(), hub.clone());
+                tokio::spawn(async move {
+                    let mut backoff = ProviderBackoff::default();
+                    let normal = Duration::from_secs(runtime.mail.bi.interval_seconds.clamp(1, 86400));
+                    loop {
+                        let delay = match runtime.enrich_mail_for_privacy(&hub, privacy).await {
+                            Ok(()) => {
+                                backoff = ProviderBackoff::default();
+                                normal
+                            }
+                            Err(MailBiPassFailure::Provider { message, retry_after }) => {
+                                let delay = backoff.failed(normal, retry_after);
+                                tracing::warn!(
+                                    privacy = ?privacy,
+                                    reason = message,
+                                    delay_seconds = delay.as_secs(),
+                                    "mail BI provider unavailable; backing off"
+                                );
+                                delay
+                            }
+                            Err(MailBiPassFailure::Storage(error)) => {
+                                tracing::warn!(privacy = ?privacy, code = error.code(), "mail BI pass could not update storage");
+                                normal
+                            }
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                });
+            }
         }
     }
 
@@ -370,22 +377,33 @@ impl Runtime {
     }
 
     fn digest_llm_for_owner(&self, owner: &str) -> Option<(&reqwest::Client, &LlmConfig)> {
-        if self
-            .mail
-            .accounts
-            .iter()
-            .any(|c| c.bi_privacy == BiPrivacy::LocalOnly && (c.owner == owner || c.account.visibility == MailVisibility::Shared))
-        {
+        // Hub::create_mail_bi_digest only summarizes the digest owner's own accounts
+        // (shared = false), so only local_only accounts owned by `owner` require local_llm.
+        if self.mail.accounts.iter().any(|c| c.owner == owner && c.bi_privacy == BiPrivacy::LocalOnly) {
             self.local_llm()
         } else {
             self.llm()
         }
     }
 
+    #[cfg(test)]
     async fn enrich_mail(&self, hub: &Hub) -> Result<(), MailBiPassFailure> {
-        if self.llm().is_none() && self.local_llm().is_none() {
-            return Ok(());
+        let mut first_error = None;
+        for privacy in [BiPrivacy::CloudAllowed, BiPrivacy::LocalOnly] {
+            if self.llm_for_privacy(privacy).is_some()
+                && let Err(err) = self.enrich_mail_for_privacy(hub, privacy).await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
         }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn enrich_mail_for_privacy(&self, hub: &Hub, target_privacy: BiPrivacy) -> Result<(), MailBiPassFailure> {
+        let Some((client, llm)) = self.llm_for_privacy(target_privacy) else {
+            return Ok(());
+        };
         let actor = Actor::system();
         let mut remaining = self.mail.bi.max_batch_per_tick.min(100);
         // Round-robin owners within each pass so imports by one owner don't fill the batch.
@@ -405,7 +423,7 @@ impl Runtime {
             let mut excluded_account_ids = Vec::new();
             for (account_id, label) in accounts {
                 let privacy = self.account_bi_privacy(&owner, &label);
-                if self.llm_for_privacy(privacy).is_none() {
+                if privacy != target_privacy {
                     excluded_account_ids.push(account_id);
                 }
                 privacy_by_account.insert(account_id, privacy);
@@ -415,9 +433,9 @@ impl Runtime {
             {
                 // Fail closed if an account disappears between lookup and batch selection.
                 let privacy = privacy_by_account.get(&message.message.account_id).copied().unwrap_or(BiPrivacy::LocalOnly);
-                let Some((client, llm)) = self.llm_for_privacy(privacy) else {
+                if privacy != target_privacy {
                     continue;
-                };
+                }
                 remaining -= 1;
                 let snippet: String = message.body_text.chars().take(4000).collect();
                 let input = json!({"subject": message.message.subject, "from": message.message.from_addr, "snippet": snippet});
@@ -1388,7 +1406,12 @@ mod tests {
         let dual = Runtime::new(dual_cfg, CalendarRuntimeConfig::default()).unwrap();
         assert_eq!(dual.llm_for_privacy(BiPrivacy::CloudAllowed).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
         assert_eq!(dual.llm_for_privacy(BiPrivacy::LocalOnly).map(|(_, c)| c.model.as_str()), Some("local-model"));
-        assert_eq!(dual.digest_llm_for_owner("dejana").map(|(_, c)| c.model.as_str()), Some("local-model"));
+        assert_eq!(dual.digest_llm_for_owner("can").map(|(_, c)| c.model.as_str()), Some("local-model"));
+        assert_eq!(
+            dual.digest_llm_for_owner("dejana").map(|(_, c)| c.model.as_str()),
+            Some("cloud-model"),
+            "digests exclude shared accounts so another owner's shared local_only account must not override dejana's digest endpoint"
+        );
 
         #[cfg(unix)]
         {
@@ -1586,10 +1609,42 @@ mod tests {
         assert!(local_rx.try_recv().is_err());
         assert!(cloud_rx.try_recv().is_err());
 
-        cloud_server.abort();
+        // Phase 3: an outage on local_llm must never block cloud_allowed mail enrichment.
         local_server.abort();
-        let _ = cloud_server.await;
         let _ = local_server.await;
+        hub.ingest_mail_messages(
+            &actor,
+            &MailIngestRequest {
+                account_id: private.id,
+                messages: vec![MailMessageIn {
+                    subject: "private-during-outage".into(),
+                    received_at: Some(now + chrono::TimeDelta::seconds(10)),
+                    ..Default::default()
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        hub.ingest_mail_messages(
+            &actor,
+            &MailIngestRequest {
+                account_id: general.id,
+                messages: vec![MailMessageIn {
+                    subject: "public-during-local-outage".into(),
+                    received_at: Some(now + chrono::TimeDelta::seconds(5)),
+                    ..Default::default()
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dual.enrich_mail_for_privacy(hub, BiPrivacy::CloudAllowed).await.is_ok());
+        assert_eq!(cloud_rx.try_recv().unwrap(), "public-during-local-outage");
+        assert!(cloud_rx.try_recv().is_err(), "local_only mail must still never cross to cloud during local outage");
+        assert!(matches!(dual.enrich_mail_for_privacy(hub, BiPrivacy::LocalOnly).await, Err(MailBiPassFailure::Provider { .. })));
+
+        cloud_server.abort();
+        // local_server was already stopped in Phase 3 above.
         hub.db.close().await;
         sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
         tokio::fs::remove_dir_all(&settings.asset_dir).await.unwrap();
