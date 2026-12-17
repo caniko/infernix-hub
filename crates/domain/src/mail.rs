@@ -490,19 +490,31 @@ impl Hub {
         Ok(detail)
     }
 
-    pub async fn list_unenriched_mail(&self, actor: &Actor, owner: &str, limit: u32, skip_junk: bool) -> DResult<Vec<MailMessageDetail>> {
+    pub async fn list_unenriched_mail(
+        &self,
+        actor: &Actor,
+        owner: &str,
+        limit: u32,
+        skip_junk: bool,
+        received_after: Option<DateTime<Utc>>,
+        excluded_account_ids: &[Uuid],
+    ) -> DResult<Vec<MailMessageDetail>> {
         let owner = Self::sync_owner(actor, owner)?;
         decode(
             sqlx::query_scalar(&format!(
                 "select to_jsonb(t) from (select {MESSAGE_SUMMARY},{MESSAGE_DETAIL} {MESSAGE_SCOPE}
              and (not $4 or not coalesce(n.user_override_junk,n.is_junk)) and n.analyzer_kind='heuristic'
              and (m.enrichment_next_retry_at is null or m.enrichment_next_retry_at<=now())
+             and ($5::timestamptz is null or m.received_at>=$5)
+             and not (m.account_id = any($6::uuid[]))
              order by m.received_at desc,m.id limit $2) t",
             ))
             .bind(owner)
             .bind(i64::from(limit.clamp(1, 100)))
             .bind(false)
             .bind(skip_junk)
+            .bind(received_after)
+            .bind(excluded_account_ids)
             .fetch_all(&self.db)
             .await?,
         )
@@ -540,6 +552,11 @@ impl Hub {
     pub async fn mail_owners_system(&self, actor: &Actor) -> DResult<Vec<String>> {
         Self::sync_owner(actor, "worker")?;
         Ok(sqlx::query_scalar("select distinct owner from mail_accounts order by owner").fetch_all(&self.db).await?)
+    }
+
+    pub async fn mail_account_labels_system(&self, actor: &Actor, owner: &str) -> DResult<Vec<(Uuid, String)>> {
+        let owner = Self::sync_owner(actor, owner)?;
+        Ok(sqlx::query_as("select id,label from mail_accounts where owner=$1 order by label").bind(owner).fetch_all(&self.db).await?)
     }
 
     pub async fn save_llm_analysis(&self, actor: &Actor, owner: &str, id: Uuid, model: &str, analysis: &MailAnalysisView) -> DResult<()> {

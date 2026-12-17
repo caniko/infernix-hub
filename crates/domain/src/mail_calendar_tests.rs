@@ -181,8 +181,11 @@ async fn mail_calendar_postgres() {
         (overview.unread_count, overview.unread_signal_count, overview.recurring_vendor_count, overview.open_action_item_count),
         (2, 1, 0, 1)
     );
-    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, true).await.unwrap().len(), 1);
-    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 2);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, true, None, &[]).await.unwrap().len(), 1);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[]).await.unwrap().len(), 2);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, Some(now - TimeDelta::seconds(1)), &[]).await.unwrap().len(), 2);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, Some(now + TimeDelta::seconds(1)), &[]).await.unwrap().len(), 0);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[account.id]).await.unwrap().len(), 0);
     let analysis = hub.get_mail_message(&alice, id).await.unwrap().analysis;
     for (attempts, delay) in [(1, 5), (2, 15), (3, 60), (4, 360), (5, 1440), (6, 1440)] {
         hub.record_mail_enrichment_failure(&system, "alice", id, "malformed output").await.unwrap();
@@ -195,10 +198,10 @@ async fn mail_calendar_postgres() {
         .await
         .unwrap();
         assert_eq!(retry, (attempts, delay));
-        assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 1);
+        assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[]).await.unwrap().len(), 1);
         if attempts < 6 {
             sqlx::query("update mail_messages set enrichment_next_retry_at=now() where id=$1").bind(id).execute(&db).await.unwrap();
-            assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 2);
+            assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[]).await.unwrap().len(), 2);
         }
     }
     assert_eq!(hub.get_mail_message(&alice, id).await.unwrap().analysis, analysis);
