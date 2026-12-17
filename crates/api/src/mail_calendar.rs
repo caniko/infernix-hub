@@ -393,20 +393,6 @@ impl Runtime {
         Ok(self.digest_llm_for_owner_labels(owner, &labels))
     }
 
-    #[cfg(test)]
-    async fn enrich_mail(&self, hub: &Hub) -> Result<(), MailBiPassFailure> {
-        let mut first_error = None;
-        for privacy in [BiPrivacy::CloudAllowed, BiPrivacy::LocalOnly] {
-            if self.llm_for_privacy(privacy).is_some()
-                && let Err(err) = self.enrich_mail_for_privacy(hub, privacy).await
-                && first_error.is_none()
-            {
-                first_error = Some(err);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
     async fn enrich_mail_for_privacy(&self, hub: &Hub, target_privacy: BiPrivacy) -> Result<(), MailBiPassFailure> {
         let Some((client, llm)) = self.llm_for_privacy(target_privacy) else {
             return Ok(());
@@ -1011,6 +997,21 @@ async fn agenda(State(state): State<AppState>, Caller(actor): Caller, Query(quer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Runtime {
+        async fn enrich_mail(&self, hub: &Hub) -> Result<(), MailBiPassFailure> {
+            let mut first_error = None;
+            for privacy in [BiPrivacy::CloudAllowed, BiPrivacy::LocalOnly] {
+                if self.llm_for_privacy(privacy).is_some()
+                    && let Err(err) = self.enrich_mail_for_privacy(hub, privacy).await
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
 
     #[tokio::test]
     async fn replacing_private_calendar_feed_fences_old_sync_before_sharing() {
