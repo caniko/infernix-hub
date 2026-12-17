@@ -366,7 +366,10 @@ impl Runtime {
     }
 
     fn account_bi_privacy(&self, owner: &str, label: &str) -> BiPrivacy {
-        self.mail.accounts.iter().find(|c| c.owner == owner && c.account.label == label).map_or(BiPrivacy::CloudAllowed, |c| c.bi_privacy)
+        // Fail closed: any retained DB account omitted from declarative config
+        // stays local_only so removing a local_only account never exposes its
+        // historical messages to a cloud endpoint.
+        self.mail.accounts.iter().find(|c| c.owner == owner && c.account.label == label).map_or(BiPrivacy::LocalOnly, |c| c.bi_privacy)
     }
 
     fn llm_for_privacy(&self, privacy: BiPrivacy) -> Option<(&reqwest::Client, &LlmConfig)> {
@@ -376,14 +379,18 @@ impl Runtime {
         }
     }
 
-    fn digest_llm_for_owner(&self, owner: &str) -> Option<(&reqwest::Client, &LlmConfig)> {
-        // Hub::create_mail_bi_digest only summarizes the digest owner's own accounts
-        // (shared = false), so only local_only accounts owned by `owner` require local_llm.
-        if self.mail.accounts.iter().any(|c| c.owner == owner && c.bi_privacy == BiPrivacy::LocalOnly) {
-            self.local_llm()
-        } else {
-            self.llm()
-        }
+    fn digest_llm_for_owner_labels(&self, owner: &str, db_labels: &[&str]) -> Option<(&reqwest::Client, &LlmConfig)> {
+        // Hub::create_mail_bi_digest summarizes all retained messages owned by
+        // `owner` (shared = false), including accounts omitted from config.
+        let has_local_only = self.mail.accounts.iter().any(|c| c.owner == owner && c.bi_privacy == BiPrivacy::LocalOnly)
+            || db_labels.iter().any(|label| self.account_bi_privacy(owner, label) == BiPrivacy::LocalOnly);
+        if has_local_only { self.local_llm() } else { self.llm() }
+    }
+
+    async fn digest_llm_for_owner(&self, hub: &Hub, owner: &str) -> DResult<Option<(&reqwest::Client, &LlmConfig)>> {
+        let db_accounts = hub.mail_account_labels_system(&Actor::system(), owner).await?;
+        let labels: Vec<&str> = db_accounts.iter().map(|(_, label)| label.as_str()).collect();
+        Ok(self.digest_llm_for_owner_labels(owner, &labels))
     }
 
     #[cfg(test)]
@@ -956,7 +963,7 @@ async fn generate_digest(State(state): State<AppState>, Caller(actor): Caller, b
     })?;
     let kind = body.period_kind.as_deref().unwrap_or("weekly");
     let digest = state.hub.create_mail_bi_digest(&actor, kind, from, to).await.map_err(err(&actor))?;
-    if let Some((client, llm)) = state.mail_calendar.digest_llm_for_owner(&digest.owner)
+    if let Some((client, llm)) = state.mail_calendar.digest_llm_for_owner(&state.hub, &digest.owner).await.map_err(err(&actor))?
         && let Ok(summary) = local_llm_bi::digest(client, &llm.base_url, &llm.model, &digest.summary_markdown).await
     {
         return call!(actor, state.hub.summarize_mail_bi_digest(&actor, digest.id, &llm.model, &summary));
@@ -1168,8 +1175,11 @@ mod tests {
         let (state, _) = bootstrap::build(&settings).await.unwrap();
         let hub = &state.hub;
         let mut runtime = Runtime::new(
-            serde_json::from_value(json!({"bi":{"enable":true,"max_batch_per_tick":2,
-                "llm":{"enable":true,"base_url":format!("http://{address}"),"model":"test"}}}))
+            serde_json::from_value(json!({
+                "accounts":[{"owner":"can","label":"BI","provider":"export_dir","transport":"client_push"}],
+                "bi":{"enable":true,"max_batch_per_tick":2,
+                "llm":{"enable":true,"base_url":format!("http://{address}"),"model":"test"}}
+            }))
             .unwrap(),
             CalendarRuntimeConfig::default(),
         )
@@ -1386,12 +1396,22 @@ mod tests {
         let runtime = Runtime::new(fail_closed_cfg, CalendarRuntimeConfig::default()).unwrap();
         assert_eq!(runtime.account_bi_privacy("can", "general"), BiPrivacy::CloudAllowed);
         assert_eq!(runtime.account_bi_privacy("can", "secret"), BiPrivacy::LocalOnly);
+        assert_eq!(runtime.account_bi_privacy("can", "removed-from-config"), BiPrivacy::LocalOnly);
         assert_eq!(runtime.llm_for_privacy(BiPrivacy::CloudAllowed).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
         assert!(runtime.llm_for_privacy(BiPrivacy::LocalOnly).is_none(), "local_only must never fall back to cloud llm");
-        assert!(runtime.digest_llm_for_owner("can").is_none(), "owner with local_only mail must not send digest to cloud");
-        assert!(runtime.digest_llm_for_owner("archived").is_none(), "disabled local_only account may still have DB mail");
-        assert_eq!(runtime.digest_llm_for_owner("other").map(|(_, c)| c.model.as_str()), Some("cloud-model"));
-
+        assert!(
+            runtime.digest_llm_for_owner_labels("can", &["general", "secret"]).is_none(),
+            "owner with local_only mail must not send digest to cloud"
+        );
+        assert!(
+            runtime.digest_llm_for_owner_labels("archived", &["old-secret"]).is_none(),
+            "disabled local_only account may still have DB mail"
+        );
+        assert!(
+            runtime.digest_llm_for_owner_labels("other", &["removed-from-config"]).is_none(),
+            "retained account removed from config must fail closed"
+        );
+        assert_eq!(runtime.digest_llm_for_owner_labels("other", &[]).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
         let dual_cfg: MailRuntimeConfig = serde_json::from_value(json!({
             "accounts": [
                 {"owner": "can", "label": "shared-secret", "provider": "imap", "transport": "client_push", "visibility": "shared", "bi_privacy": "local_only"}
@@ -1406,13 +1426,12 @@ mod tests {
         let dual = Runtime::new(dual_cfg, CalendarRuntimeConfig::default()).unwrap();
         assert_eq!(dual.llm_for_privacy(BiPrivacy::CloudAllowed).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
         assert_eq!(dual.llm_for_privacy(BiPrivacy::LocalOnly).map(|(_, c)| c.model.as_str()), Some("local-model"));
-        assert_eq!(dual.digest_llm_for_owner("can").map(|(_, c)| c.model.as_str()), Some("local-model"));
+        assert_eq!(dual.digest_llm_for_owner_labels("can", &["shared-secret"]).map(|(_, c)| c.model.as_str()), Some("local-model"));
         assert_eq!(
-            dual.digest_llm_for_owner("dejana").map(|(_, c)| c.model.as_str()),
+            dual.digest_llm_for_owner_labels("dejana", &[]).map(|(_, c)| c.model.as_str()),
             Some("cloud-model"),
             "digests exclude shared accounts so another owner's shared local_only account must not override dejana's digest endpoint"
         );
-
         #[cfg(unix)]
         {
             let dir = std::env::temp_dir().join(format!("hub-bi-uds-{}", Uuid::new_v4().simple()));
@@ -1642,6 +1661,30 @@ mod tests {
         assert_eq!(cloud_rx.try_recv().unwrap(), "public-during-local-outage");
         assert!(cloud_rx.try_recv().is_err(), "local_only mail must still never cross to cloud during local outage");
         assert!(matches!(dual.enrich_mail_for_privacy(hub, BiPrivacy::LocalOnly).await, Err(MailBiPassFailure::Provider { .. })));
+
+        // Phase 4: removing a previously local_only account from config must keep
+        // its retained messages and owner digests fail-closed (never sent to cloud).
+        let omitted_private = Runtime::new(
+            serde_json::from_value(json!({
+                "accounts": [
+                    {"owner":"can","label":"general","provider":"imap","transport":"client_push","bi_privacy":"cloud_allowed"}
+                ],
+                "bi": {
+                    "enable": true,
+                    "max_batch_per_tick": 10,
+                    "llm": {"enable": true, "base_url": format!("http://{cloud_addr}"), "model": "cloud-model"}
+                }
+            }))
+            .unwrap(),
+            CalendarRuntimeConfig::default(),
+        )
+        .unwrap();
+        omitted_private.enrich_mail(hub).await.unwrap();
+        assert!(cloud_rx.try_recv().is_err(), "retained mail from account removed from config must not route to cloud");
+        assert!(
+            omitted_private.digest_llm_for_owner(hub, "can").await.unwrap().is_none(),
+            "owner with retained omitted account must not summarize digest via cloud"
+        );
 
         cloud_server.abort();
         // local_server was already stopped in Phase 3 above.
