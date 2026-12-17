@@ -80,9 +80,32 @@
         ];
         mail = {
           enable = true;
+          accounts = {
+            general = {
+              owner = "can";
+              label = "general";
+              provider = "imap";
+              transport = "client_push";
+              address = "general@example.org";
+            };
+            confidential = {
+              owner = "can";
+              label = "confidential";
+              provider = "imap";
+              transport = "client_push";
+              address = "confidential@example.org";
+              biPrivacy = "local_only";
+            };
+          };
           bi = {
             enable = true;
             llm = {
+              enable = true;
+              baseUrl = "http://localhost/v1";
+              unixSocket = "/run/canix-omp-mail-bi/mail-bi.sock";
+              model = "antigravity/neon2astra";
+            };
+            localLlm = {
               enable = true;
               model = "gemma-4-12b-heretic";
             };
@@ -109,6 +132,27 @@
           staleAfterSecs = 600;
           credentials.accessKeyId = "/run/agenix/a";
           credentials.secretAccessKey = "/run/agenix/b";
+        };
+      };
+    })
+  ];
+
+  nonLoopbackLocalMailLlm = mkSystem [
+    module
+    ({config, ...}: {
+      system.stateVersion = config.system.nixos.release;
+      services.fleetix-hub = {
+        enable = true;
+        mail = {
+          enable = true;
+          bi = {
+            enable = true;
+            localLlm = {
+              enable = true;
+              baseUrl = "https://api.example.org/v1";
+              model = "gemma-4-12b-heretic";
+            };
+          };
         };
       };
     })
@@ -204,6 +248,7 @@ in {
   assert !(fixtureHub.environment ? HUB_SECRET_INVENTORY_FILE);
   assert !(fixtureHub.environment ? HUB_FEEDS_CONFIG);
   assert !(builtins.tryEval presigned.config.systemd.services.fleetix-hub.environment.HUB_FEEDS_CONFIG).success;
+  assert !(builtins.tryEval nonLoopbackLocalMailLlm.config.systemd.services.fleetix-hub.environment.HUB_MAIL_CONFIG).success;
   assert !(fixtureHub.serviceConfig ? BindReadOnlyPaths);
   assert fixture.config.services.harbor-db.projects."fleetix-hub".enable;
   assert lib.elem "fleetix-hub.service" fixtureMigration.requiredBy;
@@ -324,7 +369,7 @@ in {
         "interval_secs": 300, "stale_after_secs": 2700, "min_status": "warn"
       }' ${liveHub.environment.HUB_FEEDS_CONFIG}
       ! grep -q agenix ${liveHub.environment.HUB_FEEDS_CONFIG}
-      jq -e '.bi.interval_seconds == 300 and .bi.max_age_days == 30' ${liveHub.environment.HUB_MAIL_CONFIG}
+      jq -e '.bi.interval_seconds == 300 and .bi.max_age_days == 30 and .bi.llm.unix_socket == "/run/canix-omp-mail-bi/mail-bi.sock" and .bi.local_llm.enable == true and .bi.local_llm.model == "gemma-4-12b-heretic" and (.accounts | map(select(.label == "general"))[0].bi_privacy == "cloud_allowed") and (.accounts | map(select(.label == "confidential"))[0].bi_privacy == "local_only")' ${liveHub.environment.HUB_MAIL_CONFIG}
       manifest=$(sed -n 's/.*--manifest //p' ${liveCheck.serviceConfig.ExecStart})
       test -f "$manifest"
       grep -F '"migrate","--check"' "$manifest"
