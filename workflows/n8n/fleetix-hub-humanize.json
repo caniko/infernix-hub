@@ -1,0 +1,97 @@
+{
+  "name": "fleetix-hub-humanize",
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "when-called-executeworkflowtrigger",
+      "name": "When Called",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:3000/api/v1/humanize",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { text: $json.text, locked_facts: $json.locked_facts ?? undefined, max_chars: $json.max_chars ?? undefined, best_of_n: $json.best_of_n ?? undefined } }}",
+        "options": {
+          "timeout": 240000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "humanize-http",
+      "name": "Humanize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const { text, max_chars, locked_facts } = $('When Called').item.json;\nconst source_text = typeof text === 'string' ? text : '';\nconst { statusCode, body } = $json;\nconst judge_verified = statusCode === 200 && body?.judge_verified === true;\nconst fallback = body?.fallback_paragraphs;\nconst validFallback = Array.isArray(fallback) && fallback.every(index => Number.isInteger(index) && index >= 0);\nconst candidate = body?.humanized_text;\nlet reason = null;\nif (typeof text !== 'string' || (max_chars != null && (!Number.isSafeInteger(max_chars) || max_chars < 1))) reason = 'invalid_input';\nelse if (!Number.isInteger(statusCode)) reason = 'request_failed';\nelse if (statusCode !== 200) reason = `http_${statusCode}`;\nelse if (typeof candidate !== 'string' || !candidate.trim() || !validFallback) reason = 'invalid_response';\nelse if (!judge_verified) reason = 'judge_unverified';\nelse if (fallback.length !== 0) reason = 'fallback_paragraphs';\nelse if (max_chars != null && [...candidate].length > max_chars) reason = 'max_chars_exceeded';\nelse if (Array.isArray(locked_facts) && locked_facts.some(fact => typeof fact === 'string' && fact.length > 0 && !candidate.includes(fact))) reason = 'locked_fact_missing';\nreturn { json: {\n  applied: reason === null,\n  source_text,\n  humanized_text: reason === null ? candidate : source_text,\n  judge_verified,\n  fallback_paragraphs: statusCode === 200 && validFallback ? fallback : [],\n  paragraphs: statusCode === 200 && reason !== 'invalid_input' && reason !== 'invalid_response' && Array.isArray(body?.paragraphs) ? body.paragraphs : null,\n  reason,\n} };"
+      },
+      "id": "accept-rewrite-code",
+      "name": "Accept Rewrite",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -160,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "When Called": {
+      "main": [
+        [
+          {
+            "node": "Humanize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Humanize": {
+      "main": [
+        [
+          {
+            "node": "Accept Rewrite",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "meta": {
+    "contract": "fleetix-hub/v1",
+    "verification": "unverified (not imported into a live n8n)"
+  }
+}

@@ -9,6 +9,7 @@ pub mod library;
 pub mod mail;
 pub mod news;
 pub mod notifications;
+pub mod paperclip;
 pub mod projects;
 pub mod providers;
 pub mod relationships;

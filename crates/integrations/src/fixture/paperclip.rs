@@ -13,6 +13,7 @@ use super::lock;
 
 #[derive(Default)]
 pub struct FixturePaperclip {
+    pub activity: Mutex<HashMap<uuid::Uuid, contracts::paperclip::CompanyActivity>>,
     issues: Mutex<HashMap<String, FixtureIssue>>,
     /// Every issue-create request in order, so tests can assert what the hub
     /// asked the studio org to do.
@@ -119,6 +120,23 @@ impl FixturePaperclip {
 
 #[async_trait]
 impl Paperclip for FixturePaperclip {
+    fn board_url(&self) -> Option<String> {
+        None
+    }
+
+    async fn activity_companies(&self) -> PortResult<Vec<PaperclipCompany>> {
+        self.check()?;
+        Ok(lock(&self.activity)
+            .values()
+            .map(|row| PaperclipCompany { id: row.id, name: row.name.clone(), status: "active".into() })
+            .collect())
+    }
+
+    async fn work_activity(&self, company: uuid::Uuid) -> PortResult<contracts::paperclip::CompanyActivity> {
+        self.check()?;
+        lock(&self.activity).get(&company).cloned().ok_or(PortError::NotFound)
+    }
+
     async fn create_issue(&self, req: &IssueRequest) -> PortResult<ForeignRef> {
         self.check_issue()?;
         lock(&self.issue_requests).push(req.clone());

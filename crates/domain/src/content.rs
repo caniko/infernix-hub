@@ -30,9 +30,11 @@ pub async fn create_brief(hub: &Hub, actor: &Actor, input: CreateBriefIn) -> DRe
     }
     let id = Uuid::new_v4();
     let mut tx = hub.db.begin().await?;
-    let persona: Option<String> =
-        sqlx::query_scalar("select name from personas where id = $1").bind(input.persona_id).fetch_optional(&mut *tx).await?;
-    let persona = persona.ok_or(DomainError::NotFound("persona"))?;
+    let (persona, company_id): (String, String) = sqlx::query_as("select name, company_id from personas where id = $1")
+        .bind(input.persona_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DomainError::NotFound("persona"))?;
     let news: Option<(String, String)> = match input.news_item_id {
         Some(n) => Some(
             sqlx::query_as("select title, canonical_url from news_items where id = $1")
@@ -61,13 +63,13 @@ pub async fn create_brief(hub: &Hub, actor: &Actor, input: CreateBriefIn) -> DRe
     for (name, _, dynamics, role) in crate::projects::for_persona(&mut tx, input.persona_id).await? {
         description.push_str(&format!("\nProject: {name} ({role}). Dynamics: {dynamics}"));
     }
-    // The producer decides who starts the work. `delegated` files the issue
-    // with the studio org (project and assignee from the `paperclip_studio`
-    // setting, when configured); `direct` runs the pipeline in the hub. The
-    // hub publishes in both modes.
+    // Studio project and assignee IDs are local to the configured default company.
     if input.brief.producer == Producer::Delegated {
-        let studio: Option<Value> =
-            sqlx::query_scalar("select value from settings where key = 'paperclip_studio'").fetch_optional(&mut *tx).await?;
+        let studio: Option<Value> = if company_id == hub.config.company_id {
+            sqlx::query_scalar("select value from settings where key = 'paperclip_studio'").fetch_optional(&mut *tx).await?
+        } else {
+            None
+        };
         let field = |key: &str| studio.as_ref().and_then(|v| v[key].as_str()).map(str::to_string);
         outbox::enqueue(
             &mut tx,
@@ -75,7 +77,7 @@ pub async fn create_brief(hub: &Hub, actor: &Actor, input: CreateBriefIn) -> DRe
             outbox::PAPERCLIP_CREATE_ISSUE,
             &format!("issue:content:{id}"),
             json!({
-                "content_item_id": id, "company_id": hub.config.company_id, "title": input.title, "description": description,
+                "content_item_id": id, "company_id": company_id, "title": input.title, "description": description,
                 "origin_key": format!("fleetix-hub:content:{id}"),
                 "project_id": field("project_id"), "assignee_agent_id": field("assignee_agent_id"),
             }),

@@ -69,6 +69,7 @@ pub struct Settings {
     /// Status feeds to poll (`feeds::load`); unset means none.
     pub feeds_config: Option<PathBuf>,
     pub principal_owners_config: Option<PathBuf>,
+    pub paperclip_activity_member: Option<String>,
     pub mail_config: Option<PathBuf>,
     pub calendar_config: Option<PathBuf>,
     pub intel_config: Option<PathBuf>,
@@ -125,6 +126,7 @@ impl Settings {
             secret_inventory_file: env("HUB_SECRET_INVENTORY_FILE").map(PathBuf::from),
             feeds_config: env("HUB_FEEDS_CONFIG").map(PathBuf::from),
             principal_owners_config: env("HUB_PRINCIPAL_OWNERS_CONFIG").map(PathBuf::from),
+            paperclip_activity_member: env("HUB_PAPERCLIP_ACTIVITY_MEMBER"),
             mail_config: env("HUB_MAIL_CONFIG").map(PathBuf::from),
             calendar_config: env("HUB_CALENDAR_CONFIG").map(PathBuf::from),
             intel_config: env("HUB_INTEL_CONFIG").map(PathBuf::from),
@@ -175,6 +177,7 @@ impl Settings {
             secret_inventory_file: None,
             feeds_config: None,
             principal_owners_config: None,
+            paperclip_activity_member: None,
             mail_config: None,
             calendar_config: None,
             intel_config: None,
@@ -338,13 +341,13 @@ async fn build_with_config_policy(
     let mut windmill_client: Option<integrations::live::WindmillClient> = None;
 
     let paperclip: Arc<dyn ports::Paperclip> = match s.paperclip {
-        AdapterMode::Live => Arc::new(integrations::live::PaperclipClient::new(
-            http.clone(),
-            integrations::live::PaperclipConfig::new(
+        AdapterMode::Live => {
+            let config = integrations::live::PaperclipConfig::new(
                 env("PAPERCLIP_URL").unwrap_or_else(|| "http://127.0.0.1:3117".into()),
                 secret("PAPERCLIP_TOKEN")?,
-            ),
-        )),
+            );
+            Arc::new(integrations::live::PaperclipClient::new(http.clone(), config).with_public_url(env("PAPERCLIP_PUBLIC_URL")))
+        }
         _ => {
             let f = Arc::new(FixturePaperclip::default());
             fx.paperclip = Some(f.clone());
@@ -496,6 +499,7 @@ async fn build_with_config_policy(
         fleet_issues: s.fleet_issues.clone(),
         summary_stale_hours: s.summary_stale_hours,
         principal_owners,
+        paperclip_activity_member: s.paperclip_activity_member.clone(),
     };
     // Publishing channels are addressed by `accounts.transport`. The built-in
     // adapter answers under its own real name only; a `fixture` deployment
@@ -647,6 +651,7 @@ pub struct SeedEngine {
 
 #[derive(Debug, Deserialize)]
 pub struct SeedPersona {
+    pub company_id: Option<String>,
     pub name: String,
     pub voice: String,
     #[serde(default)]
@@ -659,6 +664,7 @@ pub struct SeedPersona {
 
 #[derive(Debug, Deserialize)]
 pub struct SeedAccount {
+    pub company_id: Option<String>,
     pub id: String,
     pub platform: String,
     pub handle: String,
@@ -694,9 +700,14 @@ pub async fn apply_seed(hub: &Hub, seed: &Seed, company_id: &str) -> anyhow::Res
         domain::production::register_engine(hub, &e.id, &e.base_url, e.capabilities.clone()).await?;
     }
     for p in &seed.personas {
-        let exists: Option<uuid::Uuid> =
-            domain::sqlx::query_scalar("select id from personas where name = $1").bind(&p.name).fetch_optional(&hub.db).await?;
-        if exists.is_some() {
+        let company_id = p.company_id.as_deref().unwrap_or(company_id);
+        anyhow::ensure!(!company_id.trim().is_empty(), "empty company for persona {}", p.name);
+        let exists: bool = domain::sqlx::query_scalar("select exists(select 1 from personas where company_id = $1 and name = $2)")
+            .bind(company_id)
+            .bind(&p.name)
+            .fetch_one(&hub.db)
+            .await?;
+        if exists {
             continue;
         }
         let id = uuid::Uuid::new_v4();
@@ -718,8 +729,21 @@ pub async fn apply_seed(hub: &Hub, seed: &Seed, company_id: &str) -> anyhow::Res
         .await?;
     }
     for a in &seed.accounts {
+        let company_id = a.company_id.as_deref().unwrap_or(company_id);
+        anyhow::ensure!(!company_id.trim().is_empty(), "empty company for account {}", a.id);
         let persona_id = match &a.persona {
-            Some(n) => domain::sqlx::query_scalar("select id from personas where name = $1").bind(n).fetch_optional(&hub.db).await?,
+            Some(n) => {
+                let ids: Vec<uuid::Uuid> =
+                    domain::sqlx::query_scalar("select id from personas where company_id = $1 and name = $2 limit 2")
+                        .bind(company_id)
+                        .bind(n)
+                        .fetch_all(&hub.db)
+                        .await?;
+                let [id] = ids.as_slice() else {
+                    anyhow::bail!("account {} requires exactly one persona {n:?} in company {company_id}", a.id);
+                };
+                Some(*id)
+            }
             None => None,
         };
         domain::system::upsert_account(

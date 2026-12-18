@@ -7,7 +7,7 @@ use fleetix_agent_proxy::{
     clients::{Client, register_t3code},
     config::{self, Config, DEFAULT_BIND, DEFAULT_URL},
     hub_sync, verify,
-    worker::{GoogleWorkerOptions, WorkerOptions},
+    worker::{GoogleWorkerOptions, WorkerConfig, WorkerOptions},
 };
 use futures_util::FutureExt;
 use tokio::net::TcpListener;
@@ -20,6 +20,17 @@ const SOURCE_LABEL: &str = "Fleetix Agent Proxy";
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(clap::Args)]
+struct WorkerListeners {
+    #[command(flatten)]
+    worker: WorkerOptions,
+    /// Separate OAuth-only socket for Paperclip (GPT-6.3 Astra, medium/high/xhigh).
+    #[arg(long)]
+    paperclip_unix_socket: Option<PathBuf>,
+    #[command(flatten)]
+    google_worker: GoogleWorkerOptions,
 }
 
 #[derive(Subcommand)]
@@ -55,9 +66,7 @@ enum Command {
         #[arg(long = "exclude-local-provider", value_name = "PROVIDER", env = "PROXY_EXCLUDE_LOCAL_PROVIDERS", value_delimiter = ',', value_parser = parse_local_provider)]
         exclude_local_providers: Vec<Lane>,
         #[command(flatten)]
-        worker: Box<WorkerOptions>,
-        #[command(flatten)]
-        google_worker: Box<GoogleWorkerOptions>,
+        listeners: Box<WorkerListeners>,
     },
     RegisterT3code {
         #[arg(long, default_value = DEFAULT_URL)]
@@ -119,15 +128,17 @@ async fn main() -> Result<()> {
             t3code_home,
             discover_local,
             exclude_local_providers,
-            worker,
-            google_worker,
+            listeners,
         } => {
             let mut config =
                 Config::new(bind, &state_dir(state)?, auth_dir, discover_local, client_key_file, management_key_file, usage_key_file)?;
             config.account_defaults_file = account_defaults_file;
             config.routing_config_file = routing_config_file;
+            let WorkerListeners { worker, paperclip_unix_socket, google_worker } = *listeners;
             let worker = worker.validate(&config)?;
             let google_worker = google_worker.validate(&config, worker.as_ref())?;
+            let paperclip =
+                paperclip_unix_socket.map(|path| WorkerConfig::paperclip(path, worker.as_ref(), google_worker.as_ref())).transpose()?;
             config.exclude_local_lanes = exclude_local_providers.into_iter().collect();
             if let Some(home) = t3code_home {
                 config.t3code_home = home;
@@ -176,6 +187,10 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            let paperclip = match paperclip {
+                Some(worker) => Some(worker.bind().await?),
+                None => None,
+            };
             let quota = tokio::spawn(hub_sync::poll_quota(proxy.clone()));
             let sync = match hub {
                 Some((url, token)) => Some(hub_sync::start(proxy.clone(), url, token).await),
@@ -203,21 +218,16 @@ async fn main() -> Result<()> {
             };
             let shared = axum::serve(listener, proxy.clone().app().into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(shutdown.clone());
-            let result = match (worker, google_worker) {
-                (Some(worker), Some(google_worker)) => tokio::try_join!(
-                    std::future::IntoFuture::into_future(shared),
-                    worker.serve(proxy.clone(), shutdown.clone()),
-                    google_worker.serve(proxy, shutdown),
-                )
-                .map(|_| ()),
-                (Some(worker), None) => {
-                    tokio::try_join!(std::future::IntoFuture::into_future(shared), worker.serve(proxy, shutdown)).map(|_| ())
+            let codex = futures_util::future::try_join_all(
+                [worker, paperclip].into_iter().flatten().map(|worker| worker.serve(proxy.clone(), shutdown.clone())),
+            );
+            let google = async {
+                if let Some(worker) = google_worker {
+                    worker.serve(proxy, shutdown).await?;
                 }
-                (None, Some(google_worker)) => {
-                    tokio::try_join!(std::future::IntoFuture::into_future(shared), google_worker.serve(proxy, shutdown)).map(|_| ())
-                }
-                (None, None) => shared.await,
+                Ok(())
             };
+            let result = tokio::try_join!(std::future::IntoFuture::into_future(shared), codex, google);
             quota.abort();
             if let Some(sync) = sync {
                 sync.abort();
@@ -272,13 +282,17 @@ mod tests {
             "serve",
             "--worker-unix-socket",
             "/tmp/worker.sock",
+            "--paperclip-unix-socket",
+            "/tmp/paperclip.sock",
             "--worker-allowed-models",
             "gpt-a,gpt-b",
             "--worker-allowed-models",
             "gpt-c",
         ])
         .unwrap();
-        let Command::Serve { worker, .. } = cli.command else { panic!("expected serve command") };
+        let Command::Serve { listeners, .. } = cli.command else { panic!("expected serve command") };
+        assert_eq!(listeners.paperclip_unix_socket, Some(PathBuf::from("/tmp/paperclip.sock")));
+        let worker = listeners.worker;
         assert_eq!(worker.worker_allowed_models, ["gpt-a", "gpt-b", "gpt-c"]);
         assert_eq!(worker.worker_unix_socket, Some(PathBuf::from("/tmp/worker.sock")));
         assert!(
@@ -296,7 +310,8 @@ mod tests {
             "gemini-4-neon-high,gemini-3.8-flash",
         ])
         .unwrap();
-        let Command::Serve { google_worker, .. } = google_cli.command else { panic!("expected serve command") };
+        let Command::Serve { listeners, .. } = google_cli.command else { panic!("expected serve command") };
+        let google_worker = listeners.google_worker;
         assert_eq!(google_worker.google_worker_allowed_models, ["gemini-4-neon-high", "gemini-3.8-flash"]);
         assert_eq!(google_worker.google_worker_unix_socket, Some(PathBuf::from("/tmp/worker-google.sock")));
         assert!(

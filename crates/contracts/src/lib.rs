@@ -19,6 +19,7 @@ pub use mail_calendar::*;
 
 pub mod postiz;
 pub use postiz::*;
+pub mod paperclip;
 
 /// Generic AI model provider, multi-account, quota, activity, routing and export contracts.
 pub mod providers;
@@ -284,8 +285,8 @@ pub enum SecretExpiry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretRotation {
     pub method: String,
-    pub command: String,
-    pub note: String,
+    pub command: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +487,7 @@ pub struct SystemStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Capabilities {
+    pub paperclip_activity_read: bool,
     pub intel_read: bool,
     pub intel_write: bool,
     pub intel_review: bool,
@@ -1830,6 +1832,33 @@ mod tests {
         assert_eq!(serde_json::to_value(&brief).unwrap()["producer"], "delegated");
 
         assert_eq!(serde_json::from_value::<Producer>(json!("direct")).unwrap(), Producer::Direct);
+    }
+
+    #[test]
+    fn secret_rotation_preserves_nulls_and_strings() {
+        for input in [
+            json!({"method":"manual","command":null,"note":null}),
+            json!({"method":"manual","command":null,"note":"Use the dashboard"}),
+            json!({"method":"manual","command":"","note":""}),
+            json!({"method":"replace","command":"rotate","note":null}),
+        ] {
+            let rotation = SecretRotation::deserialize(&input).unwrap();
+            assert_eq!(serde_json::to_value(rotation).unwrap(), input);
+        }
+        let minimal: SecretRotation = serde_json::from_value(json!({"method":"manual"})).unwrap();
+        assert_eq!((minimal.command, minimal.note), (None, None));
+    }
+
+    #[test]
+    fn secret_rotation_requires_a_method_and_string_values() {
+        for invalid in [
+            json!({"command":"rotate","note":null}),
+            json!({"method":null}),
+            json!({"method":"manual","command":false}),
+            json!({"method":"manual","note":42}),
+        ] {
+            assert!(SecretRotation::deserialize(&invalid).is_err(), "{invalid}");
+        }
     }
 
     /// A real-shaped snapshot: two hosts (one outdated), an alert, a pending

@@ -1061,6 +1061,43 @@ pub struct ModelAccount {
     pub rolling_starter: Option<RollingWindowStatus>,
 }
 
+/// Only current, measured plan windows can trigger quota alerts.
+pub fn quota_alert_eligible(window: &QuotaWindow, now: DateTime<Utc>) -> bool {
+    window.unit == QuotaUnit::Percent
+        && window.observation_state == QuotaObservationState::Measured
+        && !window.stale
+        && window.observed_at.is_some_and(|observed| now - observed < chrono::Duration::hours(1))
+        && window.resets_at.is_none_or(|reset| reset > now)
+}
+
+/// Advice is not authorization to redeem. Codex reports saved general credits
+/// before the proxy considers them claimable, typically at the actual limit.
+pub fn weekly_reset_advice(account: &ModelAccount, window: &QuotaWindow, now: DateTime<Utc>) -> Option<&'static str> {
+    let grant = account.reset_grant.as_ref()?;
+    let remaining = raw_remaining_pct(window)?;
+    if !account.enabled
+        || grant.available_count == 0
+        || grant.unavailable_reason.is_some()
+        || grant.expires_at.is_some_and(|expiry| expiry <= now)
+        || now - grant.checked_at >= chrono::Duration::hours(1)
+        || window.kind != QuotaWindowKind::Weekly
+        || window.scope_model.is_some()
+        || !quota_alert_eligible(window, now)
+        || remaining > 1.0
+    {
+        return None;
+    }
+    let codex = canonical_routing_lane(account.lane.as_deref().unwrap_or(&account.provider_id)) == Some("codex");
+    let general = codex && matches!(grant.scope.as_deref(), None | Some("general")) && grant.cleared_windows.is_empty();
+    if grant.applicable && (general || grant.cleared_windows.contains(&window.window_key)) {
+        Some("Use a reset credit to restore weekly quota.")
+    } else if general && window.status != QuotaStatus::Rejected && remaining > 0.0 {
+        Some("Use a reset credit when the weekly limit is reached.")
+    } else {
+        None
+    }
+}
+
 #[derive(Deserialize)]
 struct ModelAccountWire {
     id: String,

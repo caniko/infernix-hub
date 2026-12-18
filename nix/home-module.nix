@@ -43,7 +43,11 @@
     postBuild = ''
       wrapProgram "$out/bin/hubctl" \
         --set-default HUB_URL ${lib.escapeShellArg cfg.url} \
-        --set-default HUB_TOKEN_FILE ${lib.escapeShellArg cfg.tokenFile}
+        --set-default HUB_TOKEN_FILE ${lib.escapeShellArg cfg.tokenFile} \
+        ${lib.optionalString localProxy ''
+        --set-default HUB_PROXY_URL ${lib.escapeShellArg "http://${proxyCfg.bind}"} \
+        --set-default HUB_PROXY_MANAGEMENT_KEY_FILE ${lib.escapeShellArg "${proxyCfg.stateDir}/management-key"}
+      ''}
     '';
   };
   desktop = wrap "fleetix-hub-desktop" packages.fleetix-hub-desktop (
@@ -56,10 +60,7 @@
   );
   tray = wrap "fleetix-hub-tray" packages.fleetix-hub-tray "--set HUB_DESKTOP_COMMAND ${lib.escapeShellArg "${desktop}/bin/fleetix-hub-desktop"}";
   hasProxy = packages ? fleetix-agent-proxy;
-  proxyPkg =
-    if hasProxy
-    then packages.fleetix-agent-proxy
-    else null;
+  proxyPkg = proxyCfg.package;
   provenanceOauthPkg =
     if cfg.provenanceOauthPackage != null
     then cfg.provenanceOauthPackage
@@ -145,6 +146,7 @@
       ));
   workerCfg = proxyCfg.workerListener;
   googleWorkerCfg = proxyCfg.googleWorkerListener;
+  paperclipSocket = "%t/fleetix-agent-proxy/paperclip-omp.sock";
   # The socket's leading %t is the only intentional systemd specifier.
   escapeSocketArg = socket: let
     escaped = escapeSystemdExecArgs [socket];
@@ -356,6 +358,12 @@ in {
     };
     agentProxy = {
       enable = lib.mkEnableOption "Spillway-compatible multi-account AI agent proxy";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = packages.fleetix-agent-proxy;
+        defaultText = lib.literalExpression "packages.fleetix-agent-proxy";
+        description = "Agent proxy to run. Pin separately when worker qualification depends on the exact binary.";
+      };
       externalUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -411,6 +419,7 @@ in {
         default = "127.0.0.1:8317";
         description = "Loopback bind address for fleetix-agent-proxy.";
       };
+      paperclipListener = lib.mkEnableOption "the private Paperclip GPT-6.3 Astra worker socket";
       workerListener = {
         enable = lib.mkEnableOption "the OAuth-only Codex worker socket";
         unixSocket = lib.mkOption {
@@ -628,6 +637,10 @@ in {
           assertion = !(workerCfg.enable && googleWorkerCfg.enable && workerSocketsCollide workerCfg.unixSocket googleWorkerCfg.unixSocket);
           message = "Fleetix Agent Proxy Codex and Google worker sockets must use distinct paths (and cannot mix %t/ with /run/user/ when UID is unavailable).";
         }
+        {
+          assertion = !proxyCfg.paperclipListener || lib.all (worker: !worker.enable || !workerSocketsCollide worker.unixSocket paperclipSocket) [workerCfg googleWorkerCfg];
+          message = "Paperclip requires a dedicated worker socket.";
+        }
       ];
     }
     (lib.mkIf ompTracker.enable {
@@ -669,6 +682,19 @@ in {
           };
         }
         (lib.mkIf (proxyCfg.enable && hasProxy) {
+          fleetix-hub-codex-reset = {
+            Unit = {
+              Description = "Check an explicitly armed one-shot Codex reset";
+              After = ["fleetix-agent-proxy.service"];
+              ConditionPathExists = "%S/fleetix-hub/codex-reset/once.json";
+            };
+            Service = {
+              Type = "oneshot";
+              ExecStart = "${hubctl}/bin/hubctl providers codex-reset check";
+              UMask = "0077";
+              TimeoutStartSec = "2min";
+            };
+          };
           fleetix-agent-proxy = {
             Unit = {
               Description = "Fleetix Spillway-compatible multi-account AI agent proxy";
@@ -712,6 +738,7 @@ in {
                   " \"--worker-unix-socket\" ${workerSocketArg} "
                   + escapeSystemdExecArgs (map (model: "--worker-allowed-models=${model}") workerCfg.allowedModels)
                 )
+                + lib.optionalString proxyCfg.paperclipListener " \"--paperclip-unix-socket\" ${escapeSocketArg paperclipSocket}"
                 + lib.optionalString googleWorkerCfg.enable (
                   " \"--google-worker-unix-socket\" ${googleWorkerSocketArg} "
                   + escapeSystemdExecArgs (map (model: "--google-worker-allowed-models=${model}") googleWorkerCfg.allowedModels)
@@ -753,6 +780,14 @@ in {
           };
         })
       ];
+      systemd.user.timers.fleetix-hub-codex-reset = lib.mkIf localProxy {
+        Unit.Description = "Watch for OpenAI weekly Codex quota exhaustion";
+        Timer = {
+          OnCalendar = "*-*-* *:00/2:00";
+          AccuracySec = "10s";
+        };
+        Install.WantedBy = ["timers.target"];
+      };
       systemd.user.timers.fleetix-hub-collector = lib.mkIf (collectorCfg.enable && hasProxy) {
         Unit.Description = "Periodic AI provider usage collection for Fleetix Hub";
         Timer = {

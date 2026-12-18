@@ -254,6 +254,30 @@ fn wham_separates_credits_from_reset_grants() {
 }
 
 #[test]
+fn wham_only_preserves_the_last_percent_for_an_explicitly_open_plan() {
+    for (allowed, reached, used, left, status) in [
+        (Some(true), Some(false), 100.0, 1.0, QuotaStatus::Warning),
+        (Some(true), Some(false), 99.0, 1.0, QuotaStatus::Unknown),
+        (Some(true), Some(false), 99.75, 0.25, QuotaStatus::Unknown),
+        (Some(true), Some(true), 100.0, 0.0, QuotaStatus::Rejected),
+        (Some(false), Some(false), 100.0, 0.0, QuotaStatus::Rejected),
+        (Some(true), None, 100.0, 0.0, QuotaStatus::Unknown),
+        (None, Some(false), 100.0, 0.0, QuotaStatus::Unknown),
+    ] {
+        let (_, windows, _) = parse_chatgpt_wham_usage(
+            &json!({"rate_limit": {
+                "allowed": allowed, "limit_reached": reached,
+                "primary_window": {"used_percent": used, "limit_window_seconds": 604800}
+            }, "credits": {"balance": "0.00"}}),
+            now(),
+        );
+        let weekly = &windows[0];
+        assert_eq!(weekly.kind, QuotaWindowKind::Weekly);
+        assert_eq!((weekly.used_percent, weekly.remaining_percent, weekly.status), (Some(100.0 - left), Some(left), status));
+    }
+}
+
+#[test]
 fn wham_rejection_preserves_fractional_precision_and_missing_readings() {
     for flag in [json!({"allowed": false}), json!({"limit_reached": true})] {
         for (used, expected) in [(json!(1.0), Some(100.0)), (Value::Null, None)] {

@@ -13,21 +13,26 @@ use crate::ports::*;
 struct Unused;
 
 macro_rules! unused_port {
-    ($port:ident { $( $name:ident($($arg:ident: $ty:ty),*) -> $out:ty; )* }) => {
+    ($port:ident { $( $name:ident($($arg:ident: $ty:ty),*) -> $out:ty; )* } $(, $sync:ident() -> $result:ty)*) => {
         #[async_trait::async_trait]
         impl $port for Unused {
             $(async fn $name(&self, $($arg: $ty),*) -> $out {
                 panic!("mail/calendar must not call {}", stringify!($name))
+            })*
+            $(fn $sync(&self) -> $result {
+                panic!("mail/calendar must not call {}", stringify!($sync))
             })*
         }
     };
 }
 
 unused_port!(Paperclip {
+    activity_companies() -> PortResult<Vec<PaperclipCompany>>;
+    work_activity(_company: Uuid) -> PortResult<contracts::paperclip::CompanyActivity>;
     create_issue(_req: &IssueRequest) -> PortResult<ForeignRef>;
     create_approval(_req: &ApprovalRequest) -> PortResult<ForeignRef>;
     get_approval(_id: &str) -> PortResult<ApprovalView>;
-});
+}, board_url() -> Option<String>);
 unused_port!(Windmill {
     run_generation(_job: &GenerationJob) -> PortResult<String>;
     schedule_publication(_timer: &PublicationTimer) -> PortResult<String>;
@@ -176,8 +181,11 @@ async fn mail_calendar_postgres() {
         (overview.unread_count, overview.unread_signal_count, overview.recurring_vendor_count, overview.open_action_item_count),
         (2, 1, 0, 1)
     );
-    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, true).await.unwrap().len(), 1);
-    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 2);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, true, None, &[]).await.unwrap().len(), 1);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[]).await.unwrap().len(), 2);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, Some(now - TimeDelta::seconds(1)), &[]).await.unwrap().len(), 2);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, Some(now + TimeDelta::seconds(1)), &[]).await.unwrap().len(), 0);
+    assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[account.id]).await.unwrap().len(), 0);
     let analysis = hub.get_mail_message(&alice, id).await.unwrap().analysis;
     for (attempts, delay) in [(1, 5), (2, 15), (3, 60), (4, 360), (5, 1440), (6, 1440)] {
         hub.record_mail_enrichment_failure(&system, "alice", id, "malformed output").await.unwrap();
@@ -190,10 +198,10 @@ async fn mail_calendar_postgres() {
         .await
         .unwrap();
         assert_eq!(retry, (attempts, delay));
-        assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 1);
+        assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[]).await.unwrap().len(), 1);
         if attempts < 6 {
             sqlx::query("update mail_messages set enrichment_next_retry_at=now() where id=$1").bind(id).execute(&db).await.unwrap();
-            assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false).await.unwrap().len(), 2);
+            assert_eq!(hub.list_unenriched_mail(&system, "alice", 100, false, None, &[]).await.unwrap().len(), 2);
         }
     }
     assert_eq!(hub.get_mail_message(&alice, id).await.unwrap().analysis, analysis);

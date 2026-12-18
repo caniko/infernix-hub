@@ -1,6 +1,10 @@
 use hub_integrations::{calendar_sync, imap_sync, local_llm_bi, mail_parse};
 use sha2::{Digest, Sha256};
 use std::io::Cursor;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 const MESSAGE: &[u8] = b"From: Sender <sender@example.org>\r\nTo: you@example.org\r\nMessage-ID: <child@example.org>\r\nReferences: <root@example.org> <parent@example.org>\r\nSubject: =?UTF-8?B?Q2Fmw6k=?=\r\nX-Spam-Flag: NO\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello <b>world</b></p>";
 
@@ -84,27 +88,100 @@ fn llm_json_is_strict_but_accepts_fences() {
     assert!(local_llm_bi::parse_response("{\"classification\":\"invoice\"}").is_err());
 }
 
-async fn imap_fetch_fixture(search: &'static str, fetch: String) -> (u16, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+#[tokio::test]
+async fn local_llm_bi_disables_thinking_in_chat_completions() {
+    use axum::{Json, Router, routing::post};
+    use serde_json::{Value, json};
+
+    let (sent, mut received) = mpsc::unbounded_channel::<Value>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let sent = sent.clone();
+                async move {
+                    let is_digest = body["messages"][0]["content"].as_str().unwrap_or("").contains("digest facts");
+                    sent.send(body).unwrap();
+                    let content = if is_digest {
+                        json!({"summary": "All caught up"}).to_string()
+                    } else {
+                        json!({
+                            "classification": "invoice",
+                            "is_junk": false,
+                            "priority": "normal",
+                            "summary": "Monthly bill",
+                            "action_items": [],
+                            "topics": ["billing"],
+                            "vendor": "Acme"
+                        })
+                        .to_string()
+                    };
+                    Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+                }
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base_url = format!("http://{addr}");
+    let analysis = local_llm_bi::analyze(&client, &base_url, "test-model", "{\"subject\":\"Invoice\"}").await.unwrap();
+    assert_eq!(analysis.classification, "invoice");
+    let req = received.try_recv().unwrap();
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+    let summary = local_llm_bi::digest(&client, &base_url, "test-model", "2 invoices").await.unwrap();
+    assert_eq!(summary, "All caught up");
+    let req = received.try_recv().unwrap();
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+    server.abort();
+    let _ = server.await;
+}
+
+type ImapFixtureSocket = BufReader<TcpStream>;
+
+async fn expect_imap_command(socket: &mut ImapFixtureSocket, expected: &str) {
+    let mut command = String::new();
+    socket.read_line(&mut command).await.unwrap();
+    assert_eq!(command, expected);
+}
+
+async fn imap_exchange(socket: &mut ImapFixtureSocket, expected: &str, response: &str) {
+    expect_imap_command(socket, expected).await;
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+async fn imap_search_fixture<F>(
+    start_uid: u32,
+    search: impl Into<String>,
+    fetch: impl FnOnce(ImapFixtureSocket) -> F + Send + 'static,
+) -> (u16, tokio::task::JoinHandle<()>)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let search = search.into();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = BufReader::new(stream);
         socket.write_all(b"* OK ready\r\n").await.unwrap();
-        for (expected, response) in [
-            ("H1 LOGIN \"user\" \"test\"\r\n", "H1 OK\r\n".to_string()),
-            ("H2 SELECT \"INBOX\"\r\n", "* OK [UIDVALIDITY 7] current\r\nH2 OK\r\n".into()),
-            ("H3 UID SEARCH UID 1:*\r\n", format!("* SEARCH {}\r\nH3 OK\r\n", search.replace(',', " "))),
-            (format!("H4 UID FETCH {search} (UID FLAGS BODY.PEEK[])\r\n").as_str(), fetch),
-        ] {
-            let mut command = String::new();
-            socket.read_line(&mut command).await.unwrap();
-            assert_eq!(command, expected);
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
+        imap_exchange(&mut socket, "H1 LOGIN \"user\" \"test\"\r\n", "H1 OK\r\n").await;
+        imap_exchange(&mut socket, "H2 SELECT \"INBOX\"\r\n", "* OK [UIDVALIDITY 7] current\r\nH2 OK\r\n").await;
+        imap_exchange(&mut socket, &format!("H3 UID SEARCH UID {start_uid}:*\r\n"), &format!("* SEARCH {search}\r\nH3 OK\r\n")).await;
+        fetch(socket).await;
     });
     (port, server)
+}
+
+async fn imap_fetch_fixture(search: &'static str, fetch: String) -> (u16, tokio::task::JoinHandle<()>) {
+    imap_search_fixture(1, search.replace(',', " "), move |mut socket| async move {
+        imap_exchange(&mut socket, &format!("H4 UID FETCH {search} (UID FLAGS BODY.PEEK[])\r\n"), &fetch).await;
+    })
+    .await
 }
 
 #[tokio::test]
@@ -151,6 +228,180 @@ async fn imap_rejects_nil_missing_duplicate_and_unrequested_fetch_uids() {
         let result = imap_sync::sync_imap(&connection, &["INBOX".into()], &serde_json::Value::Null, |_, _| Ok(None)).await;
         assert_eq!(result.unwrap_err(), imap_sync::ImapSyncError::FetchFailed);
         server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn imap_archives_large_mail_and_continues_to_the_next_uid() {
+    const SIZE: usize = 15 * 1024 * 1024 + 1;
+    let mut fetch = String::with_capacity(SIZE + 256);
+    fetch.push_str(&format!("* 1 FETCH (UID 42 BODY[] {{{SIZE}}}\r\n"));
+    let start = fetch.len();
+    fetch.push_str("Subject: Large message\r\n\r\n");
+    fetch.extend(std::iter::repeat_n('x', start + SIZE - fetch.len()));
+    let raw = &fetch.as_bytes()[start..];
+    let hash = hex::encode(Sha256::digest(raw));
+    assert_eq!(mail_parse::parse_eml(raw, "INBOX").unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    fetch.push_str(")\r\n* 2 FETCH (UID 43 BODY[] \"\")\r\nH4 OK\r\n");
+    let (port, server) = imap_fetch_fixture("42,43", fetch).await;
+    let connection = imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+    let (batch, cursor) = imap_sync::sync_imap(&connection, &["INBOX".into()], &serde_json::Value::Null, |message, raw| {
+        let uid = message.imap_location.as_ref().unwrap().uid;
+        if uid == 42 {
+            assert_eq!(raw.len(), SIZE);
+            assert_eq!(hex::encode(Sha256::digest(raw)), hash);
+            assert_eq!(message.content_sha256.as_deref(), Some(hash.as_str()));
+            assert_eq!(message.size_bytes, SIZE as i64);
+            assert_eq!(message.subject, "Large message");
+        } else {
+            assert!(raw.is_empty());
+        }
+        Ok(Some(format!("archive/{uid}.eml")))
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(
+        batch.iter().map(|message| message.raw_path.as_deref()).collect::<Vec<_>>(),
+        [Some("archive/42.eml"), Some("archive/43.eml")]
+    );
+    assert_eq!(cursor, serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":43}}));
+}
+
+#[tokio::test]
+async fn imap_distinguishes_invalid_oversized_and_truncated_literals() {
+    for (literal, expected) in [
+        ("{+4}\r\n", "invalid IMAP literal length"),
+        ("{67108865}\r\n", "IMAP literal exceeds 64 MiB"),
+        ("{4}\r\nabc", "IMAP literal read failed"),
+    ] {
+        let (port, server) = imap_fetch_fixture("42", format!("* 1 FETCH (UID 42 BODY[] {literal}")).await;
+        let connection =
+            imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+        let result =
+            imap_sync::sync_imap(&connection, &["INBOX".into()], &serde_json::Value::Null, |_, _| panic!("unexpected archive")).await;
+        assert_eq!(result.unwrap_err(), imap_sync::ImapSyncError::ProtocolError(expected));
+        server.await.unwrap();
+    }
+}
+
+async fn advance_imap_time(seconds: u64) {
+    // Keep auto-advance off while either side waits for real TCP readiness.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+async fn expect_imap_disconnect(socket: &mut ImapFixtureSocket) {
+    let mut command = String::new();
+    socket.read_line(&mut command).await.unwrap();
+    assert!(command.is_empty(), "unexpected IMAP command after the budget: {command:?}");
+}
+
+async fn send_imap_body(socket: &mut ImapFixtureSocket, observed: &mut mpsc::UnboundedReceiver<i64>, uid: i64) {
+    let response = format!("* {} FETCH (UID {uid} BODY[] \"\")\r\n", uid - 41);
+    socket.write_all(response.as_bytes()).await.unwrap();
+    assert_eq!(observed.recv().await, Some(uid));
+}
+
+#[tokio::test]
+async fn imap_finishes_slow_fetch_group_and_resumes_at_first_unfetched_uid() {
+    let (archived, mut observed) = mpsc::unbounded_channel();
+    let (port, server) = imap_search_fixture(42, "47 43 46 42 45 44", move |mut socket| async move {
+        expect_imap_command(&mut socket, "H4 UID FETCH 42,43,44,45,46 (UID FLAGS BODY.PEEK[])\r\n").await;
+        for uid in 42..=46 {
+            advance_imap_time(25).await;
+            send_imap_body(&mut socket, &mut observed, uid).await;
+        }
+        // The group is still in flight at +125s: all bodies arrived, but no tagged OK yet.
+        socket.write_all(b"H4 OK\r\n").await.unwrap();
+        expect_imap_disconnect(&mut socket).await;
+    })
+    .await;
+
+    let connection = imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+    let folders = ["INBOX".into(), "[Gmail]/Sent Mail".into()];
+    let cursor = serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":41},"[Gmail]/Sent Mail":{"uidvalidity":9,"last_uid":88}});
+    let (batch, checkpoint) = imap_sync::sync_imap(&connection, &folders, &cursor, move |message, _| {
+        archived.send(message.imap_location.as_ref().unwrap().uid).unwrap();
+        Ok(None)
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(batch.iter().map(|message| message.imap_location.as_ref().unwrap().uid).collect::<Vec<_>>(), [42, 43, 44, 45, 46]);
+    assert_eq!(
+        checkpoint,
+        serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":46},"[Gmail]/Sent Mail":{"uidvalidity":9,"last_uid":88}})
+    );
+
+    let (port, server) = imap_search_fixture(47, "47", |mut socket| async move {
+        let response =
+            format!("* 6 FETCH (UID 47 BODY[] {{{}}}\r\n{})\r\nH4 OK\r\n", MESSAGE.len(), std::str::from_utf8(MESSAGE).unwrap(),);
+        imap_exchange(&mut socket, "H4 UID FETCH 47 (UID FLAGS BODY.PEEK[])\r\n", &response).await;
+        imap_exchange(&mut socket, "H5 SELECT \"[Gmail]/Sent Mail\"\r\n", "* OK [UIDVALIDITY 9] current\r\nH5 OK\r\n").await;
+        imap_exchange(&mut socket, "H6 UID SEARCH UID 89:*\r\n", "* SEARCH\r\nH6 OK\r\n").await;
+    })
+    .await;
+    let connection = imap_sync::Connection { port, ..connection };
+    let (batch, checkpoint) = imap_sync::sync_imap(&connection, &folders, &checkpoint, |_, raw| {
+        assert_eq!(raw, MESSAGE);
+        Ok(None)
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+    let [message] = batch.as_slice() else { panic!("expected exactly the resumed message") };
+    let location = message.imap_location.as_ref().unwrap();
+    assert_eq!((location.folder.as_str(), location.uidvalidity, location.uid), ("INBOX", 7, 47));
+    assert_eq!(message.subject, "Café");
+    assert_eq!(
+        checkpoint,
+        serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":47},"[Gmail]/Sent Mail":{"uidvalidity":9,"last_uid":88}})
+    );
+}
+
+#[tokio::test]
+async fn imap_hard_timeout_returns_only_acknowledged_groups() {
+    for acknowledge_first_group in [false, true] {
+        let (archived, mut observed) = mpsc::unbounded_channel();
+        let (port, server) = imap_search_fixture(42, "42 43 44 45 46 47 48 49", move |mut socket| async move {
+            expect_imap_command(&mut socket, "H4 UID FETCH 42,43,44,45,46 (UID FLAGS BODY.PEEK[])\r\n").await;
+            let partial_uids = if acknowledge_first_group {
+                for uid in 42..=46 {
+                    send_imap_body(&mut socket, &mut observed, uid).await;
+                }
+                socket.write_all(b"H4 OK\r\n").await.unwrap();
+                expect_imap_command(&mut socket, "H5 UID FETCH 47,48,49 (UID FLAGS BODY.PEEK[])\r\n").await;
+                [49, 47]
+            } else {
+                [46, 42]
+            };
+            for uid in partial_uids {
+                send_imap_body(&mut socket, &mut observed, uid).await;
+            }
+            // These bodies were processed, but this FETCH never receives its tagged OK.
+            advance_imap_time(250).await;
+            expect_imap_disconnect(&mut socket).await;
+        })
+        .await;
+
+        let connection =
+            imap_sync::Connection { host: "127.0.0.1", port, tls: imap_sync::TlsMode::Plain, username: "user", password: "test" };
+        let cursor = serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":41}});
+        let result = imap_sync::sync_imap(&connection, &["INBOX".into()], &cursor, move |message, _| {
+            archived.send(message.imap_location.as_ref().unwrap().uid).unwrap();
+            Ok(None)
+        })
+        .await;
+        server.await.unwrap();
+        if acknowledge_first_group {
+            let (batch, checkpoint) = result.unwrap();
+            assert_eq!(batch.iter().map(|message| message.imap_location.as_ref().unwrap().uid).collect::<Vec<_>>(), [42, 43, 44, 45, 46]);
+            assert_eq!(checkpoint, serde_json::json!({"INBOX":{"uidvalidity":7,"last_uid":46}}));
+        } else {
+            assert_eq!(result.unwrap_err(), imap_sync::ImapSyncError::TimedOut);
+        }
     }
 }
 

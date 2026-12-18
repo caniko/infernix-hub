@@ -130,7 +130,7 @@
     });
   in {
     packages = forAllSystems (system: {
-      inherit (perSystem.${system}.packages) fleetix-hubd hubctl fleetix-hub-desktop fleetix-hub-tray fleetix-agent-proxy;
+      inherit (perSystem.${system}.packages) fleetix-hubd hubctl fleetix-hub-desktop fleetix-hub-tray fleetix-agent-proxy n8n-workflows;
       default = perSystem.${system}.packages.fleetix-hubd;
     });
 
@@ -139,6 +139,10 @@
     devShells = forAllSystems (system: perSystem.${system}.shells);
 
     formatter = forAllSystems (system: perSystem.${system}.treefmtWrapper);
+
+    lib = {
+      n8nWorkflowsDir = ./workflows/n8n;
+    };
 
     nixosModules.default = import ./nix/module.nix {inherit self harbor-rs harbor-db;};
     nixosModules.fleetix-hub = self.nixosModules.default;

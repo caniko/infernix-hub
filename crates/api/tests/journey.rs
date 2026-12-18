@@ -114,7 +114,7 @@ impl H {
 
     async fn finish_look(&self, persona: Uuid, pass: Uuid, variants: usize) -> LookPass {
         self.tick().await;
-        self.wait_queued(variants).await;
+        self.wait_queued(pass, variants).await;
         let comfy = self.fx.comfy.as_ref().unwrap();
         for _ in 0..variants as u64 * (comfy.steps + 1) {
             comfy.tick();
@@ -259,7 +259,7 @@ async fn a_second_look_pass_waits_for_the_gpu_gate() {
     let persona = h.persona().await.id;
     let p1 = h.op.request_look_pass(persona, &look_input(None, 1)).await.unwrap();
     h.tick().await;
-    h.wait_queued(1).await;
+    h.wait_queued(p1.generation.id, 1).await;
     let p2 = h.op.request_look_pass(persona, &look_input(None, 1)).await.unwrap();
     h.tick().await;
     let look = h.op.individual_look(persona).await.unwrap();
@@ -952,10 +952,13 @@ impl H {
     }
 
     async fn brief_with(&self, news: Option<Uuid>, producer: Producer) -> ContentItem {
-        let p = self.persona().await;
+        self.brief_for(self.persona().await.id, news, producer).await
+    }
+
+    async fn brief_for(&self, persona_id: Uuid, news: Option<Uuid>, producer: Producer) -> ContentItem {
         self.op
             .create_brief(&CreateBriefIn {
-                persona_id: p.id,
+                persona_id,
                 news_item_id: news,
                 title: "Kiln story".into(),
                 brief: Brief {
@@ -983,7 +986,7 @@ impl H {
             .await
             .unwrap();
         self.tick().await; // outbox → fixture Windmill procedure
-        self.wait_queued(variants as usize).await;
+        self.wait_queued(g.id, variants as usize).await;
         let comfy = self.fx.comfy.as_ref().unwrap();
         for _ in 0..(variants as u64 * (comfy.steps + 1)) {
             comfy.tick();
@@ -992,15 +995,25 @@ impl H {
         self.generation(content, g.id).await
     }
 
-    async fn wait_queued(&self, n: usize) {
+    async fn wait_queued(&self, generation: Uuid, n: usize) {
+        // The fixture enqueues each prompt before posting its receipt. Wait for
+        // the procedure to finish so reconciliation cannot skip a locked row.
+        let root = domain::production::get_generation(&self.hub, generation)
+            .await
+            .unwrap()
+            .attempts
+            .into_iter()
+            .find(|a| a.kind == AttemptKind::WindmillRoot)
+            .expect("generation procedure submitted");
         let comfy = self.fx.comfy.as_ref().unwrap();
         for _ in 0..100 {
-            if comfy.queued().len() + comfy.running().iter().count() >= n {
+            if self.hub.windmill.job(&root.external_id).await.unwrap().status == domain::ports::JobStatus::Succeeded {
+                assert!(comfy.queued().len() + usize::from(comfy.running().is_some()) >= n);
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("procedure did not submit {n} prompts");
+        panic!("generation procedure {} did not finish submitting {n} prompts", root.external_id);
     }
 
     async fn generation(&self, content: Uuid, id: Uuid) -> GenerationRequest {
@@ -1368,6 +1381,49 @@ async fn intent_date_bounds_include_near_term_intents_beyond_the_default_limit()
 
     let reversed = PublicationIntentsQuery { start_date: Some(next), end_date: Some(near) };
     assert!(matches!(h.op.intents_with_query(&reversed).await.unwrap_err(), ClientError::Api { status: 400, .. }));
+}
+
+#[tokio::test]
+async fn account_owner_scopes_personas_briefs_and_approvals() {
+    let Some(h) = harness().await else { return };
+    let default_persona = h.persona().await;
+    let mut seed: bootstrap::Seed = serde_json::from_value(json!({
+        "personas": [{"company_id":"sorrel","name":default_persona.name,"voice":"Technical"}],
+        "accounts": [{"company_id":"sorrel","id":"reviewed","platform":"mastodon","handle":"sorrel","transport":"fixture",
+            "persona":default_persona.name,"capabilities":{"publish":true,"comments":false,"mentions":false,
+            "replies":false,"dms":false,"analytics":false}}]
+    }))
+    .unwrap();
+    for _ in 0..2 {
+        bootstrap::apply_seed(&h.hub, &seed, "fixture-company").await.unwrap();
+    }
+    let account = h.op.accounts().await.unwrap().into_iter().find(|a| a.id == "reviewed").unwrap();
+    assert_eq!(account.company_id, "sorrel");
+    let persona = account.persona_id.unwrap();
+    assert_ne!(persona, default_persona.id);
+    let item = h.brief_for(persona, None, Producer::Delegated).await;
+    let release = h.freeze(item.id, &["reviewed"], "Reviewed").await;
+    assert_eq!(release.actions[0].company_id, "sorrel");
+    let mixed = FreezeReleaseIn {
+        account_ids: vec!["reviewed".into(), "fixture-mastodon".into()],
+        timing: release.actions[0].timing.clone(),
+        platform_settings: json!({}),
+        text: "Mixed".into(),
+        reply_to: None,
+    };
+    assert_eq!(code(h.op.freeze_release(item.id, &mixed).await.unwrap_err()), "account_owner_mismatch");
+    h.op.request_review(release.id).await.unwrap();
+    for key in [format!("issue:content:{}", item.id), format!("approval:{}", release.id)] {
+        let payload: serde_json::Value =
+            domain::sqlx::query_scalar("select payload from outbox where idempotency_key=$1").bind(key).fetch_one(&h.hub.db).await.unwrap();
+        assert_eq!(payload["company_id"], "sorrel");
+    }
+    seed.accounts[0].company_id = None;
+    seed.accounts[0].handle = "changed".into();
+    assert!(bootstrap::apply_seed(&h.hub, &seed, "fixture-company").await.unwrap_err().to_string().contains("another company"));
+    assert_eq!(h.op.accounts().await.unwrap().into_iter().find(|a| a.id == "reviewed").unwrap(), account);
+    seed.accounts[0].company_id = Some("unrelated".into());
+    assert!(bootstrap::apply_seed(&h.hub, &seed, "fixture-company").await.unwrap_err().to_string().contains("exactly one persona"));
 }
 
 #[tokio::test]
@@ -1784,7 +1840,7 @@ async fn targeted_cancel_leaves_unrelated_work_running() {
     let wf = h.workflow("poster-txt2img").await;
     let g = h.op.generate(item.id, &GenerateIn { workflow_id: wf.id, inputs: json!({ "prompt": "x" }), variants: 2 }).await.unwrap();
     h.tick().await;
-    h.wait_queued(3).await;
+    h.wait_queued(g.id, 3).await;
     let out = h.op.cancel_generation(g.id).await.unwrap();
     assert_eq!(out.state, GenerationState::Cancelled, "{out:?}");
     assert_eq!(comfy.running().as_deref(), Some("unrelated-job"), "unrelated job still running");
@@ -1837,7 +1893,7 @@ async fn assets_survive_engine_history_cleanup_and_restart() {
     let wf = h.workflow("poster-txt2img").await;
     let g = h.op.generate(item.id, &GenerateIn { workflow_id: wf.id, inputs: json!({ "prompt": "y" }), variants: 1 }).await.unwrap();
     h.tick().await;
-    h.wait_queued(1).await;
+    h.wait_queued(g.id, 1).await;
     // Hub "restarts" mid-production with no progress socket: state is durable.
     let comfy = h.fx.comfy.clone().unwrap();
     for _ in 0..(comfy.steps + 1) {
@@ -1889,6 +1945,72 @@ async fn chat_suggestions_are_proposals_not_canon() {
     assert_eq!(code(h.op.decide_canon(stale.id, &CanonDecisionIn::Accept).await.unwrap_err()), "stale_canon_base");
     // Procedure tokens cannot read product data.
     assert_eq!(code(h.procedure.news().await.unwrap_err()), "forbidden");
+}
+
+#[tokio::test]
+async fn paperclip_activity_is_operator_only_even_when_the_directory_is_empty() {
+    let Some(h) = harness().await else { return };
+    domain::system::issue_token(&h.hub.db, "personal", Role::Member, Some("personal".into())).await.unwrap();
+    let member = HubClient::new(&h.url, "personal");
+    assert!(!member.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(code(member.paperclip_activity().await.unwrap_err()), "forbidden");
+    assert_eq!(code(h.agent.paperclip_activity().await.unwrap_err()), "forbidden");
+    assert_eq!(code(h.procedure.paperclip_activity().await.unwrap_err()), "forbidden");
+    let data = h.op.paperclip_activity().await.unwrap();
+    assert!(data.organizations.is_empty() && data.unavailable.is_empty() && !data.offline);
+}
+
+#[tokio::test]
+async fn paperclip_activity_only_grants_the_named_member_read_access() {
+    let Some(db) = fresh_db().await else { return };
+    let assets = std::env::temp_dir().join(format!("ihub-test-{}", Uuid::new_v4()));
+    let h = start_with(&db, &assets, |s| s.paperclip_activity_member = Some("personal".into())).await;
+    for name in ["personal", "personal-other"] {
+        domain::system::issue_token(&h.hub.db, name, Role::Member, Some(name.into())).await.unwrap();
+    }
+    let member = HubClient::new(&h.url, "personal");
+    assert!(member.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(member.paperclip_activity().await.unwrap(), h.op.paperclip_activity().await.unwrap());
+    assert_eq!(code(member.set_pause(&PauseIn { paused: true, reason: None }).await.unwrap_err()), "forbidden");
+    assert_eq!(code(member.fleet_status().await.unwrap_err()), "forbidden");
+    let other = HubClient::new(&h.url, "personal-other");
+    assert!(!other.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(code(other.paperclip_activity().await.unwrap_err()), "forbidden");
+    domain::system::issue_token(&h.hub.db, "personal", Role::Agent, Some("personal".into())).await.unwrap();
+    assert!(!member.status().await.unwrap().capabilities.unwrap().paperclip_activity_read);
+    assert_eq!(code(member.paperclip_activity().await.unwrap_err()), "forbidden");
+}
+
+#[tokio::test]
+async fn paperclip_activity_keeps_company_histories_separate_and_gaps_unknown() {
+    let Some(h) = harness().await else { return };
+    let now = Utc::now().timestamp_millis();
+    let board = h.fx.paperclip.as_ref().unwrap();
+    for (name, state) in [("Beta", "paused"), ("Alpha", "idle")] {
+        let id = Uuid::new_v4();
+        let row = serde_json::from_value(json!({
+            "id":id, "name":name, "prefix":"ORG", "sampledAt":now, "state":state, "partial":false,
+            "ready":0, "queued":0, "blocked":0, "review":0, "completed":0, "held":0,
+            "agents":[], "reasons":{}, "pending":[], "executions":[], "days":[]
+        }))
+        .unwrap();
+        board.activity.lock().unwrap().insert(id, row);
+        domain::sqlx::query("insert into paperclip_activity_samples (company_id,sampled_at,state) values ($1,$2,$3)")
+            .bind(id)
+            .bind(now - 30_000)
+            .bind(json!(state))
+            .execute(&h.hub.db)
+            .await
+            .unwrap();
+    }
+    let data = h.op.paperclip_activity().await.unwrap();
+    assert!(!data.offline && data.unavailable.is_empty());
+    let [alpha, beta] = data.organizations.as_slice() else { panic!("expected both organizations") };
+    assert_eq!(alpha.current.name, "Alpha");
+    assert_eq!(alpha.timeline[0].state, paperclip::State::Unknown);
+    assert_eq!(alpha.timeline[1], paperclip::Period { start: now - 30_000, end: now, state: paperclip::State::Idle });
+    assert_eq!(beta.timeline[1].state, paperclip::State::Paused);
+    assert!(!alpha.current.partial && !beta.current.partial);
 }
 
 #[test]

@@ -100,7 +100,8 @@ impl Catalog {
     }
 }
 
-struct Proxy {
+pub(super) struct Proxy {
+    http: Client,
     url: Url,
     key: String,
 }
@@ -185,15 +186,55 @@ fn model_account(provider: &str, id: &str, label: &str) -> ModelAccount {
     .expect("valid account fields")
 }
 
+fn session_id(arg: &str) -> Result<String> {
+    let out = Command::new("id").arg(arg).output().context("reading Unix session identity")?;
+    ensure!(out.status.success(), "could not read Unix session identity");
+    Ok(String::from_utf8(out.stdout)?.trim().into())
+}
+
+pub(super) fn session_uid() -> Result<u32> {
+    let uid = session_id("-u")?.parse()?;
+    ensure!(uid != 0, "run as the credential-owning user, not root");
+    Ok(uid)
+}
+
+pub(super) fn local_client() -> Result<Client> {
+    Ok(Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(20)).build()?)
+}
+
+impl Proxy {
+    pub(super) fn open(http: Client, raw_url: &str, path: &Path, uid: u32) -> Result<Self> {
+        let mut url = loopback(raw_url)?;
+        ensure!(matches!(url.path().trim_end_matches('/'), "" | "/v8/management"), "proxy must expose Spillway v8 management");
+        url.set_path("/v8/management/");
+        let key =
+            read_local(path, Some(uid)).context("reading private proxy management key")?.context("proxy management key file not found")?;
+        ensure!(!key.trim().is_empty(), "proxy management key is empty");
+        Ok(Self { http, url, key: key.trim().into() })
+    }
+
+    pub(super) async fn request(&self, method: Method, path: &str, payload: Option<Value>) -> Result<Value> {
+        let mut request = self.http.request(method, self.url.join(path)?).bearer_auth(&self.key);
+        if let Some(body) = payload {
+            request = request.json(&body);
+        }
+        let mut response = request.send().await.map_err(|_| anyhow::anyhow!("local proxy request failed"))?;
+        ensure!(response.status().is_success(), "local proxy rejected the request");
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("local proxy response failed"))? {
+            ensure!(body.len() + chunk.len() <= MAX_INPUT as usize, "local proxy response is too large");
+            body.extend_from_slice(&chunk);
+        }
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid local proxy response"))
+    }
+}
+
 pub(super) async fn run(client: &HubClient, options: Options) -> Result<()> {
-    let id = |arg: &str| -> Result<String> {
-        let out = Command::new("id").arg(arg).output().context("reading Unix session identity")?;
-        ensure!(out.status.success(), "could not read Unix session identity");
-        Ok(String::from_utf8(out.stdout)?.trim().into())
-    };
-    let user = id("-un")?;
-    let uid = id("-u")?.parse()?;
-    ensure!(uid != 0, "run collect as the credential-owning user, not root");
+    let user = session_id("-un")?;
+    let uid = session_uid()?;
     ensure!(options.user.is_none_or(|u| u == user), "--user must be the invoking Unix user");
     let local_host = fs::read_to_string("/proc/sys/kernel/hostname")?.trim().to_owned();
     let host = options.host.unwrap_or_else(|| local_host.clone());
@@ -207,19 +248,14 @@ pub(super) async fn run(client: &HubClient, options: Options) -> Result<()> {
     } else {
         Catalog::default()
     };
+    let http = local_client()?;
     let proxy = if let (Some(raw_url), Some(path)) = (options.proxy_url, options.proxy_management_key_file) {
-        let mut url = loopback(&raw_url)?;
-        ensure!(matches!(url.path().trim_end_matches('/'), "" | "/v8/management"), "proxy must expose Spillway v8 management");
-        url.set_path("/v8/management/");
-        let key =
-            read_local(&path, Some(uid)).context("reading private proxy management key")?.context("proxy management key file not found")?;
-        ensure!(!key.trim().is_empty(), "proxy management key is empty");
-        Some(Proxy { url, key: key.trim().into() })
+        Some(Proxy::open(http.clone(), &raw_url, &path, uid)?)
     } else {
         None
     };
     let collector = Collector {
-        http: Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().timeout(Duration::from_secs(20)).build()?,
+        http,
         host,
         user,
         uid,
@@ -488,22 +524,7 @@ impl Collector {
     }
 
     async fn proxy_request(&self, method: Method, path: &str, payload: Option<Value>) -> Result<Value> {
-        let proxy = self.proxy.as_ref().context("local proxy is not configured")?;
-        let mut request = self.http.request(method, proxy.url.join(path)?).bearer_auth(&proxy.key);
-        if let Some(body) = payload {
-            request = request.json(&body);
-        }
-        let mut response = request.send().await.map_err(|_| anyhow::anyhow!("local proxy request failed"))?;
-        ensure!(response.status().is_success(), "local proxy rejected the request");
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| anyhow::anyhow!("local proxy response failed"))? {
-            ensure!(body.len() + chunk.len() <= MAX_INPUT as usize, "local proxy response is too large");
-            body.extend_from_slice(&chunk);
-        }
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("invalid local proxy response"))
+        self.proxy.as_ref().context("local proxy is not configured")?.request(method, path, payload).await
     }
 
     async fn proxy_inventory(&self) -> Result<ProxyInventory> {

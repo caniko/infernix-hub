@@ -15,7 +15,7 @@ clap.workspace = true
 contracts = { workspace = true, features = ["client"] }
 domain.workspace = true
 # MCP server composition; `mcp-server` exposes `fleetix::mcp_server`.
-fleetix = { version = "0.10.1", default-features = false, features = ["mcp-server"] }
+fleetix = { workspace = true, features = ["mcp-server"] }
 integrations.workspace = true
 reqwest.workspace = true
 rmcp = { version = "3.9.0", default-features = false, features = ["server"] }

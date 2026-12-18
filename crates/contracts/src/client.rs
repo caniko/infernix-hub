@@ -158,6 +158,9 @@ impl HubClient {
     pub async fn fleet_status(&self) -> Result<fleet::FleetStatus, ClientError> {
         self.get("/fleet/status").await
     }
+    pub async fn paperclip_activity(&self) -> Result<crate::paperclip::Activity, ClientError> {
+        self.get("/paperclip/activity").await
+    }
     pub async fn secrets(&self) -> Result<SecretInventoryView, ClientError> {
         self.get("/secrets").await
     }

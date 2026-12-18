@@ -312,6 +312,9 @@
     builtins.match ''https?://[^/@?#\\[:space:][:cntrl:]]+(/[^?#\\[:space:][:cntrl:]]*)?'' url
     != null
     && !lib.hasInfix "/private-" url;
+  loopbackHttpUrl = url:
+    nonSecretHttpUrl url
+    && builtins.match ''https?://(127\.[0-9.]+|localhost|\[::1])(:[0-9]+)?(/.*)?'' url != null;
   mail = cfg.mail;
   calendar = cfg.calendar;
   mailConfig = {
@@ -320,6 +323,7 @@
     accounts = lib.mapAttrsToList (_: account:
       {
         inherit (account) owner label provider transport address enabled visibility;
+        bi_privacy = account.biPrivacy;
         password_file = runtimeCredential account.passwordFile;
         export_dir = account.exportDir;
       }
@@ -332,13 +336,23 @@
       inherit (mail.bi) enable;
       interval_seconds = mail.bi.llm.intervalSeconds;
       max_batch_per_tick = mail.bi.llm.maxBatchPerTick;
+      max_age_days = mail.bi.llm.maxAgeDays;
       skip_junk = mail.bi.llm.skipJunk;
       llm = {
         inherit (mail.bi.llm) enable model;
+        unix_socket = runtimeCredential mail.bi.llm.unixSocket;
         base_url =
           if nonSecretHttpUrl mail.bi.llm.baseUrl
           then mail.bi.llm.baseUrl
           else throw "fleetix-hub: mail.bi.llm.baseUrl must be a credential-free HTTP(S) endpoint.";
+      };
+      local_llm = {
+        inherit (mail.bi.localLlm) enable model;
+        unix_socket = runtimeCredential mail.bi.localLlm.unixSocket;
+        base_url =
+          if !mail.bi.localLlm.enable || loopbackHttpUrl mail.bi.localLlm.baseUrl
+          then mail.bi.localLlm.baseUrl
+          else throw "fleetix-hub: mail.bi.localLlm.baseUrl must be a loopback HTTP(S) endpoint.";
       };
     };
   };
@@ -393,8 +407,10 @@
     description = "Whether this entry participates in sync.";
   };
 in {
-  imports = [harbor-db.nixosModules.default];
-
+  imports = [
+    harbor-db.nixosModules.default
+    (import ./operations-module.nix {inherit self;})
+  ];
   options.services.fleetix-hub = {
     enable = mkEnableOption "fleetix-hub content operations hub";
 
@@ -424,6 +440,11 @@ in {
               type = types.enum ["private" "shared"];
               default = "private";
               description = "Private to the owner, or shared with authenticated human owners.";
+            };
+            biPrivacy = mkOption {
+              type = types.enum ["cloud_allowed" "local_only"];
+              default = "cloud_allowed";
+              description = "Whether background mail BI may use the primary/cloud LLM endpoint or must stay on mail.bi.localLlm (fail closed).";
             };
             provider = mkOption {
               type = types.enum ["gmail" "protonmail" "tutanota" "imap" "export_dir"];
@@ -466,23 +487,43 @@ in {
       bi = {
         enable = mkEnableOption "background mail business intelligence";
         llm = {
-          enable = mkEnableOption "local LLM enrichment for mail";
+          enable = mkEnableOption "primary LLM enrichment for cloud-allowed mail accounts";
           baseUrl = mkOption {
             type = types.str;
             default = "http://127.0.0.1:8013/v1";
-            description = "Local OpenAI-compatible endpoint for mail enrichment.";
+            description = "OpenAI-compatible endpoint for cloud-allowed mail enrichment.";
           };
+          unixSocket = nullableString "Optional AF_UNIX socket path used to reach mail.bi.llm.baseUrl without a TCP listener.";
           model = mkOption {
             type = types.str;
             default = "";
-            description = "Model to use when LLM enrichment is enabled.";
+            description = "Model to use when mail.bi.llm is enabled.";
           };
           maxBatchPerTick = positive 10 "Maximum messages enriched per pass (the daemon caps this at 100).";
-          intervalSeconds = positive 120 "Seconds between enrichment passes.";
+          intervalSeconds = positive 300 "Seconds between enrichment passes.";
+          maxAgeDays = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = 30;
+            description = "Skip LLM enrichment for messages older than this many days; null enriches all history.";
+          };
           skipJunk = mkOption {
             type = types.bool;
             default = true;
-            description = "Do not send messages classified as junk to the local LLM.";
+            description = "Do not send messages classified as junk to the LLM.";
+          };
+        };
+        localLlm = {
+          enable = mkEnableOption "loopback-only local LLM enrichment for mail accounts marked biPrivacy = local_only";
+          baseUrl = mkOption {
+            type = types.str;
+            default = "http://127.0.0.1:8013/v1";
+            description = "Loopback-only OpenAI-compatible endpoint for local_only mail accounts.";
+          };
+          unixSocket = nullableString "Optional AF_UNIX socket path used to reach mail.bi.localLlm.baseUrl.";
+          model = mkOption {
+            type = types.str;
+            default = "";
+            description = "Model to use for local_only mail accounts when mail.bi.localLlm is enabled.";
           };
         };
       };
@@ -795,6 +836,11 @@ in {
     personas = mkOption {
       type = types.listOf (types.submodule {
         options = {
+          company_id = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            description = "Owner of this persona. Defaults to the Hub company.";
+          };
           name = mkOption {type = types.str;};
           voice = mkOption {type = types.str;};
           rules = mkOption {
@@ -818,6 +864,11 @@ in {
     accounts = mkOption {
       type = types.listOf (types.submodule {
         options = {
+          company_id = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            description = "Owner of this account and its persona. Defaults to the Hub company.";
+          };
           id = mkOption {type = types.str;};
           platform = mkOption {type = types.str;};
           handle = mkOption {type = types.str;};
@@ -1121,6 +1172,13 @@ in {
         {
           assertion = cfg.secretInventoryFile == null || !lib.any (home: lib.hasPrefix home (toString cfg.secretInventoryFile)) ["/home/" "/root/" "/run/user/"];
           message = "fleetix-hub: secretInventoryFile must live outside /home, /root and /run/user (the unit runs with ProtectHome).";
+        }
+        {
+          assertion = lib.all (sock: sock == null || !lib.any (home: lib.hasPrefix home sock) ["/home/" "/root/" "/run/user/"]) [
+            mail.bi.llm.unixSocket
+            mail.bi.localLlm.unixSocket
+          ];
+          message = "fleetix-hub: mail BI unixSocket paths must live outside /home, /root and /run/user (the unit runs with ProtectHome).";
         }
         {
           assertion = cfg.integrations.windmill != "fixture" || cfg.integrations.comfy == "fixture";

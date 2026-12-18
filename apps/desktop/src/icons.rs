@@ -27,6 +27,9 @@ pub fn workspace(w: Workspace) -> &'static str {
         Workspace::Hosts => SETTINGS,
         Workspace::Alerts => ALERT,
         Workspace::Approvals => AGENTS,
+        Workspace::Paperclip => {
+            r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M20 11 11 20a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8"/></svg>"#
+        }
         Workspace::Providers => USAGE,
         Workspace::Today => SUN,
         Workspace::News => DOCUMENTS,

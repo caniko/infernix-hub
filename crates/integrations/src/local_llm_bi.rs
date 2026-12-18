@@ -72,6 +72,7 @@ async fn completion(client: &Client, base_url: &str, model: &str, schema: &str, 
             {"role": "user", "content": data.chars().take(4000).collect::<String>()}
         ],
         "response_format": {"type": "json_object"},
+        "chat_template_kwargs": {"enable_thinking": false},
         "max_tokens": 1024,
         "temperature": 0
     });

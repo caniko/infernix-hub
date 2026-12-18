@@ -132,6 +132,7 @@ pub async fn status(hub: &Hub, actor: &Actor) -> DResult<SystemStatus> {
         integrations: if member { Vec::new() } else { hub.config.integrations.clone() },
         feeds: if member { Vec::new() } else { hub.feeds.read().map(|f| f.clone()).unwrap_or_default() },
         capabilities: Some(Capabilities {
+            paperclip_activity_read: hub.config.can_read_paperclip_activity(actor),
             intel_read: operator || grant.is_some(),
             intel_write: operator || grant.is_some_and(|g| !g.write_sources.is_empty()),
             intel_review: operator || grant.is_some_and(|g| g.can_review),
@@ -167,10 +168,11 @@ pub async fn set_pause(hub: &Hub, actor: &Actor, input: PauseIn) -> DResult<Syst
 }
 
 pub async fn upsert_account(hub: &Hub, a: &Account) -> DResult<()> {
-    sqlx::query(
+    let result = sqlx::query(
         "insert into accounts (id, company_id, platform, handle, transport, persona_id, capabilities) values ($1, $2, $3, $4, $5, $6, $7)
          on conflict (id) do update set platform = excluded.platform, handle = excluded.handle, transport = excluded.transport,
-           persona_id = excluded.persona_id, capabilities = excluded.capabilities",
+           persona_id = excluded.persona_id, capabilities = excluded.capabilities
+         where accounts.company_id = excluded.company_id",
     )
     .bind(&a.id)
     .bind(&a.company_id)
@@ -181,6 +183,9 @@ pub async fn upsert_account(hub: &Hub, a: &Account) -> DResult<()> {
     .bind(serde_json::to_value(&a.capabilities).unwrap_or_default())
     .execute(&hub.db)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(crate::conflict("account_owner_mismatch", format!("account {} belongs to another company", a.id)));
+    }
     Ok(())
 }
 

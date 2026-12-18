@@ -137,6 +137,8 @@ fn list_limit(query: &contracts::ListPageQuery) -> usize {
 pub struct HubConfig {
     /// Authenticated principal name → owner of mail and calendar data.
     pub principal_owners: BTreeMap<String, String>,
+    /// One member principal may read cross-company activity. No owner aliases.
+    pub paperclip_activity_member: Option<String>,
     /// URL external procedures use to reach this hub (receipts, dispatch).
     pub public_url: String,
     pub company_id: String,
@@ -248,6 +250,11 @@ pub const OPERATOR_OR_PROCEDURE: &[Role] = &[Role::Operator, Role::Procedure];
 pub const OPERATOR_OR_COLLECTOR: &[Role] = &[Role::Operator, Role::Collector];
 
 impl HubConfig {
+    pub fn can_read_paperclip_activity(&self, actor: &Actor) -> bool {
+        actor.principal.role == Role::Operator
+            || (actor.principal.role == Role::Member && self.paperclip_activity_member.as_deref() == Some(&actor.principal.name))
+    }
+
     fn resolve_owner(&self, actor: &Actor) -> DResult<String> {
         let name = &actor.principal.name;
         if self.principal_owners.is_empty() && matches!(actor.principal.role, Role::Operator | Role::Member) {

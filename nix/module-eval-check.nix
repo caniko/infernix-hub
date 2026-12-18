@@ -78,6 +78,39 @@
             expiryKind = "provider";
           }
         ];
+        mail = {
+          enable = true;
+          accounts = {
+            general = {
+              owner = "can";
+              label = "general";
+              provider = "imap";
+              transport = "client_push";
+              address = "general@example.org";
+            };
+            confidential = {
+              owner = "can";
+              label = "confidential";
+              provider = "imap";
+              transport = "client_push";
+              address = "confidential@example.org";
+              biPrivacy = "local_only";
+            };
+          };
+          bi = {
+            enable = true;
+            llm = {
+              enable = true;
+              baseUrl = "http://localhost/v1";
+              unixSocket = "/run/canix-omp-mail-bi/mail-bi.sock";
+              model = "antigravity/neon2astra";
+            };
+            localLlm = {
+              enable = true;
+              model = "gemma-4-12b-heretic";
+            };
+          };
+        };
       };
     })
   ];
@@ -99,6 +132,27 @@
           staleAfterSecs = 600;
           credentials.accessKeyId = "/run/agenix/a";
           credentials.secretAccessKey = "/run/agenix/b";
+        };
+      };
+    })
+  ];
+
+  nonLoopbackLocalMailLlm = mkSystem [
+    module
+    ({config, ...}: {
+      system.stateVersion = config.system.nixos.release;
+      services.fleetix-hub = {
+        enable = true;
+        mail = {
+          enable = true;
+          bi = {
+            enable = true;
+            localLlm = {
+              enable = true;
+              baseUrl = "https://api.example.org/v1";
+              model = "gemma-4-12b-heretic";
+            };
+          };
         };
       };
     })
@@ -194,6 +248,7 @@ in {
   assert !(fixtureHub.environment ? HUB_SECRET_INVENTORY_FILE);
   assert !(fixtureHub.environment ? HUB_FEEDS_CONFIG);
   assert !(builtins.tryEval presigned.config.systemd.services.fleetix-hub.environment.HUB_FEEDS_CONFIG).success;
+  assert !(builtins.tryEval nonLoopbackLocalMailLlm.config.systemd.services.fleetix-hub.environment.HUB_MAIL_CONFIG).success;
   assert !(fixtureHub.serviceConfig ? BindReadOnlyPaths);
   assert fixture.config.services.harbor-db.projects."fleetix-hub".enable;
   assert lib.elem "fleetix-hub.service" fixtureMigration.requiredBy;
@@ -314,6 +369,7 @@ in {
         "interval_secs": 300, "stale_after_secs": 2700, "min_status": "warn"
       }' ${liveHub.environment.HUB_FEEDS_CONFIG}
       ! grep -q agenix ${liveHub.environment.HUB_FEEDS_CONFIG}
+      jq -e '.bi.interval_seconds == 300 and .bi.max_age_days == 30 and .bi.llm.unix_socket == "/run/canix-omp-mail-bi/mail-bi.sock" and .bi.local_llm.enable == true and .bi.local_llm.model == "gemma-4-12b-heretic" and (.accounts | map(select(.label == "general"))[0].bi_privacy == "cloud_allowed") and (.accounts | map(select(.label == "confidential"))[0].bi_privacy == "local_only")' ${liveHub.environment.HUB_MAIL_CONFIG}
       manifest=$(sed -n 's/.*--manifest //p' ${liveCheck.serviceConfig.ExecStart})
       test -f "$manifest"
       grep -F '"migrate","--check"' "$manifest"
@@ -346,6 +402,139 @@ in {
     assert !(forwardDisabled.config.systemd.sockets ? fleetix-agent-proxy-forward);
     assert !(forwardDisabled.config.networking.nftables.tables ? fleetix-agent-proxy);
       pkgs.runCommand "fleetix-hub-module-eval-agent-proxy-forward" {} ''
+        touch $out
+      '';
+
+  module-eval-operations = let
+    opsSys = mkSystem [
+      module
+      ({config, ...}: {
+        system.stateVersion = config.system.nixos.release;
+        boot.isContainer = true;
+        networking.hostName = "evalhost";
+        services.fleetix-hub = {
+          enable = true;
+          package = pkgs.hello;
+          bind = "10.0.0.5:8470";
+          publicUrl = "http://10.0.0.5:8470";
+          systemd = {
+            stopIfChanged = false;
+            limitCoreZero = true;
+            extraReadWritePaths = ["/var/lib/example-extra"];
+            extraSupplementaryGroups = ["example-group"];
+          };
+          n8nPublish = {
+            url = "http://127.0.0.1:5678";
+            platforms = ["mastodon"];
+            webhookTokenFile = "/run/agenix/n8n-webhook-token";
+          };
+          readinessCheck.enable = true;
+          failureLogger.enable = true;
+          localTokens = {
+            enable = true;
+            clientAclUids = [1000];
+            privateTokens = ["operator" "console"];
+            clientTokens = ["agent" "collector"];
+            retireTokens = ["legacy"];
+            extraPrivateFiles."hub-url" = "http://127.0.0.1:8470";
+          };
+          loopbackProxy = {
+            enable = true;
+            listenAddress = "127.0.0.1:8470";
+          };
+          modelSourceGrants.collector-grant = {
+            id = "c57ca31d-046a-474e-ab31-414123838333";
+            principalName = "collector";
+            unixUser = "operator";
+            providers = ["openai"];
+            evidence = [];
+            canClaim = true;
+          };
+          operatorConsole = {
+            enable = true;
+            operatorUser = "operator";
+            operatorUid = 1000;
+            tokenFile = "/var/lib/fleetix-hub/tokens/console";
+            desktopPackage = pkgs.hello;
+          };
+          ompIngest = {
+            enable = true;
+            snapshotOwner = "operator";
+            tokenFile = "/var/lib/fleetix-hub/tokens/omp-collector";
+            user = "operator";
+            hubctlPackage = pkgs.hello;
+          };
+          mcpHealthCheck = {
+            enable = true;
+            user = "operator";
+            uid = 1000;
+            command = "/run/current-system/sw/bin/example-mcp";
+          };
+        };
+      })
+    ];
+    opsCfg = opsSys.config;
+    failed = builtins.filter (a: !a.assertion) opsCfg.assertions;
+    hubSvc = opsCfg.systemd.services.fleetix-hub;
+    consoleSvc = opsCfg.systemd.services."fleetix-hub-console@";
+    ompSvc = opsCfg.systemd.services.fleetix-hub-omp-ingest;
+    grantOp = opsCfg.services.harbor-db.projects.fleetix-hub.operations.collector-grant;
+    overlappingLoopbackSys = mkSystem [
+      module
+      ({config, ...}: {
+        system.stateVersion = config.system.nixos.release;
+        boot.isContainer = true;
+        services.fleetix-hub = {
+          enable = true;
+          package = pkgs.hello;
+          loopbackProxy.enable = true;
+        };
+      })
+    ];
+    overlappingLoopbackFailed = builtins.filter (a: !a.assertion) overlappingLoopbackSys.config.assertions;
+    urlFileSys = mkSystem [
+      module
+      ({config, ...}: {
+        system.stateVersion = config.system.nixos.release;
+        boot.isContainer = true;
+        services.fleetix-hub = {
+          enable = true;
+          package = pkgs.hello;
+          database.urlFile = "/run/agenix/hub-database-url";
+          modelSourceGrants.collector-grant = {
+            id = "c57ca31d-046a-474e-ab31-414123838333";
+            principalName = "collector";
+            unixUser = "operator";
+            providers = ["openai"];
+            evidence = [];
+            canClaim = true;
+          };
+        };
+      })
+    ];
+    urlFileGrantOp = urlFileSys.config.services.harbor-db.projects.fleetix-hub.operations.collector-grant;
+  in
+    assert lib.assertMsg (failed == []) "operations eval assertions failed: ${lib.concatMapStringsSep "; " (a: a.message) failed}";
+    assert !hubSvc.stopIfChanged;
+    assert hubSvc.serviceConfig.LimitCORE == 0;
+    assert lib.elem "n8n-webhook-token:/run/agenix/n8n-webhook-token" hubSvc.serviceConfig.LoadCredential;
+    assert opsCfg.services.fleetix-hub.environment.N8N_PUBLISH_PLATFORMS == "mastodon";
+    assert hubSvc.environment.N8N_PUBLISH_PLATFORMS == "mastodon";
+    assert lib.elem "fleetix-hub-failed.service" hubSvc.onFailure;
+    assert opsCfg.systemd.services ? fleetix-hub-tokens;
+    assert opsCfg.systemd.sockets.fleetix-hub-loopback.listenStreams == ["127.0.0.1:8470"];
+    assert consoleSvc.serviceConfig.User == "fleetix-console";
+    assert consoleSvc.serviceConfig.LoadCredential == ["hub-token:/var/lib/fleetix-hub/tokens/console"];
+    assert ompSvc.serviceConfig.LoadCredential == ["hub-token:/var/lib/fleetix-hub/tokens/omp-collector"];
+    assert opsCfg.systemd.paths ? fleetix-hub-omp-ingest;
+    assert opsCfg.systemd.timers ? fleetix-hub-mcp-health;
+    assert grantOp.enable && grantOp.phase == "schema";
+    assert builtins.any (a: lib.hasInfix "loopbackProxy.listenAddress" a.message) overlappingLoopbackFailed;
+    assert urlFileGrantOp.runner.executable == "bin/fleetix-hub-grant-psql";
+    assert !(lib.elem urlFileSys.config.services.fleetix-hub.database.url urlFileGrantOp.runner.args);
+    assert lib.hasInfix "fleetix-hub-grant-psql" urlFileGrantOp.runner.checkCommand;
+    assert !(lib.hasInfix urlFileSys.config.services.fleetix-hub.database.url urlFileGrantOp.runner.checkCommand);
+      pkgs.runCommand "fleetix-hub-module-eval-operations" {} ''
         touch $out
       '';
 }

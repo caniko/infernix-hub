@@ -66,11 +66,13 @@ pub async fn freeze(hub: &Hub, actor: &Actor, content_id: Uuid, input: FreezeRel
         return Err(invalid("invalid_release", "text is required"));
     }
     let mut tx = hub.db.begin().await?;
-    sqlx::query("select id from content_items where id = $1 for update")
-        .bind(content_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(DomainError::NotFound("content item"))?;
+    let owner: String = sqlx::query_scalar(
+        "select p.company_id from content_items c join personas p on p.id = c.persona_id where c.id = $1 for update of c",
+    )
+    .bind(content_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(DomainError::NotFound("content item"))?;
     let media: Vec<(Uuid, String, String, String)> = sqlx::query_as(
         "select id, sha256, mime, alt_text from assets where content_item_id = $1 and selected and state = 'ready' order by created_at, id",
     )
@@ -92,6 +94,9 @@ pub async fn freeze(hub: &Hub, actor: &Actor, content_id: Uuid, input: FreezeRel
             .fetch_optional(&mut *tx)
             .await?;
         let (company_id, transport, caps) = row.ok_or(DomainError::NotFound("account"))?;
+        if company_id != owner {
+            return Err(invalid("account_owner_mismatch", format!("account {account} does not belong to the content company")));
+        }
         if caps["publish"] != json!(true) {
             return Err(invalid("account_cannot_publish", format!("account {account} has no publish capability")));
         }
@@ -165,10 +170,15 @@ pub async fn request_review(hub: &Hub, actor: &Actor, release_id: Uuid) -> DResu
         return Err(conflict("release_not_draft", format!("release is {}", rel.state)));
     }
     verify_payload(&rel)?;
-    let (title, issue): (String, Option<String>) = sqlx::query_as("select title, paperclip_issue_id from content_items where id = $1")
-        .bind(rel.content_item_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let (title, issue, company_id): (String, Option<String>, String) = sqlx::query_as(
+        "select c.title, c.paperclip_issue_id, p.company_id from content_items c join personas p on p.id = c.persona_id where c.id = $1",
+    )
+    .bind(rel.content_item_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if rel.actions.iter().any(|a| a.company_id != company_id) {
+        return Err(invalid("account_owner_mismatch", "release actions must belong to the content company"));
+    }
     sqlx::query("update release_revisions set state = 'in_review' where id = $1").bind(release_id).execute(&mut *tx).await?;
     let accounts: Vec<&str> = rel.actions.iter().map(|a| a.account_id.as_str()).collect();
     outbox::enqueue(
@@ -177,7 +187,7 @@ pub async fn request_review(hub: &Hub, actor: &Actor, release_id: Uuid) -> DResu
         outbox::PAPERCLIP_CREATE_APPROVAL,
         &format!("approval:{release_id}"),
         json!({
-            "release_revision_id": release_id, "payload_hash": rel.payload_hash, "company_id": hub.config.company_id,
+            "release_revision_id": release_id, "payload_hash": rel.payload_hash, "company_id": company_id,
             "title": format!("Publish \"{title}\" r{}", rel.revision),
             "summary": format!("Accounts: {}. Approving authorizes exactly payload {}.", accounts.join(", "), rel.payload_hash),
             "issue_id": issue, "actions": rel.actions,

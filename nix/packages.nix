@@ -129,6 +129,18 @@ in {
       });
   };
 
+  n8n-workflows =
+    pkgs.runCommand "fleetix-hub-n8n-workflows" {
+      nativeBuildInputs = [pkgs.jq];
+      src = ../workflows/n8n;
+    } ''
+      mkdir -p "$out"
+      for file in "$src"/*.json; do
+        jq empty "$file"
+        cp "$file" "$out/$(basename "$file")"
+      done
+    '';
+
   checks = {
     # Native checks only; DB-backed tests self-skip without
     # HUB_TEST_DATABASE_URL.
@@ -142,7 +154,29 @@ in {
     nextest = cacheRust {
       package = craneLib.cargoNextest (nativeArgs // {cargoArtifacts = nativeArtifacts;});
     };
-    # treefmt owns formatting (rustfmt + alejandra); `cargo fmt` would skip
+    n8n-workflows =
+      pkgs.runCommand "fleetix-hub-n8n-workflows-check" {
+        nativeBuildInputs = [pkgs.jq pkgs.nodejs_22];
+        workflows = ../workflows/n8n;
+      } ''
+        expected=(
+          fleetix-hub-bluesky.json
+          fleetix-hub-claim.json
+          fleetix-hub-facebook-page.json
+          fleetix-hub-humanize.json
+          fleetix-hub-linkedin.json
+          fleetix-hub-lookup.json
+          fleetix-hub-mastodon.json
+          fleetix-hub-threads.json
+        )
+        for name in "''${expected[@]}"; do
+          test -f "$workflows/$name"
+          jq empty "$workflows/$name"
+        done
+        node --test "$workflows/fleetix-hub-humanize.test.mjs"
+        node --test "$workflows/fleetix-hub-claim.test.mjs"
+        touch "$out"
+      '';
     # include!()d sources.
     fmt = treefmtCheck;
   };

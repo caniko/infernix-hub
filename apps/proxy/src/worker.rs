@@ -91,6 +91,7 @@ enum Bind {
 struct Scope {
     key: Option<String>,
     models: BTreeSet<String>,
+    paperclip: bool,
     upstream: Url,
     decode_permits: Arc<Semaphore>,
 }
@@ -135,6 +136,7 @@ impl WorkerOptions {
             scope: Scope {
                 key,
                 models: self.worker_allowed_models.into_iter().collect(),
+                paperclip: false,
                 upstream: Url::parse("https://chatgpt.com")?.join(CODEX_RESPONSES)?,
                 decode_permits: Arc::new(Semaphore::new(WORKER_DECODE_CONCURRENCY)),
             },
@@ -143,6 +145,25 @@ impl WorkerOptions {
 }
 
 impl WorkerConfig {
+    /// Dedicated Unix-only worker. Never extend the general Codex listener's allowlist.
+    pub fn paperclip(path: PathBuf, codex: Option<&Self>, google: Option<&GoogleWorkerConfig>) -> Result<Self> {
+        for bind in [codex.map(|worker| &worker.bind), google.map(|worker| &worker.bind)] {
+            if let Some(Bind::Unix(other)) = bind {
+                ensure!(std::path::absolute(other)? != std::path::absolute(&path)?, "Paperclip requires a separate socket");
+            }
+        }
+        Ok(Self {
+            bind: Bind::Unix(path),
+            scope: Scope {
+                key: None,
+                models: BTreeSet::from(["gpt-6.3-astra".into()]),
+                paperclip: true,
+                upstream: Url::parse("https://chatgpt.com")?.join(CODEX_RESPONSES)?,
+                decode_permits: Arc::new(Semaphore::new(WORKER_DECODE_CONCURRENCY)),
+            },
+        })
+    }
+
     pub(crate) fn bearer(&self) -> Option<&str> {
         self.scope.key.as_deref()
     }
@@ -517,6 +538,20 @@ async fn forward(State((proxy, scope)): State<(Arc<Proxy>, Arc<Scope>)>, request
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if scope.paperclip {
+        // OMP emits local routing and telemetry metadata. Never pass it upstream.
+        for name in [
+            "session-id",
+            "thread-id",
+            "version",
+            "x-codex-routing-hint",
+            "x-codex-turn-metadata",
+            "x-codex-turn-state",
+            "x-codex-window-id",
+        ] {
+            parts.headers.remove(name);
+        }
+    }
     if parts.uri.query().is_some()
         || parts.uri.authority().is_some()
         || parts.headers.keys().any(|name| !local_header(name.as_str()) && !inference_header(name.as_str()))
@@ -532,10 +567,17 @@ async fn forward(State((proxy, scope)): State<(Arc<Proxy>, Arc<Scope>)>, request
     let Ok(body) = body else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let object = match parse_strict_json_object(&body) {
+    let mut object = match parse_strict_json_object(&body) {
         Ok(object) => object,
         Err(status) => return status.into_response(),
     };
+    if scope.paperclip {
+        object.remove("client_metadata");
+        let effort = object.get("reasoning").and_then(|value| value.get("effort")).and_then(Value::as_str);
+        if !matches!(effort, Some("medium" | "high" | "xhigh")) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     if object.keys().any(|key| !BODY_FIELDS.contains(&key.as_str()))
         || !object.get("model").and_then(Value::as_str).is_some_and(|model| scope.models.contains(model))
     {

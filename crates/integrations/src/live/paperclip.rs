@@ -46,11 +46,18 @@ impl std::fmt::Debug for PaperclipConfig {
 pub struct PaperclipClient {
     http: reqwest::Client,
     config: PaperclipConfig,
+    public_url: Option<String>,
 }
 
 impl PaperclipClient {
     pub fn new(http: reqwest::Client, config: PaperclipConfig) -> Self {
-        Self { http, config }
+        Self { http, config, public_url: None }
+    }
+
+    /// The browser origin can differ from the private, authenticated API endpoint.
+    pub fn with_public_url(mut self, url: Option<String>) -> Self {
+        self.public_url = url;
+        self
     }
 
     fn url(&self, path: &str) -> String {
@@ -140,6 +147,29 @@ fn issue_body(req: &IssueRequest) -> Value {
 
 #[async_trait]
 impl Paperclip for PaperclipClient {
+    fn board_url(&self) -> Option<String> {
+        let url = reqwest::Url::parse(self.public_url.as_deref().unwrap_or(&self.config.base_url)).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+    }
+
+    async fn activity_companies(&self) -> PortResult<Vec<domain::ports::PaperclipCompany>> {
+        let response =
+            self.auth(self.http.get(self.url("/api/companies?scope=accessible"))).send().await.map_err(|e| transport_error(e, false))?;
+        serde_json::from_value(read_json(response, false, false).await?)
+            .map_err(|_| PortError::Unsupported("Invalid Paperclip company directory".into()))
+    }
+
+    async fn work_activity(&self, company: uuid::Uuid) -> PortResult<contracts::paperclip::CompanyActivity> {
+        let url = self.url(&format!("/api/companies/{company}/work-activity"));
+        let response = self.auth(self.http.get(url)).send().await.map_err(|e| transport_error(e, false))?;
+        let data: contracts::paperclip::CompanyActivity = serde_json::from_value(read_json(response, true, false).await?)
+            .map_err(|_| PortError::Unsupported("Invalid Paperclip activity".into()))?;
+        if data.id != company {
+            return Err(PortError::Unsupported("Paperclip returned activity for another organization".into()));
+        }
+        Ok(data)
+    }
+
     async fn create_issue(&self, req: &IssueRequest) -> PortResult<ForeignRef> {
         validate_id(&req.company_id, "company ID")?;
         let url = self.url(&format!("/api/companies/{}/issues", req.company_id));
@@ -345,6 +375,22 @@ mod tests {
             }
         });
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn paperclip_activity_discovers_only_accessible_companies_and_reports_revocation() {
+        let id = uuid::Uuid::nil();
+        let (client, calls) = server(vec![
+            ("GET /api/companies?scope=accessible", Value::Null, 200, json!([{"id":id,"name":"Engineering","status":"active"}])),
+            ("GET /api/companies/00000000-0000-0000-0000-000000000000/work-activity", Value::Null, 403, json!({})),
+        ])
+        .await;
+        let client = client.with_public_url(Some("https://board.example.test/?private=1".into()));
+        assert_eq!(client.board_url().as_deref(), Some("https://board.example.test"));
+        let companies = client.activity_companies().await.unwrap();
+        assert_eq!(companies[0].name, "Engineering");
+        assert!(matches!(client.work_activity(companies[0].id).await, Err(PortError::Rejected { status: 403, .. })));
+        calls.await.unwrap();
     }
 
     #[tokio::test]

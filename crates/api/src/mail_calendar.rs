@@ -27,8 +27,9 @@ use integrations::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     io,
+    net::IpAddr,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
     time::Duration,
@@ -54,11 +55,21 @@ impl Default for MailRuntimeConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum BiPrivacy {
+    #[default]
+    CloudAllowed,
+    LocalOnly,
+}
+
 #[derive(Deserialize)]
 struct AccountConfig {
     owner: String,
     #[serde(flatten)]
     account: MailAccountUpsert,
+    #[serde(default)]
+    bi_privacy: BiPrivacy,
     host: Option<String>,
     port: Option<u16>,
     tls_mode: Option<String>,
@@ -77,13 +88,23 @@ struct BiConfig {
     enable: bool,
     interval_seconds: u64,
     max_batch_per_tick: u32,
+    max_age_days: Option<u32>,
     skip_junk: bool,
     llm: LlmConfig,
+    local_llm: LlmConfig,
 }
 
 impl Default for BiConfig {
     fn default() -> Self {
-        Self { enable: false, interval_seconds: 120, max_batch_per_tick: 10, skip_junk: true, llm: LlmConfig::default() }
+        Self {
+            enable: false,
+            interval_seconds: 300,
+            max_batch_per_tick: 10,
+            max_age_days: Some(30),
+            skip_junk: true,
+            llm: LlmConfig::default(),
+            local_llm: LlmConfig::default(),
+        }
     }
 }
 
@@ -93,12 +114,43 @@ struct LlmConfig {
     enable: bool,
     base_url: String,
     model: String,
+    unix_socket: Option<PathBuf>,
 }
 
 impl Default for LlmConfig {
     fn default() -> Self {
-        Self { enable: false, base_url: "http://127.0.0.1:8013/v1".into(), model: String::new() }
+        Self { enable: false, base_url: "http://127.0.0.1:8013/v1".into(), model: String::new(), unix_socket: None }
     }
+}
+
+fn is_loopback_http_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn build_llm_client(config: &LlmConfig) -> anyhow::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(60));
+    if let Some(socket) = config.unix_socket.as_deref() {
+        #[cfg(unix)]
+        {
+            builder = builder.unix_socket(socket);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            anyhow::bail!("mail BI unix_socket is only supported on Unix");
+        }
+    }
+    Ok(builder.build()?)
 }
 
 #[derive(Deserialize)]
@@ -186,6 +238,8 @@ pub struct Runtime {
     mail: MailRuntimeConfig,
     calendar: CalendarRuntimeConfig,
     client: reqwest::Client,
+    llm_client: reqwest::Client,
+    local_llm_client: reqwest::Client,
     credentials_dir: Option<PathBuf>,
 }
 
@@ -211,11 +265,29 @@ impl Runtime {
         );
         anyhow::ensure!(
             !mail.bi.enable || !mail.bi.llm.enable || !mail.bi.llm.model.trim().is_empty(),
-            "a local BI model is required when enabled"
+            "a BI model is required when mail.bi.llm is enabled"
         );
+        anyhow::ensure!(
+            !mail.bi.enable || !mail.bi.local_llm.enable || !mail.bi.local_llm.model.trim().is_empty(),
+            "a local BI model is required when mail.bi.local_llm is enabled"
+        );
+        anyhow::ensure!(
+            !mail.bi.enable || !mail.bi.local_llm.enable || is_loopback_http_url(&mail.bi.local_llm.base_url),
+            "mail.bi.local_llm.base_url must be a loopback HTTP(S) endpoint"
+        );
+        anyhow::ensure!(mail.bi.max_age_days != Some(0), "mail BI max_age_days must be at least 1");
         let client =
             reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(45)).build()?;
-        Ok(Self { mail, calendar, client, credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY").map(Into::into) })
+        let llm_client = build_llm_client(&mail.bi.llm)?;
+        let local_llm_client = build_llm_client(&mail.bi.local_llm)?;
+        Ok(Self {
+            mail,
+            calendar,
+            client,
+            llm_client,
+            local_llm_client,
+            credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY").map(Into::into),
+        })
     }
 
     pub async fn register_mail_accounts(&self, hub: &Hub, mail_config_managed: bool) -> DResult<()> {
@@ -251,39 +323,78 @@ impl Runtime {
                 }
             });
         }
-        if self.llm().is_some() {
-            let runtime = self.clone();
-            tokio::spawn(async move {
-                let mut backoff = ProviderBackoff::default();
-                let normal = Duration::from_secs(runtime.mail.bi.interval_seconds.clamp(1, 86400));
-                loop {
-                    let delay = match runtime.enrich_mail(&hub).await {
-                        Ok(()) => {
-                            backoff = ProviderBackoff::default();
-                            normal
-                        }
-                        Err(MailBiPassFailure::Provider { message, retry_after }) => {
-                            let delay = backoff.failed(normal, retry_after);
-                            tracing::warn!(reason = message, delay_seconds = delay.as_secs(), "mail BI provider unavailable; backing off");
-                            delay
-                        }
-                        Err(MailBiPassFailure::Storage(error)) => {
-                            tracing::warn!(code = error.code(), "mail BI pass could not update storage");
-                            normal
-                        }
-                    };
-                    tokio::time::sleep(delay).await;
-                }
-            });
+        for privacy in [BiPrivacy::CloudAllowed, BiPrivacy::LocalOnly] {
+            if self.llm_for_privacy(privacy).is_some() {
+                let (runtime, hub) = (self.clone(), hub.clone());
+                tokio::spawn(async move {
+                    let mut backoff = ProviderBackoff::default();
+                    let normal = Duration::from_secs(runtime.mail.bi.interval_seconds.clamp(1, 86400));
+                    loop {
+                        let delay = match runtime.enrich_mail_for_privacy(&hub, privacy).await {
+                            Ok(()) => {
+                                backoff = ProviderBackoff::default();
+                                normal
+                            }
+                            Err(MailBiPassFailure::Provider { message, retry_after }) => {
+                                let delay = backoff.failed(normal, retry_after);
+                                tracing::warn!(
+                                    privacy = ?privacy,
+                                    reason = message,
+                                    delay_seconds = delay.as_secs(),
+                                    "mail BI provider unavailable; backing off"
+                                );
+                                delay
+                            }
+                            Err(MailBiPassFailure::Storage(error)) => {
+                                tracing::warn!(privacy = ?privacy, code = error.code(), "mail BI pass could not update storage");
+                                normal
+                            }
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                });
+            }
         }
     }
 
-    fn llm(&self) -> Option<&LlmConfig> {
-        (self.mail.bi.enable && self.mail.bi.llm.enable).then_some(&self.mail.bi.llm)
+    fn llm(&self) -> Option<(&reqwest::Client, &LlmConfig)> {
+        (self.mail.bi.enable && self.mail.bi.llm.enable).then_some((&self.llm_client, &self.mail.bi.llm))
     }
 
-    async fn enrich_mail(&self, hub: &Hub) -> Result<(), MailBiPassFailure> {
-        let Some(llm) = self.llm() else {
+    fn local_llm(&self) -> Option<(&reqwest::Client, &LlmConfig)> {
+        (self.mail.bi.enable && self.mail.bi.local_llm.enable).then_some((&self.local_llm_client, &self.mail.bi.local_llm))
+    }
+
+    fn account_bi_privacy(&self, owner: &str, label: &str) -> BiPrivacy {
+        // Fail closed: any retained DB account omitted from declarative config
+        // stays local_only so removing a local_only account never exposes its
+        // historical messages to a cloud endpoint.
+        self.mail.accounts.iter().find(|c| c.owner == owner && c.account.label == label).map_or(BiPrivacy::LocalOnly, |c| c.bi_privacy)
+    }
+
+    fn llm_for_privacy(&self, privacy: BiPrivacy) -> Option<(&reqwest::Client, &LlmConfig)> {
+        match privacy {
+            BiPrivacy::CloudAllowed => self.llm(),
+            BiPrivacy::LocalOnly => self.local_llm(),
+        }
+    }
+
+    fn digest_llm_for_owner_labels(&self, owner: &str, db_labels: &[&str]) -> Option<(&reqwest::Client, &LlmConfig)> {
+        // Hub::create_mail_bi_digest summarizes all retained messages owned by
+        // `owner` (shared = false), including accounts omitted from config.
+        let has_local_only = self.mail.accounts.iter().any(|c| c.owner == owner && c.bi_privacy == BiPrivacy::LocalOnly)
+            || db_labels.iter().any(|label| self.account_bi_privacy(owner, label) == BiPrivacy::LocalOnly);
+        if has_local_only { self.local_llm() } else { self.llm() }
+    }
+
+    async fn digest_llm_for_owner(&self, hub: &Hub, owner: &str) -> DResult<Option<(&reqwest::Client, &LlmConfig)>> {
+        let db_accounts = hub.mail_account_labels_system(&Actor::system(), owner).await?;
+        let labels: Vec<&str> = db_accounts.iter().map(|(_, label)| label.as_str()).collect();
+        Ok(self.digest_llm_for_owner_labels(owner, &labels))
+    }
+
+    async fn enrich_mail_for_privacy(&self, hub: &Hub, target_privacy: BiPrivacy) -> Result<(), MailBiPassFailure> {
+        let Some((client, llm)) = self.llm_for_privacy(target_privacy) else {
             return Ok(());
         };
         let actor = Actor::system();
@@ -295,15 +406,33 @@ impl Runtime {
             let count = owners.len();
             owners.rotate_left(first as usize % count);
         }
+        let received_after = self.mail.bi.max_age_days.map(|days| Utc::now() - chrono::TimeDelta::days(i64::from(days.clamp(1, 3650))));
         for owner in owners {
             if remaining == 0 {
                 break;
             }
-            for message in hub.list_unenriched_mail(&actor, &owner, remaining, self.mail.bi.skip_junk).await? {
+            let accounts = hub.mail_account_labels_system(&actor, &owner).await?;
+            let mut privacy_by_account = HashMap::with_capacity(accounts.len());
+            let mut excluded_account_ids = Vec::new();
+            for (account_id, label) in accounts {
+                let privacy = self.account_bi_privacy(&owner, &label);
+                if privacy != target_privacy {
+                    excluded_account_ids.push(account_id);
+                }
+                privacy_by_account.insert(account_id, privacy);
+            }
+            for message in
+                hub.list_unenriched_mail(&actor, &owner, remaining, self.mail.bi.skip_junk, received_after, &excluded_account_ids).await?
+            {
+                // Fail closed if an account disappears between lookup and batch selection.
+                let privacy = privacy_by_account.get(&message.message.account_id).copied().unwrap_or(BiPrivacy::LocalOnly);
+                if privacy != target_privacy {
+                    continue;
+                }
                 remaining -= 1;
                 let snippet: String = message.body_text.chars().take(4000).collect();
                 let input = json!({"subject": message.message.subject, "from": message.message.from_addr, "snippet": snippet});
-                let model = match analyze_mail(&self.client, llm, &input.to_string()).await {
+                let model = match analyze_mail(client, llm, &input.to_string()).await {
                     Ok(model) => model,
                     Err(EnrichmentFailure::Message(error)) => {
                         hub.record_mail_enrichment_failure(&actor, &owner, message.message.id, error).await?;
@@ -618,6 +747,7 @@ async fn analyze_mail(client: &reqwest::Client, llm: &LlmConfig, input: &str) ->
             {"role": "user", "content": &input[..input.char_indices().nth(4000).map_or(input.len(), |(end, _)| end)]}
         ],
         "response_format": {"type": "json_object"},
+        "chat_template_kwargs": {"enable_thinking": false},
         "max_tokens": 1024,
         "temperature": 0
     });
@@ -819,8 +949,8 @@ async fn generate_digest(State(state): State<AppState>, Caller(actor): Caller, b
     })?;
     let kind = body.period_kind.as_deref().unwrap_or("weekly");
     let digest = state.hub.create_mail_bi_digest(&actor, kind, from, to).await.map_err(err(&actor))?;
-    if let Some(llm) = state.mail_calendar.llm()
-        && let Ok(summary) = local_llm_bi::digest(&state.mail_calendar.client, &llm.base_url, &llm.model, &digest.summary_markdown).await
+    if let Some((client, llm)) = state.mail_calendar.digest_llm_for_owner(&state.hub, &digest.owner).await.map_err(err(&actor))?
+        && let Ok(summary) = local_llm_bi::digest(client, &llm.base_url, &llm.model, &digest.summary_markdown).await
     {
         return call!(actor, state.hub.summarize_mail_bi_digest(&actor, digest.id, &llm.model, &summary));
     }
@@ -867,6 +997,21 @@ async fn agenda(State(state): State<AppState>, Caller(actor): Caller, Query(quer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Runtime {
+        async fn enrich_mail(&self, hub: &Hub) -> Result<(), MailBiPassFailure> {
+            let mut first_error = None;
+            for privacy in [BiPrivacy::CloudAllowed, BiPrivacy::LocalOnly] {
+                if self.llm_for_privacy(privacy).is_some()
+                    && let Err(err) = self.enrich_mail_for_privacy(hub, privacy).await
+                    && first_error.is_none()
+                {
+                    first_error = Some(err);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
 
     #[tokio::test]
     async fn replacing_private_calendar_feed_fences_old_sync_before_sharing() {
@@ -1031,8 +1176,11 @@ mod tests {
         let (state, _) = bootstrap::build(&settings).await.unwrap();
         let hub = &state.hub;
         let mut runtime = Runtime::new(
-            serde_json::from_value(json!({"bi":{"enable":true,"max_batch_per_tick":2,
-                "llm":{"enable":true,"base_url":format!("http://{address}"),"model":"test"}}}))
+            serde_json::from_value(json!({
+                "accounts":[{"owner":"can","label":"BI","provider":"export_dir","transport":"client_push"}],
+                "bi":{"enable":true,"max_batch_per_tick":2,
+                "llm":{"enable":true,"base_url":format!("http://{address}"),"model":"test"}}
+            }))
             .unwrap(),
             CalendarRuntimeConfig::default(),
         )
@@ -1047,6 +1195,7 @@ mod tests {
                     let outage = handler_outage.clone();
                     let sent = sent.clone();
                     async move {
+                        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(false));
                         let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
                         let subject = input["subject"].as_str().unwrap();
                         sent.send(subject.to_owned()).unwrap();
@@ -1087,7 +1236,10 @@ mod tests {
         };
         hub.ingest_mail_messages(
             &actor,
-            &MailIngestRequest { account_id: account.id, messages: vec![mail("bad", -1), mail("older", -2), mail("oldest", -3)] },
+            &MailIngestRequest {
+                account_id: account.id,
+                messages: vec![mail("bad", -1), mail("older", -2), mail("oldest", -3), mail("too old", -31 * 86_400)],
+            },
         )
         .await
         .unwrap();
@@ -1110,11 +1262,14 @@ mod tests {
                 ("bad".into(), "heuristic".into(), 1, true, Some("local BI model returned an invalid response".into())),
                 ("older".into(), "local_llm".into(), 0, false, None),
                 ("oldest".into(), "heuristic".into(), 0, false, None),
+                ("too old".into(), "heuristic".into(), 0, false, None),
             ]
         );
         runtime.enrich_mail(hub).await.unwrap();
         assert_eq!(received.try_recv().unwrap(), "oldest");
         assert!(received.try_recv().is_err());
+        runtime.enrich_mail(hub).await.unwrap();
+        assert!(received.try_recv().is_err(), "messages older than max_age_days must not be sent to the LLM");
         hub.ingest_mail_messages(
             &actor,
             &MailIngestRequest { account_id: account.id, messages: vec![mail("invalid request", 2), mail("recipient", 1)] },
@@ -1128,12 +1283,14 @@ mod tests {
             assert!(received.try_recv().is_err(), "an outage must stop the pass before sending older mail");
         }
         outage.store(1, Ordering::Relaxed);
-        let normal_client =
-            std::mem::replace(&mut runtime.client, reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(1)).build().unwrap());
+        let normal_client = std::mem::replace(
+            &mut runtime.llm_client,
+            reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(1)).build().unwrap(),
+        );
         assert!(matches!(runtime.enrich_mail(hub).await, Err(MailBiPassFailure::Provider { message: "local BI model timed out", .. }),));
         assert_eq!(received.try_recv().unwrap(), "invalid request");
         assert!(received.try_recv().is_err());
-        runtime.client = normal_client;
+        runtime.llm_client = normal_client;
 
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let llm = &mut runtime.mail.bi.llm;
@@ -1157,6 +1314,381 @@ mod tests {
         assert_eq!(attempts, 1);
         server.abort();
         let _ = server.await;
+        hub.db.close().await;
+        sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+        tokio::fs::remove_dir_all(&settings.asset_dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn analyze_mail_disables_thinking_and_bi_config_bounds_history() {
+        let defaults: MailRuntimeConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(defaults.bi.interval_seconds, 300);
+        assert_eq!(defaults.bi.max_age_days, Some(30));
+
+        let unlimited: MailRuntimeConfig = serde_json::from_value(json!({"bi": {"max_age_days": null}})).unwrap();
+        assert_eq!(unlimited.bi.max_age_days, None);
+
+        let invalid: MailRuntimeConfig = serde_json::from_value(json!({"bi": {"max_age_days": 0}})).unwrap();
+        assert!(Runtime::new(invalid, CalendarRuntimeConfig::default()).is_err());
+
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let sent = sent.clone();
+                    async move {
+                        sent.send(body).unwrap();
+                        let content = json!({
+                            "classification": "business",
+                            "priority": "normal",
+                            "is_junk": false,
+                            "summary": "ok",
+                            "action_items": [],
+                            "topics": [],
+                            "vendor": null
+                        })
+                        .to_string();
+                        Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let llm = LlmConfig { enable: true, base_url: format!("http://{address}"), model: "test".into(), unix_socket: None };
+        let Ok(analysis) = analyze_mail(&client, &llm, "{\"subject\":\"hello\"}").await else {
+            panic!("expected successful mail analysis");
+        };
+        assert_eq!(analysis.classification, "business");
+        let request = received.try_recv().unwrap();
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"], json!(false));
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn bi_privacy_routing_enforces_loopback_local_llm_and_supports_unix_socket() {
+        let bad_local: MailRuntimeConfig = serde_json::from_value(json!({
+            "bi": {
+                "enable": true,
+                "local_llm": {"enable": true, "base_url": "https://api.example.com/v1", "model": "gemma"}
+            }
+        }))
+        .unwrap();
+        assert!(Runtime::new(bad_local, CalendarRuntimeConfig::default()).is_err());
+
+        let fail_closed_cfg: MailRuntimeConfig = serde_json::from_value(json!({
+            "accounts": [
+                {"owner": "can", "label": "general", "provider": "imap", "transport": "client_push"},
+                {"owner": "can", "label": "secret", "provider": "imap", "transport": "client_push", "bi_privacy": "local_only"},
+                {"owner": "archived", "label": "old-secret", "provider": "imap", "transport": "client_push", "enabled": false, "bi_privacy": "local_only"}
+            ],
+            "bi": {
+                "enable": true,
+                "llm": {"enable": true, "base_url": "http://127.0.0.1:2099/v1", "model": "cloud-model"}
+            }
+        }))
+        .unwrap();
+        let runtime = Runtime::new(fail_closed_cfg, CalendarRuntimeConfig::default()).unwrap();
+        assert_eq!(runtime.account_bi_privacy("can", "general"), BiPrivacy::CloudAllowed);
+        assert_eq!(runtime.account_bi_privacy("can", "secret"), BiPrivacy::LocalOnly);
+        assert_eq!(runtime.account_bi_privacy("can", "removed-from-config"), BiPrivacy::LocalOnly);
+        assert_eq!(runtime.llm_for_privacy(BiPrivacy::CloudAllowed).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
+        assert!(runtime.llm_for_privacy(BiPrivacy::LocalOnly).is_none(), "local_only must never fall back to cloud llm");
+        assert!(
+            runtime.digest_llm_for_owner_labels("can", &["general", "secret"]).is_none(),
+            "owner with local_only mail must not send digest to cloud"
+        );
+        assert!(
+            runtime.digest_llm_for_owner_labels("archived", &["old-secret"]).is_none(),
+            "disabled local_only account may still have DB mail"
+        );
+        assert!(
+            runtime.digest_llm_for_owner_labels("other", &["removed-from-config"]).is_none(),
+            "retained account removed from config must fail closed"
+        );
+        assert_eq!(runtime.digest_llm_for_owner_labels("other", &[]).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
+        let dual_cfg: MailRuntimeConfig = serde_json::from_value(json!({
+            "accounts": [
+                {"owner": "can", "label": "shared-secret", "provider": "imap", "transport": "client_push", "visibility": "shared", "bi_privacy": "local_only"}
+            ],
+            "bi": {
+                "enable": true,
+                "llm": {"enable": true, "base_url": "http://127.0.0.1:2099/v1", "model": "cloud-model"},
+                "local_llm": {"enable": true, "base_url": "http://127.0.0.1:8013/v1", "model": "local-model"}
+            }
+        }))
+        .unwrap();
+        let dual = Runtime::new(dual_cfg, CalendarRuntimeConfig::default()).unwrap();
+        assert_eq!(dual.llm_for_privacy(BiPrivacy::CloudAllowed).map(|(_, c)| c.model.as_str()), Some("cloud-model"));
+        assert_eq!(dual.llm_for_privacy(BiPrivacy::LocalOnly).map(|(_, c)| c.model.as_str()), Some("local-model"));
+        assert_eq!(dual.digest_llm_for_owner_labels("can", &["shared-secret"]).map(|(_, c)| c.model.as_str()), Some("local-model"));
+        assert_eq!(
+            dual.digest_llm_for_owner_labels("dejana", &[]).map(|(_, c)| c.model.as_str()),
+            Some("cloud-model"),
+            "digests exclude shared accounts so another owner's shared local_only account must not override dejana's digest endpoint"
+        );
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("hub-bi-uds-{}", Uuid::new_v4().simple()));
+            tokio::fs::create_dir(&dir).await.unwrap();
+            let sock_path = dir.join("mail-bi.sock");
+            let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+            let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+            let server = tokio::spawn(async move {
+                let app = Router::new().route(
+                    "/v1/chat/completions",
+                    post(move |Json(body): Json<Value>| {
+                        let sent = sent.clone();
+                        async move {
+                            sent.send(body).unwrap();
+                            let content = json!({
+                                "classification": "invoice",
+                                "priority": "normal",
+                                "is_junk": false,
+                                "summary": "via unix socket",
+                                "action_items": [],
+                                "topics": [],
+                                "vendor": "Acme"
+                            })
+                            .to_string();
+                            Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+                        }
+                    }),
+                );
+                axum::serve(listener, app).await.unwrap();
+            });
+            let cfg: MailRuntimeConfig = serde_json::from_value(json!({
+                "bi": {
+                    "enable": true,
+                    "llm": {
+                        "enable": true,
+                        "base_url": "http://localhost/v1",
+                        "unix_socket": sock_path,
+                        "model": "antigravity/neon2astra"
+                    }
+                }
+            }))
+            .unwrap();
+            let uds_runtime = Runtime::new(cfg, CalendarRuntimeConfig::default()).unwrap();
+            let (client, llm) = uds_runtime.llm().unwrap();
+            let Ok(analysis) = analyze_mail(client, llm, "{\"subject\":\"Invoice\"}").await else {
+                panic!("expected unix_socket mail analysis");
+            };
+            assert_eq!(analysis.summary, "via unix socket");
+            let req = received.try_recv().unwrap();
+            assert_eq!(req["model"], json!("antigravity/neon2astra"));
+            assert_eq!(req["chat_template_kwargs"]["enable_thinking"], json!(false));
+            server.abort();
+            let _ = server.await;
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enrichment_routes_local_only_accounts_exclusively_to_local_llm() {
+        use crate::bootstrap::{self, Settings};
+        use domain::sqlx;
+
+        let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+            eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let name = format!("t_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+        let mut url = reqwest::Url::parse(&base).unwrap();
+        url.set_path(&format!("/{name}"));
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = cloud_listener.local_addr().unwrap();
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let mut settings = Settings::fixture(url.as_str(), "127.0.0.1:0");
+        settings.asset_dir = std::env::temp_dir().join(&name);
+        tokio::fs::create_dir(&settings.asset_dir).await.unwrap();
+        settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+        settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+        let (state, _) = bootstrap::build(&settings).await.unwrap();
+        let hub = &state.hub;
+
+        let spawn_mock = |listener: tokio::net::TcpListener| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let handle = tokio::spawn(async move {
+                let app = Router::new().route(
+                    "/chat/completions",
+                    post(move |Json(body): Json<Value>| {
+                        let tx = tx.clone();
+                        async move {
+                            let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                            tx.send(input["subject"].as_str().unwrap().to_owned()).unwrap();
+                            let content = json!({
+                                "classification": "business",
+                                "priority": "normal",
+                                "is_junk": false,
+                                "summary": "ok",
+                                "action_items": [],
+                                "topics": [],
+                                "vendor": null
+                            })
+                            .to_string();
+                            Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]}))
+                        }
+                    }),
+                );
+                axum::serve(listener, app).await.unwrap();
+            });
+            (handle, rx)
+        };
+        let (cloud_server, mut cloud_rx) = spawn_mock(cloud_listener);
+        let (local_server, mut local_rx) = spawn_mock(local_listener);
+
+        let actor = Actor { principal: Principal { id: Uuid::new_v4(), name: "can".into(), role: Role::Operator }, correlation_id: None };
+        let general = hub
+            .upsert_mail_account_system(
+                &Actor::system(),
+                "can",
+                &serde_json::from_value(json!({"label":"general","provider":"imap","transport":"client_push"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        let private = hub
+            .upsert_mail_account_system(
+                &Actor::system(),
+                "can",
+                &serde_json::from_value(json!({"label":"private","provider":"imap","transport":"client_push"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        let now = Utc::now();
+        hub.ingest_mail_messages(
+            &actor,
+            &MailIngestRequest {
+                account_id: general.id,
+                messages: vec![MailMessageIn { subject: "public-mail".into(), received_at: Some(now), ..Default::default() }],
+            },
+        )
+        .await
+        .unwrap();
+        hub.ingest_mail_messages(
+            &actor,
+            &MailIngestRequest {
+                account_id: private.id,
+                messages: vec![MailMessageIn { subject: "private-mail".into(), received_at: Some(now), ..Default::default() }],
+            },
+        )
+        .await
+        .unwrap();
+
+        // Phase 1: cloud enabled, local disabled -> private-mail must be skipped (fail closed).
+        let cloud_only = Runtime::new(
+            serde_json::from_value(json!({
+                "accounts": [
+                    {"owner":"can","label":"general","provider":"imap","transport":"client_push","bi_privacy":"cloud_allowed"},
+                    {"owner":"can","label":"private","provider":"imap","transport":"client_push","bi_privacy":"local_only"}
+                ],
+                "bi": {
+                    "enable": true,
+                    "max_batch_per_tick": 10,
+                    "llm": {"enable": true, "base_url": format!("http://{cloud_addr}"), "model": "cloud-model"}
+                }
+            }))
+            .unwrap(),
+            CalendarRuntimeConfig::default(),
+        )
+        .unwrap();
+        cloud_only.enrich_mail(hub).await.unwrap();
+        assert_eq!(cloud_rx.try_recv().unwrap(), "public-mail");
+        assert!(cloud_rx.try_recv().is_err(), "local_only mail must never be sent to cloud");
+        assert!(local_rx.try_recv().is_err());
+
+        // Phase 2: local enabled -> private-mail now routes to local_llm only.
+        let dual = Runtime::new(
+            serde_json::from_value(json!({
+                "accounts": [
+                    {"owner":"can","label":"general","provider":"imap","transport":"client_push","bi_privacy":"cloud_allowed"},
+                    {"owner":"can","label":"private","provider":"imap","transport":"client_push","bi_privacy":"local_only"}
+                ],
+                "bi": {
+                    "enable": true,
+                    "max_batch_per_tick": 10,
+                    "llm": {"enable": true, "base_url": format!("http://{cloud_addr}"), "model": "cloud-model"},
+                    "local_llm": {"enable": true, "base_url": format!("http://{local_addr}"), "model": "local-model"}
+                }
+            }))
+            .unwrap(),
+            CalendarRuntimeConfig::default(),
+        )
+        .unwrap();
+        dual.enrich_mail(hub).await.unwrap();
+        assert_eq!(local_rx.try_recv().unwrap(), "private-mail");
+        assert!(local_rx.try_recv().is_err());
+        assert!(cloud_rx.try_recv().is_err());
+
+        // Phase 3: an outage on local_llm must never block cloud_allowed mail enrichment.
+        local_server.abort();
+        let _ = local_server.await;
+        hub.ingest_mail_messages(
+            &actor,
+            &MailIngestRequest {
+                account_id: private.id,
+                messages: vec![MailMessageIn {
+                    subject: "private-during-outage".into(),
+                    received_at: Some(now + chrono::TimeDelta::seconds(10)),
+                    ..Default::default()
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        hub.ingest_mail_messages(
+            &actor,
+            &MailIngestRequest {
+                account_id: general.id,
+                messages: vec![MailMessageIn {
+                    subject: "public-during-local-outage".into(),
+                    received_at: Some(now + chrono::TimeDelta::seconds(5)),
+                    ..Default::default()
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(dual.enrich_mail_for_privacy(hub, BiPrivacy::CloudAllowed).await.is_ok());
+        assert_eq!(cloud_rx.try_recv().unwrap(), "public-during-local-outage");
+        assert!(cloud_rx.try_recv().is_err(), "local_only mail must still never cross to cloud during local outage");
+        assert!(matches!(dual.enrich_mail_for_privacy(hub, BiPrivacy::LocalOnly).await, Err(MailBiPassFailure::Provider { .. })));
+
+        // Phase 4: removing a previously local_only account from config must keep
+        // its retained messages and owner digests fail-closed (never sent to cloud).
+        let omitted_private = Runtime::new(
+            serde_json::from_value(json!({
+                "accounts": [
+                    {"owner":"can","label":"general","provider":"imap","transport":"client_push","bi_privacy":"cloud_allowed"}
+                ],
+                "bi": {
+                    "enable": true,
+                    "max_batch_per_tick": 10,
+                    "llm": {"enable": true, "base_url": format!("http://{cloud_addr}"), "model": "cloud-model"}
+                }
+            }))
+            .unwrap(),
+            CalendarRuntimeConfig::default(),
+        )
+        .unwrap();
+        omitted_private.enrich_mail(hub).await.unwrap();
+        assert!(cloud_rx.try_recv().is_err(), "retained mail from account removed from config must not route to cloud");
+        assert!(
+            omitted_private.digest_llm_for_owner(hub, "can").await.unwrap().is_none(),
+            "owner with retained omitted account must not summarize digest via cloud"
+        );
+
+        cloud_server.abort();
+        // local_server was already stopped in Phase 3 above.
         hub.db.close().await;
         sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
         tokio::fs::remove_dir_all(&settings.asset_dir).await.unwrap();

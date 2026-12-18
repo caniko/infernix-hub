@@ -1,0 +1,987 @@
+{
+  "name": "fleetix-hub-mastodon",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "fleetix-hub/v1/mastodon",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "webhook-webhook",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        0
+      ],
+      "webhookId": "fleetix-hub-mastodon",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Fleetix Hub webhook token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "platform",
+              "name": "platform",
+              "value": "mastodon",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "include": "except",
+        "excludeFields": "headers",
+        "options": {
+          "includeBinary": true
+        }
+      },
+      "id": "platform-set",
+      "name": "Platform",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "fleetix-hub-claim",
+          "mode": "list",
+          "cachedResultName": "fleetix-hub-claim"
+        },
+        "workflowInputs": {
+          "mappingMode": "passthrough",
+          "value": {}
+        },
+        "options": {}
+      },
+      "id": "claim-executeworkflow",
+      "name": "Claim",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "won",
+              "leftValue": "={{ $json.won === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "won-if",
+      "name": "Won?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.MASTODON_INSTANCE || 'https://mastodon.social') + '/api/v1/accounts/verify_credentials' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "id": "verify-account-httprequest",
+      "name": "Verify Account",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        300,
+        -400
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Mastodon access token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const request = $('Claim').first().json.request;\nconst account = $input.first().json || {};\nconst id = String(account.id || '');\nconst acct = String(account.acct || '');\nconst approved = String(request.account_id || '');\nif (id !== approved) {\n  return [{ json: { account_ok: false, error: 'account_mismatch', detail: 'verify_credentials authenticated as ' + (id || '<no id>') + ' (' + (acct || '<no acct>') + '), not the approved account_id ' + (approved || '<none>') } }];\n}\nreturn [{ json: Object.assign({}, account, { account_ok: true }) }];"
+      },
+      "id": "check-account-code",
+      "name": "Check Account",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "account-matches",
+              "leftValue": "={{ $json.account_ok === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "account-matches-if",
+      "name": "Account Matches?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        700,
+        -400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "error",
+              "leftValue": "={{ !!$json.error }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "error-if",
+      "name": "Error?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        400,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.error, detail: $json.detail ?? null }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "respond-error-respondtowebhook",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        600,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ state: $json.row ? $json.row.state : 'pending', provider_id: $json.row ? $json.row.provider_id : null, url: $json.row ? $json.row.url : null, raw: $json.row ? $json.row.raw : null }) }}",
+        "options": {}
+      },
+      "id": "respond-stored-respondtowebhook",
+      "name": "Respond Stored",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        600,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-media",
+              "leftValue": "={{ ($('Claim').first().json.request.media || []).length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "has-media-if",
+      "name": "Has Media?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        300,
+        -160
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const binary = $('Platform').first().binary || {};\nreturn [{ json: $input.first().json, binary }];"
+      },
+      "id": "restore-media-code",
+      "name": "Restore Media",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.MASTODON_INSTANCE || 'https://mastodon.social') + '/api/v2/media' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "={{ $('Claim').first().json.request.media[0].part }}"
+            },
+            {
+              "name": "description",
+              "value": "={{ $('Claim').first().json.request.media[0].alt_text || '' }}"
+            }
+          ]
+        }
+      },
+      "id": "upload-media-httprequest",
+      "name": "Upload Media",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        400,
+        -80
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Mastodon access token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ready",
+              "leftValue": "={{ !!$json.url }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "media-ready-if",
+      "name": "Media Ready?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        500,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 10,
+        "unit": "seconds"
+      },
+      "id": "wait-for-media-wait",
+      "name": "Wait For Media",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        500,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.MASTODON_INSTANCE || 'https://mastodon.social') + '/api/v1/media/' + $('Upload Media').first().json.id }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth"
+      },
+      "id": "fetch-media-httprequest",
+      "name": "Fetch Media",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        700,
+        80
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Mastodon access token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "deadline",
+              "leftValue": "={{ $runIndex >= 30 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "deadline-if",
+      "name": "Deadline?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        900,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.MASTODON_INSTANCE || 'https://mastodon.social') + '/api/v1/statuses' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $('Claim').first().json.request.idempotency_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: $('Claim').first().json.request.text, visibility: $('Claim').first().json.request.platform_settings.visibility ?? 'private', sensitive: !!$('Claim').first().json.request.platform_settings.sensitive, spoiler_text: $('Claim').first().json.request.platform_settings.spoiler_text ?? '', language: $('Claim').first().json.request.platform_settings.language ?? 'en', media_ids: (($('Claim').first().json.request.media || []).length > 0 && $('Upload Media').first().json.id) ? [$('Upload Media').first().json.id] : [], in_reply_to_id: $('Claim').first().json.request.reply_to ?? undefined }) }}"
+      },
+      "id": "post-status-httprequest",
+      "name": "Post Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        -80
+      ],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Mastodon access token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const out = $input.first().json;\nreturn [{ json: { provider_id: out.id, url: out.url ?? null, raw: out } }];"
+      },
+      "id": "result-code",
+      "name": "Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const item = $input.first().json || {};\nconst error = item.error;\nconst err = error && typeof error === 'object' ? error : item;\nconst details = item.details && typeof item.details === 'object' ? item.details : {};\nconst response = err.response && typeof err.response === 'object' ? err.response : {};\nconst reportedStatus = err.httpCode ?? err.statusCode ?? err.status ?? details.httpCode ?? response.status;\nconst code = typeof reportedStatus === 'number' || typeof reportedStatus === 'string' ? Number(reportedStatus) : NaN;\nconst structured = Number.isInteger(code) && code >= 100 && code <= 599;\nconst definite = structured && code >= 400 && code < 500 && code !== 408 && code !== 499;\n// Provider messages can echo credentials. Persist only a validated HTTP status.\nconst detail = structured ? 'Provider returned HTTP ' + code : 'No provider HTTP status available';\nreturn [{ json: { error: definite ? 'platform_rejected' : 'platform_uncertain', status: structured ? code : 502, detail, definite, raw: structured ? { status: code } : {} } }];"
+      },
+      "id": "classify-failure-code",
+      "name": "Classify Failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "definite",
+              "leftValue": "={{ $json.definite === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "definite-if",
+      "name": "Definite?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "update fleetix_hub_publications\nset state = 'published', provider_id = $1, url = $2, raw = $3::jsonb, finished_at = now()\nwhere platform = $4 and idempotency_key = $5\nreturning state, provider_id, url, raw",
+        "options": {
+          "queryReplacement": "={{ [$json.provider_id, $json.url, JSON.stringify($json.raw), $('Claim').first().json.platform, $('Claim').first().json.request.idempotency_key] }}"
+        }
+      },
+      "id": "record-published-postgres",
+      "name": "Record Published",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1000,
+        -80
+      ],
+      "credentials": {
+        "postgres": {
+          "name": "Fleetix Hub publications"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "stopWorkflow"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ state: 'published', provider_id: $json.provider_id, url: $json.url, raw: $json.raw }) }}",
+        "options": {}
+      },
+      "id": "respond-published-respondtowebhook",
+      "name": "Respond Published",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "update fleetix_hub_publications\nset state = 'failed', raw = $1::jsonb, finished_at = now()\nwhere platform = $2 and idempotency_key = $3\nreturning state, provider_id, url, raw",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json), $('Claim').first().json.platform, $('Claim').first().json.request.idempotency_key] }}"
+        }
+      },
+      "id": "record-failed-postgres",
+      "name": "Record Failed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1000,
+        120
+      ],
+      "credentials": {
+        "postgres": {
+          "name": "Fleetix Hub publications"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "stopWorkflow"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ state: 'failed', provider_id: $json.provider_id, url: $json.url, raw: $json.raw }) }}",
+        "options": {}
+      },
+      "id": "respond-failed-respondtowebhook",
+      "name": "Respond Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "media-created",
+              "leftValue": "={{ $('Claim').first().json.request.media.length > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "media-created-if",
+      "name": "Media Created?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        800,
+        160
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Platform",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Platform": {
+      "main": [
+        [
+          {
+            "node": "Claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim": {
+      "main": [
+        [
+          {
+            "node": "Won?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Won?": {
+      "main": [
+        [
+          {
+            "node": "Verify Account",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error?": {
+      "main": [
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Stored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Media?": {
+      "main": [
+        [
+          {
+            "node": "Restore Media",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Post Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Restore Media": {
+      "main": [
+        [
+          {
+            "node": "Upload Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload Media": {
+      "main": [
+        [
+          {
+            "node": "Media Ready?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Media Ready?": {
+      "main": [
+        [
+          {
+            "node": "Post Status",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Deadline?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait For Media": {
+      "main": [
+        [
+          {
+            "node": "Fetch Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Media": {
+      "main": [
+        [
+          {
+            "node": "Media Ready?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Stored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deadline?": {
+      "main": [
+        [
+          {
+            "node": "Respond Stored",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait For Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Status": {
+      "main": [
+        [
+          {
+            "node": "Result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Media Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result": {
+      "main": [
+        [
+          {
+            "node": "Record Published",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Published": {
+      "main": [
+        [
+          {
+            "node": "Respond Published",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Failed": {
+      "main": [
+        [
+          {
+            "node": "Respond Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Failure": {
+      "main": [
+        [
+          {
+            "node": "Definite?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Definite?": {
+      "main": [
+        [
+          {
+            "node": "Record Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Stored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Media Created?": {
+      "main": [
+        [
+          {
+            "node": "Respond Stored",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Account": {
+      "main": [
+        [
+          {
+            "node": "Check Account",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Account": {
+      "main": [
+        [
+          {
+            "node": "Account Matches?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Account Matches?": {
+      "main": [
+        [
+          {
+            "node": "Has Media?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "meta": {
+    "contract": "fleetix-hub/v1",
+    "verification": "unverified (not imported into a live n8n)"
+  }
+}

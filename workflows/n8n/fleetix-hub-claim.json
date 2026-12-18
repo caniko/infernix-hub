@@ -1,0 +1,386 @@
+{
+  "name": "fleetix-hub-claim",
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "when-called-executeworkflowtrigger",
+      "name": "When Called",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const MAX_REQUEST_BYTES = 256 * 1024;\nconst oversized = () => [{ json: { error: 'invalid_request', status: 400, detail: 'request part exceeds 256 KiB' } }];\nconst item = $input.first();\nlet raw = item.json.request !== undefined ? item.json.request : (item.json.body || {}).request;\nconst { request: requestFile, ...binary } = item.binary || {};\nif (raw === undefined && requestFile) {\n  if (typeof requestFile.bytes === 'number' && requestFile.bytes > MAX_REQUEST_BYTES) return oversized();\n  const binaryHelpers = typeof helpers !== 'undefined' && helpers && typeof helpers.getBinaryDataBuffer === 'function'\n    ? helpers\n    : (typeof this !== 'undefined' && this && this.helpers ? this.helpers : null);\n  let buf;\n  try {\n    buf = await binaryHelpers.getBinaryDataBuffer(0, 'request');\n  } catch {\n    return [{ json: { error: 'invalid_request', status: 400, detail: 'request part unreadable' } }];\n  }\n  if (buf.length > MAX_REQUEST_BYTES) return oversized();\n  raw = buf.toString('utf8');\n} else if (typeof raw === 'string' && Buffer.byteLength(raw, 'utf8') > MAX_REQUEST_BYTES) {\n  return oversized();\n}\nlet request = raw;\nif (typeof raw === 'string') {\n  try {\n    request = JSON.parse(raw);\n  } catch (e) {\n    return [{ json: { error: 'invalid_request', status: 400, detail: 'request part is not JSON' } }];\n  }\n}\nif (!request || typeof request !== 'object' || Array.isArray(request)) {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'request part missing' } }];\n}\nif (request.version !== 1) {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'unsupported version' } }];\n}\nfor (const field of ['idempotency_key', 'account_id']) {\n  if (typeof request[field] !== 'string' || request[field].length === 0) {\n    return [{ json: { error: 'invalid_request', status: 400, detail: field + ' missing' } }];\n  }\n}\nif (typeof request.text !== 'string') {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'text missing' } }];\n}\nif (request.platform_settings === undefined || request.platform_settings === null) {\n  request.platform_settings = {};\n} else if (typeof request.platform_settings !== 'object' || Array.isArray(request.platform_settings)) {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'platform_settings must be an object' } }];\n}\nif (!Array.isArray(request.media)) {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'media missing' } }];\n}\nif (request.reply_to !== null && request.reply_to !== undefined && (typeof request.reply_to !== 'string' || request.reply_to.length === 0)) {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'reply_to must be null or a non-empty string' } }];\n}\nfor (const media of request.media) {\n  if (!media || typeof media.part !== 'string' || typeof media.sha256 !== 'string' || typeof media.mime !== 'string') {\n    return [{ json: { error: 'invalid_request', status: 400, detail: 'media entry needs part, sha256, mime' } }];\n  }\n  if (!/^[0-9a-f]{64}$/.test(media.sha256.toLowerCase())) {\n    return [{ json: { error: 'invalid_request', status: 400, detail: 'media sha256 is not 64 hex characters' } }];\n  }\n}\nconst platform = String(item.json.platform || '');\nconst reject = (detail) => [{ json: { error: 'unsupported_request', status: 400, detail } }];\nif (platform === 'instagram') {\n  return reject('instagram is not in contract v1: it needs a hub-served content-addressed media URL');\n}\nif (request.reply_to !== null && request.reply_to !== undefined && request.reply_to !== '' && platform !== 'mastodon') {\n  return reject('reply_to is only supported for mastodon in v1');\n}\nif (platform === 'threads' && request.media.length > 0) {\n  return reject('threads v1 is text-only; media is not supported');\n}\nif (platform === 'linkedin' && request.media.length > 0) {\n  return reject('linkedin v1 is text-only; video and image uploads are not implemented');\n}\nif (platform === 'bluesky' && request.media.length > 1) {\n  return reject('bluesky v1 uploads at most one media item');\n}\nif (platform === 'bluesky' && request.media.length === 1 && request.media[0].mime.indexOf('image/') !== 0) {\n  return reject('bluesky v1 supports text and one image only; video is not implemented');\n}\nif (platform === 'mastodon' && request.media.length > 1) {\n  return reject('mastodon v1 uploads at most one media item');\n}\nif (platform === 'youtube' && request.media.length !== 1) {\n  return reject('youtube v1 uploads exactly one video');\n}\nif (platform === 'youtube' && request.media.length === 1 && request.media[0].mime.indexOf('video/') !== 0) {\n  return reject('youtube v1 requires a video/* media part');\n}\nif (platform === 'youtube' && request.platform_settings.privacy_status !== undefined && request.platform_settings.privacy_status !== null && ['private', 'unlisted', 'public'].indexOf(request.platform_settings.privacy_status) === -1) {\n  return reject('youtube privacy_status must be private, unlisted or public');\n}\nif (platform === 'youtube' && request.platform_settings.publish_at && request.platform_settings.privacy_status === 'unlisted') {\n  return reject('youtube publish_at publishes publicly; unlisted is not supported with a schedule');\n}\nif (platform === 'facebook-page' && request.media.length !== 1) {\n  return reject('facebook-page v1 publishes exactly one Reels video');\n}\nif (platform === 'facebook-page' && request.media.length === 1 && request.media[0].mime.indexOf('video/') !== 0) {\n  return reject('facebook-page Reels require a video/* media part');\n}\nreturn [{ json: Object.assign({}, item.json, { request }), binary }];"
+      },
+      "id": "parse-request-code",
+      "name": "Parse Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "invalid",
+              "leftValue": "={{ !!$json.error }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "invalid-if",
+      "name": "Invalid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        200,
+        -120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "invalid-request-noop",
+      "name": "Invalid Request",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        400,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst item = $input.first();\nconst request = item.json.request || {};\nconst binary = item.binary || {};\nconst binaryHelpers = typeof helpers !== 'undefined' && helpers && typeof helpers.getBinaryDataBuffer === 'function'\n  ? helpers\n  : (typeof this !== 'undefined' && this && this.helpers ? this.helpers : null);\nif (!binaryHelpers) {\n  return [{ json: { error: 'sha256_mismatch', status: 400, detail: 'binary storage helpers unavailable' } }];\n}\nconst seen = new Set();\nconst sizes = {};\nfor (const media of request.media || []) {\n  const part = String(media.part || '');\n  if (!part) {\n    return [{ json: { error: 'sha256_mismatch', status: 400, detail: 'media part name missing' } }];\n  }\n  if (seen.has(part)) {\n    return [{ json: { error: 'sha256_mismatch', status: 400, detail: 'duplicate media part ' + part } }];\n  }\n  seen.add(part);\n  const file = binary[part];\n  if (!file) {\n    return [{ json: { error: 'sha256_mismatch', status: 400, detail: 'binary part missing: ' + part } }];\n  }\n  let buf;\n  try {\n    buf = await binaryHelpers.getBinaryDataBuffer(0, part);\n  } catch (e) {\n    return [{ json: { error: 'sha256_mismatch', status: 400, detail: 'binary part unreadable: ' + part } }];\n  }\n  if (!buf || buf.length === 0) {\n    return [{ json: { error: 'sha256_mismatch', status: 400, detail: 'binary part is empty: ' + part } }];\n  }\n  sizes[part] = buf.length;\n  const digest = crypto.createHash('sha256').update(buf).digest('hex');\n  if (digest !== String(media.sha256 || '').toLowerCase()) {\n    return [{ json: { error: 'sha256_mismatch', status: 400, detail: part + ' expected ' + media.sha256 + ' got ' + digest } }];\n  }\n}\nreturn [{ json: Object.assign({}, item.json, { media_verified: true, media_sizes: sizes }), binary }];"
+      },
+      "id": "verify-media-code",
+      "name": "Verify Media",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "hash-mismatch",
+              "leftValue": "={{ !!$json.error }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "hash-mismatch-if",
+      "name": "Hash Mismatch?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        600,
+        -200
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "hash-mismatch-noop",
+      "name": "Hash Mismatch",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        800,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "insert into fleetix_hub_publications (platform, idempotency_key, state)\nvalues ($1, $2, 'pending')\non conflict (platform, idempotency_key) do nothing\nreturning platform, idempotency_key",
+        "options": {
+          "queryReplacement": "={{ [$('Parse Request').first().json.platform, $('Parse Request').first().json.request.idempotency_key] }}"
+        }
+      },
+      "id": "insert-claim-postgres",
+      "name": "Insert Claim",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        800,
+        -280
+      ],
+      "credentials": {
+        "postgres": {
+          "name": "Fleetix Hub publications"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const failure = $input.first().json.error || 'postgres claim failed';\nreturn [{ json: { error: 'claim_unavailable', status: 503, detail: String(failure) } }];"
+      },
+      "id": "claim-error-code",
+      "name": "Claim Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "won",
+              "leftValue": "={{ !!$json.idempotency_key }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "won-if",
+      "name": "Won?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1000,
+        -360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const parsed = $('Parse Request').first().json;\nconst verified = $('Verify Media').first();\nreturn [{ json: { won: true, platform: parsed.platform, request: parsed.request, media_sizes: verified.json.media_sizes || {} }, binary: verified.binary || {} }];"
+      },
+      "id": "won-code",
+      "name": "Won",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        -440
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select state, provider_id, url, raw\nfrom fleetix_hub_publications\nwhere platform = $1 and idempotency_key = $2",
+        "options": {
+          "queryReplacement": "={{ [$('Parse Request').first().json.platform, $('Parse Request').first().json.request.idempotency_key] }}"
+        }
+      },
+      "id": "existing-postgres",
+      "name": "Existing",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1200,
+        -280
+      ],
+      "credentials": {
+        "postgres": {
+          "name": "Fleetix Hub publications"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Stored rows can predate write-side redaction. Never forward provider payloads wholesale.\nfunction projectRaw(state, raw) {\n  if (raw == null) return null;\n  if (state === 'failed') {\n    const status = raw.status;\n    return Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {};\n  }\n  if (state !== 'published') return null;\n  const publicUrl = /^https?:\\/\\/[a-z0-9.-]+(?::[0-9]+)?\\/[^\\s?#]*$/i;\n  const fields = {\n    uri: /^(?:at:\\/\\/[a-z0-9.:-]+\\/[a-z0-9.-]+\\/[a-z0-9_~.:-]+)$/i,\n    cid: /^[a-z0-9]+$/i,\n    id: /^(?:urn:li:[a-z]+:)?[a-z0-9_-]+$/i,\n    url: publicUrl,\n    permalink: publicUrl,\n    handle: /^[a-z0-9-]+(?:\\.[a-z0-9-]+)+$/i,\n    did: /^did:[a-z0-9]+:[a-z0-9._:%-]+$/i,\n  };\n  const result = {};\n  for (const [field, pattern] of Object.entries(fields)) {\n    const value = raw[field];\n    if (typeof value === 'string' && value.length <= 2048 && (pattern.test(value) || (field === 'uri' && publicUrl.test(value)))) {\n      result[field] = value;\n    }\n  }\n  if (Number.isSafeInteger(raw.id) && raw.id >= 0) result.id = raw.id;\n  return result;\n}\nconst item = $input.first().json;\nconst row = item && item.state ? {\n  state: item.state,\n  provider_id: item.provider_id,\n  url: item.url,\n  raw: projectRaw(item.state, item.raw)\n} : null;\nreturn [{ json: { won: false, state: row ? row.state : 'pending', row } }];"
+      },
+      "id": "lost-code",
+      "name": "Lost",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        -280
+      ]
+    }
+  ],
+  "connections": {
+    "When Called": {
+      "main": [
+        [
+          {
+            "node": "Parse Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Request": {
+      "main": [
+        [
+          {
+            "node": "Invalid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Invalid?": {
+      "main": [
+        [
+          {
+            "node": "Invalid Request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Verify Media",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Media": {
+      "main": [
+        [
+          {
+            "node": "Hash Mismatch?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hash Mismatch?": {
+      "main": [
+        [
+          {
+            "node": "Hash Mismatch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Insert Claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert Claim": {
+      "main": [
+        [
+          {
+            "node": "Won?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Claim Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Won?": {
+      "main": [
+        [
+          {
+            "node": "Won",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Existing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Existing": {
+      "main": [
+        [
+          {
+            "node": "Lost",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "meta": {
+    "contract": "fleetix-hub/v1",
+    "verification": "unverified (not imported into a live n8n)"
+  }
+}
