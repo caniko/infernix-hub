@@ -410,6 +410,7 @@ in {
       module
       ({config, ...}: {
         system.stateVersion = config.system.nixos.release;
+        boot.isContainer = true;
         networking.hostName = "evalhost";
         services.fleetix-hub = {
           enable = true;
