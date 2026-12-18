@@ -164,13 +164,40 @@
   };
 
   # --- model source grants ------------------------------------------------
+  grantPsqlWithUrlFile = pkgs.writeShellScriptBin "fleetix-hub-grant-psql" ''
+    set -euo pipefail
+    DATABASE_URL="$(${pkgs.coreutils}/bin/cat -- ${lib.escapeShellArg (toString cfg.database.urlFile)})" || exit 78
+    if [ -z "$DATABASE_URL" ]; then
+      echo "fleetix-hub: database.urlFile is empty" >&2
+      exit 78
+    fi
+    exec ${config.services.postgresql.package}/bin/psql "$DATABASE_URL" "$@"
+  '';
+
   mkGrantOperation = grant: let
     principal = "principal_name = ${sqlLiteral grant.principalName}";
     scope = "host = ${sqlLiteral grant.host} AND unix_user = ${sqlLiteral grant.unixUser}";
     providerIds = "${sqlLiteral (builtins.toJSON grant.providers)}::jsonb";
     evidenceKinds = "${sqlLiteral (builtins.toJSON grant.evidence)}::jsonb";
     canClaimSql = lib.boolToString grant.canClaim;
+    useUrlFile = cfg.database.urlFile != null;
     dbUrl = cfg.database.url;
+    sqlArgs = [
+      "-v"
+      "ON_ERROR_STOP=1"
+      "-1"
+      "-c"
+      "DELETE FROM model_source_grants WHERE ${principal} AND NOT (${scope});"
+      "-c"
+      ''
+        INSERT INTO model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
+        VALUES (${sqlLiteral grant.id}::uuid, ${sqlLiteral grant.principalName}, ${sqlLiteral grant.host}, ${sqlLiteral grant.unixUser}, ${providerIds}, ${evidenceKinds}, ${canClaimSql})
+        ON CONFLICT (principal_name, host, unix_user) DO UPDATE
+        SET provider_ids = EXCLUDED.provider_ids,
+            evidence_kinds = EXCLUDED.evidence_kinds,
+            can_claim_operations = EXCLUDED.can_claim_operations;
+      ''
+    ];
   in {
     enable = true;
     kind = "database";
@@ -180,25 +207,15 @@
     safety = "automatic";
     dependsOn = ["default"];
     runner = {
-      package = config.services.postgresql.package;
-      executable = "bin/psql";
-      args = [
-        dbUrl
-        "-v"
-        "ON_ERROR_STOP=1"
-        "-1"
-        "-c"
-        "DELETE FROM model_source_grants WHERE ${principal} AND NOT (${scope});"
-        "-c"
-        ''
-          INSERT INTO model_source_grants (id, principal_name, host, unix_user, provider_ids, evidence_kinds, can_claim_operations)
-          VALUES (${sqlLiteral grant.id}::uuid, ${sqlLiteral grant.principalName}, ${sqlLiteral grant.host}, ${sqlLiteral grant.unixUser}, ${providerIds}, ${evidenceKinds}, ${canClaimSql})
-          ON CONFLICT (principal_name, host, unix_user) DO UPDATE
-          SET provider_ids = EXCLUDED.provider_ids,
-              evidence_kinds = EXCLUDED.evidence_kinds,
-              can_claim_operations = EXCLUDED.can_claim_operations;
-        ''
-      ];
+      package =
+        if useUrlFile
+        then grantPsqlWithUrlFile
+        else config.services.postgresql.package;
+      executable =
+        if useUrlFile
+        then "bin/fleetix-hub-grant-psql"
+        else "bin/psql";
+      args = lib.optionals (!useUrlFile) [dbUrl] ++ sqlArgs;
       # Exit 2 only on confirmed drift, not on a psql connection/query failure.
       checkCommand = let
         query = ''
@@ -207,8 +224,12 @@
             AND can_claim_operations = ${canClaimSql}) = 1
           FROM model_source_grants WHERE ${principal};
         '';
+        psqlCmd =
+          if useUrlFile
+          then "${grantPsqlWithUrlFile}/bin/fleetix-hub-grant-psql"
+          else "${config.services.postgresql.package}/bin/psql ${lib.escapeShellArg dbUrl}";
       in ''
-        if ! matches=$(${config.services.postgresql.package}/bin/psql ${lib.escapeShellArg dbUrl} \
+        if ! matches=$(${psqlCmd} \
           -v ON_ERROR_STOP=1 -tAc ${lib.escapeShellArg query}); then
           exit 1
         fi
@@ -637,6 +658,10 @@ in {
           assertion = np.platforms == [] || (np.url != null && np.webhookTokenFile != null);
           message = "fleetix-hub: n8nPublish.platforms requires both n8nPublish.url and n8nPublish.webhookTokenFile.";
         }
+        {
+          assertion = !lp.enable || (lp.listenAddress != lp.targetAddress && lp.listenAddress != cfg.bind);
+          message = "fleetix-hub: loopbackProxy.listenAddress (${lp.listenAddress}) must differ from both loopbackProxy.targetAddress (${lp.targetAddress}) and services.fleetix-hub.bind (${cfg.bind}).";
+        }
       ];
 
       services.fleetix-hub.environment = optionalAttrs (np.platforms != []) {
@@ -646,7 +671,7 @@ in {
       };
 
       systemd.services.fleetix-hub = {
-        stopIfChanged = sd.stopIfChanged;
+        inherit (sd) stopIfChanged;
         requires = sd.extraRequires ++ optional lt.enable "fleetix-hub-tokens.service";
         wants = sd.extraWants;
         after = sd.extraAfter ++ optional lt.enable "fleetix-hub-tokens.service";
@@ -759,7 +784,7 @@ in {
       systemd.services."fleetix-hub-console@" = {
         description = "Fleetix Hub operator console on wayland-%i";
         requisite = ["fleetix-hub.service"];
-        bindsTo = oc.bindsTo;
+        inherit (oc) bindsTo;
         after = ["fleetix-hub.service"] ++ oc.extraAfter;
         restartIfChanged = false;
         environment =
@@ -812,8 +837,8 @@ in {
       ];
       systemd.services.fleetix-hub-omp-ingest = {
         description = "Ingest sanitized OMP OpenAI Codex quota snapshot into Fleetix Hub";
-        requisite = oi.requisite;
-        after = oi.after;
+        inherit (oi) requisite;
+        inherit (oi) after;
         unitConfig.ConditionPathExists = oi.snapshotFile;
         serviceConfig = {
           Type = "oneshot";

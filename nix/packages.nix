@@ -174,6 +174,7 @@ in {
           jq empty "$workflows/$name"
         done
         node --test "$workflows/fleetix-hub-humanize.test.mjs"
+        node --test "$workflows/fleetix-hub-claim.test.mjs"
         touch "$out"
       '';
     # include!()d sources.

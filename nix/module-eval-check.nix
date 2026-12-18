@@ -479,6 +479,40 @@ in {
     consoleSvc = opsCfg.systemd.services."fleetix-hub-console@";
     ompSvc = opsCfg.systemd.services.fleetix-hub-omp-ingest;
     grantOp = opsCfg.services.harbor-db.projects.fleetix-hub.operations.collector-grant;
+    overlappingLoopbackSys = mkSystem [
+      module
+      ({config, ...}: {
+        system.stateVersion = config.system.nixos.release;
+        boot.isContainer = true;
+        services.fleetix-hub = {
+          enable = true;
+          package = pkgs.hello;
+          loopbackProxy.enable = true;
+        };
+      })
+    ];
+    overlappingLoopbackFailed = builtins.filter (a: !a.assertion) overlappingLoopbackSys.config.assertions;
+    urlFileSys = mkSystem [
+      module
+      ({config, ...}: {
+        system.stateVersion = config.system.nixos.release;
+        boot.isContainer = true;
+        services.fleetix-hub = {
+          enable = true;
+          package = pkgs.hello;
+          database.urlFile = "/run/agenix/hub-database-url";
+          modelSourceGrants.collector-grant = {
+            id = "c57ca31d-046a-474e-ab31-414123838333";
+            principalName = "collector";
+            unixUser = "operator";
+            providers = ["openai"];
+            evidence = [];
+            canClaim = true;
+          };
+        };
+      })
+    ];
+    urlFileGrantOp = urlFileSys.config.services.harbor-db.projects.fleetix-hub.operations.collector-grant;
   in
     assert lib.assertMsg (failed == []) "operations eval assertions failed: ${lib.concatMapStringsSep "; " (a: a.message) failed}";
     assert !hubSvc.stopIfChanged;
@@ -495,6 +529,11 @@ in {
     assert opsCfg.systemd.paths ? fleetix-hub-omp-ingest;
     assert opsCfg.systemd.timers ? fleetix-hub-mcp-health;
     assert grantOp.enable && grantOp.phase == "schema";
+    assert builtins.any (a: lib.hasInfix "loopbackProxy.listenAddress" a.message) overlappingLoopbackFailed;
+    assert urlFileGrantOp.runner.executable == "bin/fleetix-hub-grant-psql";
+    assert !(lib.elem urlFileSys.config.services.fleetix-hub.database.url urlFileGrantOp.runner.args);
+    assert lib.hasInfix "fleetix-hub-grant-psql" urlFileGrantOp.runner.checkCommand;
+    assert !(lib.hasInfix urlFileSys.config.services.fleetix-hub.database.url urlFileGrantOp.runner.checkCommand);
       pkgs.runCommand "fleetix-hub-module-eval-operations" {} ''
         touch $out
       '';
