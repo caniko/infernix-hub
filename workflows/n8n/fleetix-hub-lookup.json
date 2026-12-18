@@ -1,0 +1,218 @@
+{
+  "name": "fleetix-hub-lookup",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "v1/:platform/lookup",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "webhook-webhook",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        0
+      ],
+      "webhookId": "fleetix-hub",
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "Fleetix Hub webhook token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const item = $input.first();\nconst key = (item.json.query || {}).key;\nconst platform = (item.json.params || {}).platform;\nif (!key || !platform) {\n  return [{ json: { error: 'invalid_request', status: 400, detail: 'platform and key are required' } }];\n}\nreturn [{ json: { platform, key } }];"
+      },
+      "id": "read-query-code",
+      "name": "Read Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "rejected",
+              "leftValue": "={{ !!$json.error }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "rejected-if",
+      "name": "Rejected?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ error: $json.error, detail: $json.detail ?? null }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "respond-rejected-respondtowebhook",
+      "name": "Respond Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        200,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select state, provider_id, url, raw\nfrom fleetix_hub_publications\nwhere platform = $1 and idempotency_key = $2",
+        "options": {
+          "queryReplacement": "={{ [$json.platform, $json.key] }}"
+        }
+      },
+      "id": "select-postgres",
+      "name": "Select",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        200,
+        -120
+      ],
+      "credentials": {
+        "postgres": {
+          "name": "Fleetix Hub publications"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "stopWorkflow"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Stored rows can predate write-side redaction. Never forward provider payloads wholesale.\nfunction projectRaw(state, raw) {\n  if (raw == null) return null;\n  if (state === 'failed') {\n    const status = raw.status;\n    return Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {};\n  }\n  if (state !== 'published') return null;\n  const publicUrl = /^https?:\\/\\/[a-z0-9.-]+(?::[0-9]+)?\\/[^\\s?#]*$/i;\n  const fields = {\n    uri: /^(?:at:\\/\\/[a-z0-9.:-]+\\/[a-z0-9.-]+\\/[a-z0-9_~.:-]+)$/i,\n    cid: /^[a-z0-9]+$/i,\n    id: /^(?:urn:li:[a-z]+:)?[a-z0-9_-]+$/i,\n    url: publicUrl,\n    permalink: publicUrl,\n    handle: /^[a-z0-9-]+(?:\\.[a-z0-9-]+)+$/i,\n    did: /^did:[a-z0-9]+:[a-z0-9._:%-]+$/i,\n  };\n  const result = {};\n  for (const [field, pattern] of Object.entries(fields)) {\n    const value = raw[field];\n    if (typeof value === 'string' && value.length <= 2048 && (pattern.test(value) || (field === 'uri' && publicUrl.test(value)))) {\n      result[field] = value;\n    }\n  }\n  if (Number.isSafeInteger(raw.id) && raw.id >= 0) result.id = raw.id;\n  return result;\n}\nconst item = $input.first().json;\nconst row = item && item.state ? item : null;\nreturn [{ json: {\n  state: row ? row.state : 'absent',\n  provider_id: row ? row.provider_id : null,\n  url: row ? row.url : null,\n  raw: row ? projectRaw(row.state, row.raw) : null\n} }];"
+      },
+      "id": "lookup-result-code",
+      "name": "Lookup Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        400,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "respond-lookup-respondtowebhook",
+      "name": "Respond Lookup",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        600,
+        -120
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Read Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rejected?": {
+      "main": [
+        [
+          {
+            "node": "Respond Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Select",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Select": {
+      "main": [
+        [
+          {
+            "node": "Lookup Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup Result": {
+      "main": [
+        [
+          {
+            "node": "Respond Lookup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Query": {
+      "main": [
+        [
+          {
+            "node": "Rejected?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "meta": {
+    "contract": "fleetix-hub/v1",
+    "verification": "unverified (not imported into a live n8n)"
+  }
+}

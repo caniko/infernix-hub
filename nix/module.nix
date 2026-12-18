@@ -407,8 +407,10 @@
     description = "Whether this entry participates in sync.";
   };
 in {
-  imports = [harbor-db.nixosModules.default];
-
+  imports = [
+    harbor-db.nixosModules.default
+    (import ./operations-module.nix {inherit self;})
+  ];
   options.services.fleetix-hub = {
     enable = mkEnableOption "fleetix-hub content operations hub";
 

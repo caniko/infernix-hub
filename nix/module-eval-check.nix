@@ -404,4 +404,96 @@ in {
       pkgs.runCommand "fleetix-hub-module-eval-agent-proxy-forward" {} ''
         touch $out
       '';
+
+  module-eval-operations = let
+    opsSys = mkSystem [
+      module
+      ({config, ...}: {
+        system.stateVersion = config.system.nixos.release;
+        networking.hostName = "evalhost";
+        services.fleetix-hub = {
+          enable = true;
+          package = pkgs.hello;
+          bind = "10.0.0.5:8470";
+          publicUrl = "http://10.0.0.5:8470";
+          systemd = {
+            stopIfChanged = false;
+            limitCoreZero = true;
+            extraReadWritePaths = ["/var/lib/example-extra"];
+            extraSupplementaryGroups = ["example-group"];
+          };
+          n8nPublish = {
+            url = "http://127.0.0.1:5678";
+            platforms = ["mastodon"];
+            webhookTokenFile = "/run/agenix/n8n-webhook-token";
+          };
+          readinessCheck.enable = true;
+          failureLogger.enable = true;
+          localTokens = {
+            enable = true;
+            clientAclUids = [1000];
+            privateTokens = ["operator" "console"];
+            clientTokens = ["agent" "collector"];
+            retireTokens = ["legacy"];
+            extraPrivateFiles."hub-url" = "http://127.0.0.1:8470";
+          };
+          loopbackProxy = {
+            enable = true;
+            listenAddress = "127.0.0.1:8470";
+          };
+          modelSourceGrants.collector-grant = {
+            id = "c57ca31d-046a-474e-ab31-414123838333";
+            principalName = "collector";
+            unixUser = "operator";
+            providers = ["openai"];
+            evidence = [];
+            canClaim = true;
+          };
+          operatorConsole = {
+            enable = true;
+            operatorUser = "operator";
+            operatorUid = 1000;
+            tokenFile = "/var/lib/fleetix-hub/tokens/console";
+            desktopPackage = pkgs.hello;
+          };
+          ompIngest = {
+            enable = true;
+            snapshotOwner = "operator";
+            tokenFile = "/var/lib/fleetix-hub/tokens/omp-collector";
+            user = "operator";
+            hubctlPackage = pkgs.hello;
+          };
+          mcpHealthCheck = {
+            enable = true;
+            user = "operator";
+            uid = 1000;
+            command = "/run/current-system/sw/bin/example-mcp";
+          };
+        };
+      })
+    ];
+    opsCfg = opsSys.config;
+    failed = builtins.filter (a: !a.assertion) opsCfg.assertions;
+    hubSvc = opsCfg.systemd.services.fleetix-hub;
+    consoleSvc = opsCfg.systemd.services."fleetix-hub-console@";
+    ompSvc = opsCfg.systemd.services.fleetix-hub-omp-ingest;
+    grantOp = opsCfg.services.harbor-db.projects.fleetix-hub.operations.collector-grant;
+  in
+    assert lib.assertMsg (failed == []) "operations eval assertions failed: ${lib.concatMapStringsSep "; " (a: a.message) failed}";
+    assert !hubSvc.stopIfChanged;
+    assert hubSvc.serviceConfig.LimitCORE == 0;
+    assert lib.elem "n8n-webhook-token:/run/agenix/n8n-webhook-token" hubSvc.serviceConfig.LoadCredential;
+    assert hubSvc.environment.N8N_PUBLISH_PLATFORMS == "mastodon";
+    assert lib.elem "fleetix-hub-failed.service" hubSvc.onFailure;
+    assert opsCfg.systemd.services ? fleetix-hub-tokens;
+    assert opsCfg.systemd.sockets.fleetix-hub-loopback.listenStreams == ["127.0.0.1:8470"];
+    assert consoleSvc.serviceConfig.User == "fleetix-console";
+    assert consoleSvc.serviceConfig.LoadCredential == ["hub-token:/var/lib/fleetix-hub/tokens/console"];
+    assert ompSvc.serviceConfig.LoadCredential == ["hub-token:/var/lib/fleetix-hub/tokens/omp-collector"];
+    assert opsCfg.systemd.paths ? fleetix-hub-omp-ingest;
+    assert opsCfg.systemd.timers ? fleetix-hub-mcp-health;
+    assert grantOp.enable && grantOp.phase == "schema";
+      pkgs.runCommand "fleetix-hub-module-eval-operations" {} ''
+        touch $out
+      '';
 }
