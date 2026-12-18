@@ -639,17 +639,18 @@ in {
         }
       ];
 
+      services.fleetix-hub.environment = optionalAttrs (np.platforms != []) {
+        N8N_PUBLISH_URL = np.url;
+        N8N_PUBLISH_PLATFORMS = lib.concatStringsSep "," np.platforms;
+        N8N_WEBHOOK_TOKEN_FILE = "%d/n8n-webhook-token";
+      };
+
       systemd.services.fleetix-hub = {
         stopIfChanged = sd.stopIfChanged;
         requires = sd.extraRequires ++ optional lt.enable "fleetix-hub-tokens.service";
         wants = sd.extraWants;
         after = sd.extraAfter ++ optional lt.enable "fleetix-hub-tokens.service";
         restartTriggers = sd.extraRestartTriggers ++ optional lt.enable tokenGenerator;
-        environment = optionalAttrs (np.platforms != []) {
-          N8N_PUBLISH_URL = np.url;
-          N8N_PUBLISH_PLATFORMS = lib.concatStringsSep "," np.platforms;
-          N8N_WEBHOOK_TOKEN_FILE = "%d/n8n-webhook-token";
-        };
         serviceConfig =
           optionalAttrs sd.limitCoreZero {LimitCORE = 0;}
           // optionalAttrs (sd.extraReadWritePaths != []) {ReadWritePaths = sd.extraReadWritePaths;}

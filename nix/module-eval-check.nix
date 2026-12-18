@@ -484,6 +484,7 @@ in {
     assert !hubSvc.stopIfChanged;
     assert hubSvc.serviceConfig.LimitCORE == 0;
     assert lib.elem "n8n-webhook-token:/run/agenix/n8n-webhook-token" hubSvc.serviceConfig.LoadCredential;
+    assert opsCfg.services.fleetix-hub.environment.N8N_PUBLISH_PLATFORMS == "mastodon";
     assert hubSvc.environment.N8N_PUBLISH_PLATFORMS == "mastodon";
     assert lib.elem "fleetix-hub-failed.service" hubSvc.onFailure;
     assert opsCfg.systemd.services ? fleetix-hub-tokens;
