@@ -539,6 +539,72 @@ async fn unauthenticated_probe_uses_last_binding_and_different_owners_can_approv
 }
 
 #[tokio::test]
+async fn original_quota_reset_during_switch_releases_approval_and_reservation() {
+    let Some(h) = Test::new().await else { return };
+    h.observe(presence("one", "a")).await;
+    let lease = h.start(&h.next().await).await;
+    assert_eq!(lease.trigger, Trigger::QuotaExhaustedSwitch);
+    assert_eq!(h.reservations().await, ["d"]);
+    let mut reset = presence("one", "a");
+    reset["neon_quota"] = quota(0.7, 0.6);
+    h.observe(reset).await;
+    assert!(h.queue().await.tasks.is_empty());
+    assert!(h.reservations().await.is_empty());
+    assert_eq!(h.inspector("a").await["history"][0]["event_type"], "recovered_automatically");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn same_account_presence_preserves_reauth_until_verified_completion() {
+    let Some(mut h) = Test::new().await else { return };
+    let mut expired = presence("one", "d");
+    expired["auth_state"] = json!("expired");
+    h.observe(expired).await;
+    let lease = h.start(&h.next().await).await;
+    assert_eq!(lease.trigger, Trigger::CredentialReauth);
+    h.observe(presence("two", "a")).await;
+    h.observe(presence("one", "d")).await;
+    h.restart().await;
+    let q = h.queue().await;
+    assert!(q.next_actionable_task.is_none());
+    let active = q.tasks.iter().find(|t| t.id == lease.id).unwrap();
+    assert_eq!(active.recovery_state, RecoveryState::AwaitingApproval);
+    assert_eq!(active.lease_id, lease.lease_id);
+    assert_eq!(active.lease_expires_at, lease.lease_expires_at);
+    assert_eq!(active.actual_signed_in_account, None);
+    let done = h.complete(&lease, "verified", "d").await;
+    assert_eq!(done.task.recovery_state, RecoveryState::Authenticated);
+    assert_eq!(done.task.closed_reason.as_deref(), Some("authenticated"));
+    assert_eq!(done.task.verified_quota.weekly_remaining_percent, Some(50.));
+    assert_eq!(done.next_actionable_task.unwrap().host, "two");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn reauth_lease_releases_on_unavailability_and_does_not_outlive_expiry() {
+    let Some(h) = Test::new().await else { return };
+    for (outcome, reason) in [("host_unreachable", WaitReason::OfflineHost), ("keyring_locked", WaitReason::KeyringLocked)] {
+        let mut p = presence("one", "d");
+        p["auth_state"] = json!("expired");
+        h.observe(p).await;
+        let lease = h.start(&h.next().await).await;
+        let waiting = h.complete(&lease, outcome, "d").await.task;
+        assert_eq!(waiting.wait_reason, Some(reason));
+        assert!(waiting.lease_id.is_none());
+    }
+    let mut p = presence("one", "d");
+    p["auth_state"] = json!("expired");
+    h.observe(p).await;
+    let lease = h.start(&h.next().await).await;
+    h.observe(presence("one", "d")).await;
+    h.sql("update provider_recovery_tasks set lease_expires_at=now()-interval '1 second' where lease_id is not null").await;
+    assert!(h.queue().await.tasks.is_empty());
+    assert_eq!(h.inspector("d").await["history"][0]["event_type"], "recovered_automatically");
+    assert_eq!(h.post("alice", &path(&lease, "complete"), report(&lease, "verified", "d")).await.status(), 404);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn completion_needs_current_native_proof_and_mismatch_consent_cannot_outlive_it() {
     let Some(h) = Test::new().await else { return };
     h.observe(presence("one", "a")).await;

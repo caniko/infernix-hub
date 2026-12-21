@@ -86,6 +86,14 @@ fn new_task(provider: &str, station: &Station, current: &str, cause: Trigger, no
     }
 }
 
+fn unavailable(s: &Station, now: DateTime<Utc>) -> Option<WaitReason> {
+    if s.gap(now).is_some() {
+        Some(WaitReason::OfflineHost)
+    } else {
+        (s.keyring_state != Keyring::Unlocked).then_some(WaitReason::KeyringLocked)
+    }
+}
+
 fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>) {
     t.coverage_gaps = pool.stations.iter().filter_map(|s| s.gap(now)).collect();
     if t.failure_code == Some(FailureCode::AccountSuspended) {
@@ -103,18 +111,23 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
         fail(t, FailureCode::AccountSuspended);
         return;
     }
-    // A reporter can race the native verifier. Only the leased receipt can
-    // distinguish an approved replacement from the wrong Google identity.
-    if t.recovery_state == AwaitingApproval && current.id != t.current_account_id {
-        if t.recommended_account_id.as_ref() != Some(&current.id) {
+    // A reporter can see the native login before its leased receipt, even
+    // when reauth keeps the same account. A quota reset on the original
+    // account during a switch is still an automatic recovery.
+    let changed_account = current.id != t.current_account_id;
+    if t.recovery_state == AwaitingApproval && (changed_account || t.trigger == Trigger::CredentialReauth) {
+        if changed_account && t.recommended_account_id.as_ref() != Some(&current.id) {
             t.actual_signed_in_account = Some(current.id.clone());
             t.actual_quota_valid_until = None;
         }
         if t.lease_expires_at.is_some_and(|at| at > now) {
+            if let Some(reason) = unavailable(s, now) {
+                wait(t, reason, None);
+            }
             return;
         }
     }
-    let wrong_login = t.actual_signed_in_account.as_ref() == Some(&current.id) && current.id != t.current_account_id;
+    let wrong_login = changed_account && t.actual_signed_in_account.as_ref() == Some(&current.id);
     if t.auth_state == AuthState::Authenticated && t.quota_state == QuotaState::Available && !wrong_login {
         close(t, "recovered_automatically");
         return;
@@ -128,12 +141,8 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
     if t.wait_reason == Some(WaitReason::Snoozed) && t.resume_after.is_some_and(|at| at > now) {
         return;
     }
-    if s.gap(now).is_some() {
-        wait(t, WaitReason::OfflineHost, None);
-        return;
-    }
-    if s.keyring_state != Keyring::Unlocked {
-        wait(t, WaitReason::KeyringLocked, None);
+    if let Some(reason) = unavailable(s, now) {
+        wait(t, reason, None);
         return;
     }
     if !current.usable() || !current.owned_by(&t.unix_user) || t.auth_state == AuthState::Ambiguous {
@@ -155,7 +164,7 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
             t.expected_account = Some(original.login.clone());
         }
     } else if let Some(cause) = trigger(t.auth_state, t.quota_state) {
-        if cause != t.trigger || t.current_account_id != current.id {
+        if cause != t.trigger || changed_account {
             t.trigger = cause;
             t.current_account_id.clone_from(&current.id);
             t.recommended_account_id = None;
