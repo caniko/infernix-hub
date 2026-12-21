@@ -4542,127 +4542,71 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     assert!(cr.contains("\"text\":\"cr-ok\""));
     assert!(!cr.contains("strip"));
 
-    // Round-2 P2-3: Malformed SSE data event emits a local error frame instead of silent EOF.
-    let bad_sse = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "malformed-sse"}]}]}
-        }))
-        .send()
+    // Early stream drops write activity asynchronously. Match this request, not
+    // the spool tail: a previous 502 can arrive after the next response.
+    let sse = async |case: &str, outcome: &str, status: i32| {
+        let body = http
+            .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
+            .header("x-session-id", case)
+            .json(&json!({
+                "model": "gemini-4-neon-high",
+                "request": {"contents": [{"role": "user", "parts": [{"text": case}]}]}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let spool = proxy.activity.lock().await;
+                    let mut rows = spool.iter().filter(|row| row.session_id.as_deref() == Some(case));
+                    if let Some(row) = rows.next() {
+                        assert_eq!(row.outcome, outcome, "{case}");
+                        assert_eq!(row.status_code, Some(status), "{case}");
+                        assert!(rows.next().is_none(), "duplicate activity for {case}");
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("missing activity for {case}"));
+        body
+    };
+
+    // Malformed SSE emits a local error frame and records stream_error, not disconnected.
+    let bad_sse = sse("malformed-sse", "stream_error", 502).await;
     assert!(bad_sse.contains("\"text\":\"before-bad\""));
     assert!(bad_sse.contains("\"code\":502"));
     assert!(bad_sse.contains("upstream stream invalid"));
-    // Round-3 P2: Malformed SSE stream is finalized as stream_error (not disconnected).
-    tokio::task::yield_now().await;
-    {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(last) = proxy.activity.lock().await.back()
-                && last.outcome == "stream_error"
-            {
-                assert_eq!(last.status_code, Some(502));
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "expected stream_error activity outcome");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
 
     // Round-3 P2-3: Empty `data:` line is invalid JSON, not silently skipped.
-    let empty_sse = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "empty-data-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let empty_sse = sse("empty-data-sse", "stream_error", 502).await;
     assert!(empty_sse.contains("\"code\":502"));
 
     // Round-4 P2: Bare `data` line without colon takes the same invalid-JSON path as `data:`.
-    let bare_sse = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "bare-data-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let bare_sse = sse("bare-data-sse", "stream_error", 502).await;
     assert!(bare_sse.contains("\"code\":502"));
 
     // Round-4 P2: Final malformed event without blank-line terminator produces 502/stream_error and zero account.success increment.
-    let (acc_id, success_before, activity_before) = {
-        let spool = proxy.activity.lock().await;
-        let state = proxy.state.read().await;
-        let (id, acc) = state.pool.accounts.iter().next().unwrap();
-        (id.clone(), acc.success, spool.len())
-    };
-    let trailing_bad = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "trailing-malformed-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    assert!(trailing_bad.contains("\"code\":502"));
-    {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let spool = proxy.activity.lock().await;
-            if spool.len() == activity_before + 1 {
-                let last = spool.back().unwrap();
-                assert_eq!(last.outcome, "stream_error");
-                assert_eq!(last.status_code, Some(502));
-                let state = proxy.state.read().await;
-                assert_eq!(state.pool.accounts[&acc_id].success, success_before, "malformed final SSE event must not increment success");
-                break;
-            }
-            drop(spool);
-            assert!(tokio::time::Instant::now() < deadline, "expected trailing malformed SSE activity record");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    // Round-4 P2: CR-terminated event is delivered immediately while upstream stream remains open.
-    let mut open_cr = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "open-cr-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(open_cr.status(), StatusCode::OK);
-    let first_chunk = tokio::time::timeout(Duration::from_secs(2), open_cr.chunk()).await.unwrap().unwrap().unwrap();
-    assert!(std::str::from_utf8(&first_chunk).unwrap().contains("\"text\":\"live-cr\""));
-    drop(open_cr);
-
-    // Round-5 P2: Rejected JSON response (invalid countTokens payload) records stream_error/502 and zero account.success increment.
     let (acc_id, success_before) = {
         let state = proxy.state.read().await;
         let (id, acc) = state.pool.accounts.iter().next().unwrap();
         (id.clone(), acc.success)
     };
+    let trailing_bad = sse("trailing-malformed-sse", "stream_error", 502).await;
+    assert!(trailing_bad.contains("\"code\":502"));
+    assert_eq!(
+        proxy.state.read().await.pool.accounts[&acc_id].success,
+        success_before,
+        "malformed final SSE event must not increment success"
+    );
+
+    // Round-5 P2: Rejected JSON response (invalid countTokens payload) records stream_error/502 and zero account.success increment.
     let bad_count = http
         .request("POST", GOOGLE_COUNT_TOKENS)
         .json(&json!({"model": "gemini-4-neon-high", "request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}}))
@@ -4680,74 +4624,23 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     }
 
     // Round-5 P2: Uncommitted valid SSE event at EOF (missing blank-line delimiter) is never dispatched.
-    let truncated_sse = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "truncated-valid-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let truncated_sse = sse("truncated-valid-sse", "stream_error", 502).await;
     assert!(!truncated_sse.contains("danger_tool"), "uncommitted SSE event must not be dispatched at EOF");
     assert!(truncated_sse.contains("\"code\":502"));
-    {
-        let spool = proxy.activity.lock().await;
-        let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "stream_error");
-        assert_eq!(last.status_code, Some(502));
-        assert_eq!(state.pool.accounts[&acc_id].success, success_before);
-    }
+    assert_eq!(proxy.state.read().await.pool.accounts[&acc_id].success, success_before);
 
     // Round-5 P2: Oversized (>1 MiB) SSE error event is sanitized and recorded as stream_error (not success).
-    let oversized_err = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "oversized-error-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let oversized_err = sse("oversized-error-sse", "stream_error", 503).await;
     assert!(oversized_err.contains("\"code\":503"));
     assert!(!oversized_err.contains("xxxxxxxx"));
-    {
-        let spool = proxy.activity.lock().await;
-        let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "stream_error");
-        assert_eq!(last.status_code, Some(503));
-        assert_eq!(state.pool.accounts[&acc_id].success, success_before);
-    }
+    assert_eq!(proxy.state.read().await.pool.accounts[&acc_id].success, success_before);
 
     // Round-5 P2: Nested `response.error` SSE envelope is sanitized, preserves provider reset delay, and records rate_limited.
-    let resp_err = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "response-error-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let resp_err = sse("response-error-sse", "rate_limited", 429).await;
     assert!(resp_err.contains("\"code\":429"));
     assert!(!resp_err.contains("secret upstream billing detail"));
     {
-        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "rate_limited");
-        assert_eq!(last.status_code, Some(429));
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
         let cd = state.pool.accounts[&acc_id].scoped_cooldowns.get("gemini").expect("expected provider reset cooldown");
         assert!(cd.until > Utc::now() + TimeDelta::seconds(120), "nested response.error must preserve 180s RetryInfo reset delay");
@@ -4756,74 +4649,29 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     proxy.state.write().await.pool.accounts.get_mut(&acc_id).unwrap().scoped_cooldowns.clear();
 
     // Round-6 P1: Unterminated 429 SSE event at EOF must NOT cool the account and must record 502/stream_error.
-    let unterm_429 = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "unterminated-429-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let unterm_429 = sse("unterminated-429-sse", "stream_error", 502).await;
     assert!(unterm_429.contains("\"code\":502"));
     {
-        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "stream_error");
-        assert_eq!(last.status_code, Some(502));
         assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty(), "uncommitted 429 SSE must not cool account");
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
     }
 
     // Round-7 P2: Multi-line SSE event whose first line is a 429 object but joined payload is invalid JSON
     // must NOT cool/failover and must record 502/stream_error.
-    let multi_bad = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "multiline-invalid-429-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let multi_bad = sse("multiline-invalid-429-sse", "stream_error", 502).await;
     assert!(multi_bad.contains("\"code\":502"));
     {
-        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "stream_error");
-        assert_eq!(last.status_code, Some(502));
         assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty(), "invalid joined SSE payload must not cool account");
         assert_eq!(state.pool.accounts[&acc_id].success, success_before);
     }
 
     // Round-7 P2: Nested response.error with numeric RPC code 8 and no status string preserves 240s RetryInfo reset delay.
-    let rpc8 = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "nested-rpc8-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let rpc8 = sse("nested-rpc8-sse", "rate_limited", 429).await;
     assert!(rpc8.contains("\"code\":429"));
     {
-        let spool = proxy.activity.lock().await;
         let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "rate_limited");
-        assert_eq!(last.status_code, Some(429));
         let cd = state.pool.accounts[&acc_id].scoped_cooldowns.get("gemini").expect("expected RPC code 8 cooldown");
         assert!(cd.until > Utc::now() + TimeDelta::seconds(180), "RPC code 8 without status must preserve 240s RetryInfo delay");
     }
@@ -4979,50 +4827,14 @@ async fn scoped_google_worker_round2_hardening_regressions() {
     }
 
     // Round-9 P2: `data: null` (invalid envelope) followed by 429 stops at the first event with 502 and zero cooldown.
-    let null_then_429 = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "null-then-429-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let null_then_429 = sse("null-then-429-sse", "stream_error", 502).await;
     assert!(null_then_429.contains("\"code\":502"));
-    {
-        let spool = proxy.activity.lock().await;
-        let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "stream_error");
-        assert_eq!(last.status_code, Some(502));
-        assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty());
-    }
+    assert!(proxy.state.read().await.pool.accounts[&acc_id].scoped_cooldowns.is_empty());
 
     // Round-8 P2: Prelude stops on first malformed SSE event without scanning past to a later 429.
-    let inv_then_429 = http
-        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
-        .json(&json!({
-            "model": "gemini-4-neon-high",
-            "request": {"contents": [{"role": "user", "parts": [{"text": "invalid-then-429-sse"}]}]}
-        }))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let inv_then_429 = sse("invalid-then-429-sse", "stream_error", 502).await;
     assert!(inv_then_429.contains("\"code\":502"));
-    {
-        let spool = proxy.activity.lock().await;
-        let state = proxy.state.read().await;
-        let last = spool.back().unwrap();
-        assert_eq!(last.outcome, "stream_error");
-        assert_eq!(last.status_code, Some(502));
-        assert!(state.pool.accounts[&acc_id].scoped_cooldowns.is_empty());
-    }
+    assert!(proxy.state.read().await.pool.accounts[&acc_id].scoped_cooldowns.is_empty());
 
     // Round-8 P2: Non-streaming generateContent returning standalone nested response.error returns HTTP 429 (not 200) and records error.
     let json_rpc8 = http
@@ -5085,6 +4897,21 @@ async fn scoped_google_worker_round2_hardening_regressions() {
         assert_eq!(last.outcome, "http_error");
         assert_eq!(last.status_code, Some(400));
     }
+
+    // Round-4 P2: CR-terminated event is delivered immediately while upstream stream remains open.
+    let mut open_cr = http
+        .request("POST", &format!("{GOOGLE_STREAM_GENERATE_CONTENT}?alt=sse"))
+        .json(&json!({
+            "model": "gemini-4-neon-high",
+            "request": {"contents": [{"role": "user", "parts": [{"text": "open-cr-sse"}]}]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(open_cr.status(), StatusCode::OK);
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), open_cr.chunk()).await.unwrap().unwrap().unwrap();
+    assert!(std::str::from_utf8(&first_chunk).unwrap().contains("\"text\":\"live-cr\""));
+    drop(open_cr);
 
     // Round-2 P2-5: Locally synthesized pool 429 without verified witness still preserves local Retry-After.
     {
