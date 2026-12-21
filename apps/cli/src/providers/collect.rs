@@ -45,6 +45,9 @@ pub(crate) struct Options {
     proxy_url: Option<String>,
     #[arg(long, requires = "proxy_url")]
     proxy_management_key_file: Option<PathBuf>,
+    /// Publish owner-scoped Antigravity login identities to a private Hub.
+    #[arg(long, requires = "proxy_url")]
+    recovery_identities: bool,
     /// JSON render of Canix's Accounts.pkl (no credential material).
     #[arg(long)]
     accounts_file: Option<PathBuf>,
@@ -279,6 +282,20 @@ pub(super) async fn run(client: &HubClient, options: Options) -> Result<()> {
         if !batch.accounts.is_empty() {
             crate::print(client.ingest_provider_observations(provider, &batch).await?);
         }
+    }
+    if options.recovery_identities && !proxy.unavailable {
+        use contracts::recovery::{IdentityInventory, NativeIdentity, valid_email};
+        let accounts = proxy
+            .credentials
+            .iter()
+            .filter_map(|row| {
+                let id = collector.proxy_id("antigravity", row)?;
+                let email = str_field(&row["email"]).filter(|s| valid_email(s))?;
+                Some(NativeIdentity { id, email: email.to_owned() })
+            })
+            .collect();
+        let inventory = IdentityInventory { host: collector.host.clone(), unix_user: collector.user.clone(), accounts };
+        let _: usize = client.post("/providers/antigravity/recovery/identities", &inventory).await?;
     }
     if options.claim_ops && !supported.is_empty() {
         let input = ClaimOperationsIn {

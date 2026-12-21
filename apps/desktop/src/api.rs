@@ -29,10 +29,13 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 /// Cap eager asset-byte fetches per detail load; the rest load on next refresh.
 const MAX_ASSET_FETCH: usize = 8;
 
+pub fn hub_url() -> String {
+    std::env::var("HUB_URL").unwrap_or_else(|_| "http://127.0.0.1:8470".into())
+}
+
 pub fn make_client() -> HubClient {
-    let base = std::env::var("HUB_URL").unwrap_or_else(|_| "http://127.0.0.1:8470".into());
     let token = std::env::var("HUB_TOKEN").unwrap_or_default();
-    HubClient::new(base, token)
+    HubClient::new(hub_url(), token)
 }
 
 pub async fn timed<T>(future: impl Future<Output = Result<T, ClientError>>) -> Result<T, UiError> {

@@ -1,7 +1,6 @@
 //! Notifications: what the hub's producers and agents raised. The feed is the
-//! server-held long poll from `api::watch_notifications`, so this view never
-//! polls on its own; `Acknowledge`, `Snooze` and `Mark renewed` are the only
-//! writes, and their effect arrives through that same feed.
+//! server-held long poll from `api::watch_notifications`. Workstation recovery
+//! has a separate member-scoped queue; acknowledging the feed cannot start it.
 
 use std::collections::HashMap;
 
@@ -125,6 +124,7 @@ pub fn NotificationsView() -> Element {
                     Chip { label: format!("{} total", list.len()), tone: None }
                 }
             }
+            super::recovery::PersonalCard {}
             div { class: "toolbar", role: "group", aria_label: "Notification filter",
                 button {
                     class: "filter-chip",

@@ -12,6 +12,7 @@ pub mod notifications;
 pub mod paperclip;
 pub mod projects;
 pub mod providers;
+mod recovery;
 pub mod relationships;
 pub mod studio;
 pub mod today;

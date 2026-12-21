@@ -6,6 +6,7 @@ pub mod activity;
 mod capacity;
 pub mod capture;
 pub mod pricing;
+pub mod recovery;
 mod weekly_forecast;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -3607,6 +3608,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
         }
     }
 
+    recovery::on_quota_ingest(&mut tx, provider_id).await?;
     tx.commit().await?;
 
     // Sync independently so an unavailable source cannot block the other.

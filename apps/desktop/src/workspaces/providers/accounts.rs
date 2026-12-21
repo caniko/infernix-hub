@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+use crate::workspaces::recovery;
 use chrono::TimeDelta;
 
 use super::{
@@ -187,6 +188,8 @@ pub(super) fn Accounts(providers: Vec<ProviderSummary>) -> Element {
     let now = Utc::now();
     let scoped_providers: Vec<&ProviderSummary> =
         providers.iter().filter(|p| selection.is_empty() || p.descriptor.id == selection).collect();
+    let recovery_visible = operator && !key_groups() && scoped_providers.iter().any(|p| p.descriptor.id == "antigravity");
+    recovery::use_inspections(recovery_visible);
     let mut rows: Vec<_> = scoped_providers.iter().copied().flat_map(|p| p.accounts.iter().map(move |a| (p, a))).collect();
     sort_account_rows_at(&mut rows, sort, now);
     let current = selected_key.cloned();
@@ -253,6 +256,9 @@ pub(super) fn Accounts(providers: Vec<ProviderSummary>) -> Element {
                 }
             }
         } else {
+            if recovery_visible {
+                recovery::QueuePanel { member: false, table: true, mask: settings.mask_emails }
+            }
             div { id: "accounts-connect", class: "stack", hidden: !connecting(),
                 if connecting() {
                     for provider in scoped_providers.iter().copied().filter(|p| can_add(p)) {
@@ -302,6 +308,9 @@ pub(super) fn Accounts(providers: Vec<ProviderSummary>) -> Element {
                                             }
                                             span { "{status}" }
                                             if let Some(reset) = reset { span { "{reset}" } }
+                                        }
+                                        if operator && p.descriptor.id == "antigravity" {
+                                            recovery::Status { id: a.id.clone() }
                                         }
                                     }
                                 }
@@ -415,6 +424,9 @@ fn AccountInspector(provider: ProviderSummary, account: ModelAccount, mask: bool
                     if let Some(error) = error.filter(|detail| Some(detail) != message) { p { "{error}" } }
                     if let Some(hint) = hint { p { "{hint}" } }
                 }
+            }
+            if panel.operator() && provider.descriptor.id == "antigravity" {
+                recovery::Inspector { id: account.id.clone(), mask }
             }
             section { class: "inspector-section stack quota-meter-group",
                 div { class: "row quota-meters-header",
@@ -1095,6 +1107,17 @@ mod tests {
 
     use super::*;
     use crate::workspaces::providers::dashboard::tests::test_panel;
+
+    #[tokio::test]
+    async fn recovery_in_accounts_launches_only_from_a_personal_click() {
+        recovery::tests::lazy(|| {
+            test_panel();
+            let mut provider = super::super::dashboard::tests::fixture();
+            provider.descriptor.id = "antigravity".into();
+            rsx! { Accounts { providers: vec![provider] } }
+        })
+        .await;
+    }
 
     #[test]
     fn accounts_show_last_percent_and_reset_advice_without_a_claim_capability() {
