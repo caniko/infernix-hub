@@ -60,17 +60,23 @@ pub(super) async fn queue(State(s): State<AppState>, Caller(a): Caller) -> R<Rec
     recovery::queue(&s.hub, &a).await.map(Json).map_err(err(&a))
 }
 
-pub(super) async fn start(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>, body: Body<Start>) -> R<Decision> {
+type TaskPath = Result<Path<Uuid>, axum::extract::rejection::PathRejection>;
+
+fn task_id(path: TaskPath) -> Result<Uuid, ApiErr> {
+    path.map(|Path(id)| id).map_err(|_| ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_task", "invalid recovery task", None))
+}
+
+pub(super) async fn start(State(s): State<AppState>, Caller(a): Caller, path: TaskPath, body: Body<Start>) -> R<Decision> {
     payload(body)?;
-    recovery::decide(&s.hub, &a, id, Command::Start).await.map(Json).map_err(err(&a))
+    recovery::decide(&s.hub, &a, task_id(path)?, Command::Start).await.map(Json).map_err(err(&a))
 }
 
-pub(super) async fn complete(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>, body: Body<Completion>) -> R<Decision> {
-    recovery::decide(&s.hub, &a, id, Command::Complete(payload(body)?)).await.map(Json).map_err(err(&a))
+pub(super) async fn complete(State(s): State<AppState>, Caller(a): Caller, path: TaskPath, body: Body<Completion>) -> R<Decision> {
+    recovery::decide(&s.hub, &a, task_id(path)?, Command::Complete(payload(body)?)).await.map(Json).map_err(err(&a))
 }
 
-pub(super) async fn action(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<Uuid>, body: Body<Action>) -> R<Decision> {
-    recovery::decide(&s.hub, &a, id, Command::Action(payload(body)?)).await.map(Json).map_err(err(&a))
+pub(super) async fn action(State(s): State<AppState>, Caller(a): Caller, path: TaskPath, body: Body<Action>) -> R<Decision> {
+    recovery::decide(&s.hub, &a, task_id(path)?, Command::Action(payload(body)?)).await.map(Json).map_err(err(&a))
 }
 
 pub(super) async fn events(

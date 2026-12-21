@@ -27,10 +27,7 @@ pub struct Toast {
 fn intervention(t: &RecoveryTask) -> bool {
     match t.recovery_state {
         ActionRequired => true,
-        Failed => {
-            matches!(t.failure_code, Some(FailureCode::AccountMismatch | FailureCode::AccountSuspended))
-                || t.actions.iter().any(|a| a == "retry" || a == "accept_actual_account")
-        }
+        Failed => t.actions.iter().any(|a| matches!(a.as_str(), "retry" | "accept_actual_account" | "override_account")),
         _ => false,
     }
 }

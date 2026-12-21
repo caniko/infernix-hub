@@ -27,7 +27,7 @@ pub(super) struct Sample {
 pub(super) struct Account {
     pub id: String,
     pub login: String,
-    owner: Option<String>,
+    pub owner: Option<String>,
     enabled: bool,
     ambiguous: bool,
     active: bool,
@@ -92,6 +92,9 @@ impl Account {
     }
 
     pub fn next_reset(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.quota(now) == QuotaState::Exhausted {
+            return self.exhausted_resets(now).min();
+        }
         self.windows.iter().flatten().filter_map(|s| s.measured.reset_time).filter(|at| *at > now).min()
     }
 
@@ -224,11 +227,6 @@ impl Pool {
             }
         }
         for s in &stations {
-            if s.auth_state == AuthState::Ambiguous
-                && let Some(a) = s.last_known_account.as_ref().and_then(|id| accounts.get_mut(id))
-            {
-                a.ambiguous = true;
-            }
             for (id, windows) in &s.quota {
                 let Some(a) = accounts.get_mut(id) else { continue };
                 for (i, key) in [policy.short, policy.weekly].into_iter().enumerate() {
@@ -246,6 +244,7 @@ impl Pool {
     pub fn resolve(&self, user: &str, account: Option<&str>, email: Option<&str>) -> DResult<Option<&Account>> {
         let Some(key) = account.or(email) else { return Ok(None) };
         if email.is_some_and(|e| !valid_email(e))
+            || account.is_some_and(|id| !valid_native_name(id) && !valid_email(id))
             || account.zip(email).is_some_and(|(id, e)| {
                 !id.eq_ignore_ascii_case(e) && !e.split_once('@').is_some_and(|(local, _)| id.eq_ignore_ascii_case(local))
             })
@@ -287,14 +286,14 @@ impl Pool {
             .filter_map(|a| {
                 let weekly = a.windows[1]?.measured;
                 let multiplier = a.tier_multiplier.filter(|m| m.is_finite() && *m > 0.0).unwrap_or(1.0);
-                Some((weekly.reset_time?, weekly.remaining_fraction * multiplier, weekly.remaining_fraction, &a.id))
+                Some((weekly.reset_time?, weekly.remaining_fraction * multiplier, &a.id))
             })
-            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| b.2.total_cmp(&a.2)).then_with(|| a.3.cmp(b.3)))
-            .map(|(_, _, _, id)| id.clone())
+            .min_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.2.cmp(b.2)))
+            .map(|(_, _, id)| id.clone())
     }
 
-    pub fn earliest_reset(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.accounts.values().filter(|a| a.usable()).flat_map(|a| a.exhausted_resets(now)).min()
+    pub fn earliest_reset(&self, user: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.accounts.values().filter(|a| a.usable() && a.owned_by(user)).flat_map(|a| a.exhausted_resets(now)).min()
     }
 }
 

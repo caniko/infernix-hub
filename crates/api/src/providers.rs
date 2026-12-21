@@ -78,12 +78,14 @@ async fn get_provider(State(s): State<AppState>, Caller(a): Caller, Path(id): Pa
     domain::providers::get_provider(&s.hub, &a, &id).await.map(Json).map_err(err(&a))
 }
 
-async fn list_accounts(
-    State(s): State<AppState>,
-    Caller(a): Caller,
-    Path(id): Path<String>,
-) -> R<Vec<contracts::recovery::InspectedAccount>> {
-    domain::providers::recovery::accounts(&s.hub, &a, &id).await.map(Json).map_err(err(&a))
+async fn list_accounts(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<String>) -> Result<axum::response::Response, ApiErr> {
+    use axum::response::IntoResponse;
+    use domain::providers::recovery;
+
+    if a.principal.role == contracts::Role::Member && id == "antigravity" {
+        return Ok(Json(recovery::personal_accounts(&s.hub, &a, &id).await.map_err(err(&a))?).into_response());
+    }
+    Ok(Json(recovery::accounts(&s.hub, &a, &id).await.map_err(err(&a))?).into_response())
 }
 
 async fn quota_report(

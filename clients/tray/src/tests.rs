@@ -118,6 +118,9 @@ async fn quiet_transitions_and_decision_failures() {
     for code in ["account_mismatch", "account_suspended"] {
         let mut failed = task(0, "failed");
         failed["failure_code"] = json!(code);
+        mock.show(&mut state, vec![failed.clone()]).await;
+        assert!(!state.badge.urgent);
+        failed["actions"] = json!(["retry"]);
         mock.show(&mut state, vec![failed]).await;
         assert!(state.badge.urgent);
         mock.show(&mut state, vec![task(0, "verifying")]).await;

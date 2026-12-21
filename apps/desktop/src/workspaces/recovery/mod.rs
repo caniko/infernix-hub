@@ -66,10 +66,10 @@ impl Progress {
 fn focused(tasks: &[RecoveryTask]) -> Option<&RecoveryTask> {
     tasks.iter().min_by_key(|i| match i.recovery_state {
         AwaitingApproval => 0,
-        Verifying => 1,
-        ActionRequired => 2,
-        Failed => 3,
-        Queued => 4,
+        ActionRequired => 1,
+        Failed if !i.actions.is_empty() => 2,
+        Verifying => 3,
+        Failed | Queued => 4,
         Waiting => 5,
         _ => 6,
     })

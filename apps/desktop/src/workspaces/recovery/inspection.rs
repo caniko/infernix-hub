@@ -114,10 +114,8 @@ fn balances(windows: &[QuotaWindow]) -> impl Iterator<Item = (&'static str, Opti
     })
 }
 
-fn columns(view: &SignInRecovery, windows: &[QuotaWindow]) -> Element {
-    let zero = balances(windows).any(|(_, left, reset)| left == Some(0.) && reset.is_none_or(|at| at > Utc::now()));
+fn columns(view: &SignInRecovery) -> Element {
     let quota = match view.quota_state {
-        _ if zero => "Exhausted",
         QuotaState::Available => "Available",
         QuotaState::Exhausted => "Exhausted",
         QuotaState::Stale => "Stale",
@@ -148,7 +146,7 @@ pub(in crate::workspaces) fn Status(id: String) -> Element {
     let Some(row) = inventory.accounts.get(&id) else { return rsx! {} };
     rsx! {
         if let Some(view) = &row.sign_in_recovery {
-            {columns(view, &row.windows)}
+            {columns(view)}
             if let Some(t) = view.current() { span { class: "form-help", "{t.unix_user}@{t.host}" } }
         }
     }
@@ -173,7 +171,7 @@ pub(in crate::workspaces) fn Inspector(id: String, mask: bool) -> Element {
     rsx! {
         section { class: "inspector-section stack", style: "overflow-wrap:anywhere", aria_label: "Sign-in & recovery",
             h3 { "Sign-in & recovery" }
-            {columns(view, &row.windows)}
+            {columns(view)}
             if view.auth_state == AuthState::Suspended {
                 p { "Excluded — Google or Antigravity has restricted this account. Resolve the restriction before retrying." }
             }
@@ -218,7 +216,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn zero_in_either_window_does_not_sign_out_a_verified_account() {
+    fn older_proxy_zero_cannot_override_reconciled_recovery_state() {
         for key in ["gemini-5h", "gemini-weekly"] {
             let mut dom = VirtualDom::new_with_props(
                 |key: &'static str| {
@@ -244,7 +242,7 @@ mod tests {
             );
             let output = format!("{:?}", dom.rebuild_to_vec());
             for phrase in [
-                "Quota: Exhausted",
+                "Quota: Available",
                 "Auth: Signed in",
                 "Recovery: Queued",
                 "#2",

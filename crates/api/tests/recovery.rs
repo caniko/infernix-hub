@@ -138,6 +138,7 @@ fn path(t: &RecoveryTask, op: &str) -> String {
 }
 fn report(t: &RecoveryTask, outcome: &str, actual: &str) -> Value {
     json!({"lease_id":t.lease_id.unwrap_or_default(),"host":t.host,"unix_user":t.unix_user,"outcome":outcome,"expected_account":t.expected_account,
+        "matched_expected": t.expected_account.as_deref() == Some(actual),
         "signed_in_account":actual,"keyring_state":"unlocked","neon_quota":quota(0.7,0.5)})
 }
 fn quota(short: f64, weekly: f64) -> Value {
@@ -196,7 +197,7 @@ async fn concurrent_exhaustions_serialize_approval_across_restart_and_handoff() 
 }
 
 #[tokio::test]
-async fn ranking_uses_reset_then_capacity_then_fraction_then_id_and_protects_coverage() {
+async fn ranking_uses_reset_then_effective_capacity_then_id_and_protects_coverage() {
     let Some(h) = Test::new().await else { return };
     h.sql("update model_quota_latest set resets_at=now()+interval '10 minutes' where account_id in ('d','e','f','g','h','i','j','k') and window_key='gemini-weekly';
         update model_quota_latest set remaining_percent=90 where account_id='e';
@@ -238,6 +239,24 @@ async fn ranking_uses_reset_then_capacity_then_fraction_then_id_and_protects_cov
     assert_eq!(inspection["active_workstations"][0]["host"], "one");
     assert!(inspection["history"].as_array().unwrap().iter().any(|e| e["event_type"] == "account_overridden"));
     assert!(inspection["history"][0]["task"]["coverage_gaps"].as_array().unwrap().iter().any(|g| g["unix_user"] == "bob"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn equal_effective_capacity_breaks_ties_by_id_and_snooze_uses_the_empty_window() {
+    let Some(h) = Test::new().await else { return };
+    h.sql(
+        "update model_accounts set tier_multiplier=2 where id='d';
+        update model_quota_latest set remaining_percent=100 where account_id='e'",
+    )
+    .await;
+    let mut p = presence("one", "a");
+    p["neon_quota"] = quota(0.5, 0.);
+    let reset = p["neon_quota"]["gemini_weekly"]["reset_time"].clone();
+    h.observe(p).await;
+    let task = h.next().await;
+    assert_eq!(task.recommended_account_id.as_deref(), Some("d"));
+    assert_eq!(json!(task.quota_reset_at), reset);
     h.finish().await;
 }
 
@@ -480,6 +499,34 @@ async fn unauthenticated_probe_uses_last_binding_and_different_owners_can_approv
 }
 
 #[tokio::test]
+async fn completion_needs_current_native_proof_and_mismatch_consent_cannot_outlive_it() {
+    let Some(h) = Test::new().await else { return };
+    h.observe(presence("one", "a")).await;
+    for field in ["matched_expected", "keyring_state", "neon_quota"] {
+        let t = h.start(&h.next().await).await;
+        let mut incomplete = report(&t, "verified", "d");
+        incomplete.as_object_mut().unwrap().remove(field);
+        let failed = h.call(&t, "complete", incomplete).await.task;
+        assert_eq!(failed.failure_code, Some(FailureCode::VerificationFailed));
+        h.action(&failed, json!({"action":"retry"})).await;
+    }
+    let t = h.start(&h.next().await).await;
+    h.sql("update model_accounts set email='different@example.test' where id='e'").await;
+    let mut alias = report(&t, "account_mismatch", "e");
+    alias["signed_in_email"] = json!("e@stranger.example");
+    assert!(!h.call(&t, "complete", alias).await.task.actual_account_conflict_free);
+    let accept = json!({"action":"accept_actual_account"});
+    assert_eq!(h.post("alice", &path(&t, "action"), accept.clone()).await.status(), 409);
+    let t = h.start(&h.action(&t, json!({"action":"retry"})).await.task).await;
+    assert!(h.complete(&t, "account_mismatch", "g").await.task.actual_account_conflict_free);
+    let mut expired = presence("one", "g");
+    expired["auth_state"] = json!("expired");
+    h.observe(expired).await;
+    assert_eq!(h.post("alice", &path(&t, "action"), accept).await.status(), 409);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn mismatch_needs_eligible_verified_identity_and_explicit_consent() {
     let Some(h) = Test::new().await else { return };
     h.observe(presence("one", "a")).await;
@@ -558,6 +605,28 @@ async fn verifying_recovers_when_both_windows_are_measured_again() {
 }
 
 #[tokio::test]
+async fn reauth_requires_confirmed_capacity_and_ambiguous_probes_can_recover() {
+    let Some(h) = Test::new().await else { return };
+    h.sql(
+        "update model_quota_latest set stale=true where account_id='d';
+        delete from model_quota_latest where account_id='e'",
+    )
+    .await;
+    for (host, id) in [("one", "d"), ("two", "e")] {
+        let mut p = presence(host, id);
+        p["auth_state"] = json!("expired");
+        h.observe(p).await;
+    }
+    let mut p = presence("three", "f");
+    p["auth_state"] = json!("ambiguous");
+    h.observe(p).await;
+    assert!(h.queue().await.tasks.is_empty());
+    h.observe(presence("three", "f")).await;
+    assert_eq!(h.inspector("f").await["auth_state"], "authenticated");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn credential_failure_is_not_inferred_from_empty_quota_or_ambiguous_probes() {
     let Some(h) = Test::new().await else { return };
     for (host, id, state) in
@@ -602,6 +671,9 @@ async fn scoped_grants_personal_stream_and_operator_boundaries_reject_secret_fie
         assert_eq!(h.post(user, PRESENCE, presence("one", "a")).await.status(), 403);
     }
     assert_eq!(h.post("collector", PRESENCE, presence("elsewhere", "a")).await.status(), 403);
+    let rejected = h.post("alice", "me/recovery/tasks/code=private/start", json!({})).await;
+    assert_eq!(rejected.status(), 400);
+    assert!(!rejected.text().await.unwrap().contains("private"));
     assert_eq!(h.get("alice", "me/recovery/queue?code=not-a-callback").await.status(), 400);
     for account in ["https://example.test/authorize?code=x", "ya29.private", "1//private", "bearer"] {
         let mut p = presence("one", account);
@@ -633,8 +705,17 @@ async fn scoped_grants_personal_stream_and_operator_boundaries_reject_secret_fie
         bad["oauth_code"] = json!("secret");
         assert_eq!(h.post("alice", &path(&t, op), bad).await.status(), 422);
     }
-    for user in ["tray", "alice", "collector"] {
+    let rows = h.get("alice", ACCOUNTS).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+    assert_eq!(
+        rows,
+        json!([{"id":"a", "provider_id":"antigravity", "sign_in_recovery":{
+            "auth_state":"authenticated", "quota_state":"exhausted", "recovery_state":"action_required"
+        }}])
+    );
+    for user in ["tray", "collector"] {
         assert_eq!(h.get(user, ACCOUNTS).await.status(), 403);
+    }
+    for user in ["tray", "alice", "collector"] {
         assert_eq!(h.post(user, CLEAR, json!({"account_id":"a"})).await.status(), 403);
     }
     assert_eq!(h.get("agent", QUEUE).await.status(), 403);

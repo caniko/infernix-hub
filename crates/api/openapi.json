@@ -919,6 +919,14 @@
           "resume_after":{"type":"string","format":"date-time"},"account_id":{"type":"string"},"lease_id":{"type":"string","format":"uuid"}
         }
       },
+      "PersonalAccount": {
+        "type":"object","additionalProperties":false,"required":["id","provider_id","sign_in_recovery"],
+        "properties":{
+          "id":{"type":"string"},"provider_id":{"const":"antigravity"},
+          "sign_in_recovery":{"type":"object","additionalProperties":false,"required":["auth_state","quota_state","recovery_state"],
+            "properties":{"auth_state":{"type":"string"},"quota_state":{"type":"string"},"recovery_state":{"type":"string"}}}
+        }
+      },
       "InspectedAccount": {
         "allOf":[{"$ref":"#/components/schemas/ModelAccount"},{"type":"object","properties":{
           "sign_in_recovery":{"type":"object","description":"Operator only, on recovery-enabled providers.","required":["auth_state","quota_state","recovery_state","active_workstations","offline_held_workstations","last_verified_at","suggested_replacement","queue_position","history"]}
@@ -2278,7 +2286,7 @@
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
         ],
         "responses": {
-          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/InspectedAccount"}}}}},
+          "200": {"description": "Members see only personal Antigravity account states. Operator inventory includes recovery history.", "content": {"application/json": {"schema": {"type": "array", "items": {"oneOf": [{"$ref": "#/components/schemas/InspectedAccount"}, {"$ref": "#/components/schemas/PersonalAccount"}]}}}}},
           "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
         },
         "security": [{"bearer": []}]

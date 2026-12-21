@@ -45,7 +45,7 @@ fn wait(t: &mut RecoveryTask, reason: WaitReason, until: Option<DateTime<Utc>>) 
 fn trigger(auth: AuthState, quota: QuotaState) -> Option<Trigger> {
     match (auth, quota) {
         (AuthState::Authenticated, QuotaState::Exhausted) => Some(Trigger::QuotaExhaustedSwitch),
-        (AuthState::Unauthenticated | AuthState::Expired, q) if q != QuotaState::Exhausted => Some(Trigger::CredentialReauth),
+        (AuthState::Unauthenticated | AuthState::Expired, QuotaState::Available) => Some(Trigger::CredentialReauth),
         _ => None,
     }
 }
@@ -88,6 +88,9 @@ fn new_task(provider: &str, station: &Station, current: &str, cause: Trigger, no
 
 fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>) {
     t.coverage_gaps = pool.stations.iter().filter_map(|s| s.gap(now)).collect();
+    if t.failure_code == Some(FailureCode::AccountSuspended) {
+        return;
+    }
     let Some(current) = s.last_known_account.as_ref().and_then(|id| pool.accounts.get(id)) else {
         fail(t, FailureCode::VerificationFailed);
         return;
@@ -100,23 +103,16 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
         fail(t, FailureCode::AccountSuspended);
         return;
     }
-    if t.failure_code == Some(FailureCode::AccountSuspended) {
-        return;
-    }
     // A reporter can race the native verifier. Only the leased receipt can
     // distinguish an approved replacement from the wrong Google identity.
-    if t.recovery_state == AwaitingApproval && current.id != t.current_account_id && t.lease_expires_at.is_some_and(|at| at > now) {
-        return;
-    }
-    // A verified login awaiting fresh quota is distinct from a stale probe
-    // awaiting independent evidence that the original problem went away.
-    if t.recovery_state == Verifying && t.expected_account.is_some() {
-        if t.auth_state == AuthState::Authenticated && t.quota_state == QuotaState::Available {
-            close(t, "authenticated");
-        } else if t.resume_after.is_some_and(|at| at <= now) || t.quota_state == QuotaState::Exhausted {
-            fail(t, FailureCode::VerificationFailed);
+    if t.recovery_state == AwaitingApproval && current.id != t.current_account_id {
+        if t.recommended_account_id.as_ref() != Some(&current.id) {
+            t.actual_signed_in_account = Some(current.id.clone());
+            t.actual_quota_valid_until = None;
         }
-        return;
+        if t.lease_expires_at.is_some_and(|at| at > now) {
+            return;
+        }
     }
     let wrong_login = t.actual_signed_in_account.as_ref() == Some(&current.id) && current.id != t.current_account_id;
     if t.auth_state == AuthState::Authenticated && t.quota_state == QuotaState::Available && !wrong_login {
@@ -148,7 +144,10 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
         // A later presence packet for the mismatched identity cannot accept
         // it on the user's behalf, including after an explicit retry.
         if t.trigger == Trigger::CredentialReauth {
-            let Some(original) = pool.accounts.get(&t.current_account_id).filter(|a| a.usable() && a.quota(now) != QuotaState::Exhausted)
+            let Some(original) = pool
+                .accounts
+                .get(&t.current_account_id)
+                .filter(|a| a.usable() && a.owned_by(&t.unix_user) && a.quota(now) == QuotaState::Available)
             else {
                 fail(t, FailureCode::VerificationFailed);
                 return;
@@ -174,8 +173,8 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
             fail(t, FailureCode::VerificationFailed);
         }
         return;
-    } else if t.trigger == Trigger::CredentialReauth {
-        wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(now));
+    } else {
+        wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(&t.unix_user, now));
         return;
     }
     if t.recovery_state == Verifying {
@@ -222,7 +221,7 @@ pub(super) fn reconcile(tasks: &mut Vec<RecoveryTask>, provider: &str, pool: &Po
     }) {
         if t.recommended_account_id.is_none() {
             let Some(id) = pool.recommend(t, now, |id| !held.contains(id)) else {
-                wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(now));
+                wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(&t.unix_user, now));
                 continue;
             };
             held.insert(id.clone());

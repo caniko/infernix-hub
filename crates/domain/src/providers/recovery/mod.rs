@@ -134,7 +134,12 @@ pub async fn identities(hub: &Hub, actor: &Actor, provider: &str, input: Identit
     policy(provider)?;
     let mut ids = std::collections::BTreeSet::new();
     for row in &input.accounts {
-        if !valid_email(&row.email) || row.id.is_empty() || row.id.len() > 512 || row.id.contains('/') || !ids.insert(&row.id) {
+        if !valid_email(&row.email)
+            || row.id.is_empty()
+            || row.id.len() > 512
+            || !row.id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-:@".contains(&c))
+            || !ids.insert(&row.id)
+        {
             return Err(invalid("invalid_identity", "invalid native identity inventory"));
         }
     }
@@ -200,7 +205,22 @@ pub async fn ingest_presence(hub: &Hub, actor: &Actor, provider: &str, p: Presen
         {
             store::restriction(&mut tx, provider, &a.id, &actor.name(), true).await?;
         }
-        Fleet::load(&mut tx, now).await?.save(&mut tx, &actor.name(), None).await?;
+        let mut fleet = Fleet::load(&mut tx, now).await?;
+        // A later probe can invalidate a mismatch receipt, never mint one.
+        for task in &mut fleet.tasks {
+            if task.provider_id == provider
+                && task.host == p.host
+                && task.unix_user == p.unix_user
+                && (p.auth_state != AuthState::Authenticated
+                    || p.keyring_state != Keyring::Unlocked
+                    || !p.reachable.unwrap_or(true)
+                    || !p.agy_installed
+                    || task.actual_signed_in_account.as_ref() != account.map(|a| &a.id))
+            {
+                task.actual_quota_valid_until = None;
+            }
+        }
+        fleet.save(&mut tx, &actor.name(), None).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -336,6 +356,9 @@ async fn bind_account(db: &mut PgConnection, task: &RecoveryTask, id: &str, now:
 }
 
 fn verified_until(q: NeonQuota, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if q.state != QuotaReportState::Available {
+        return None;
+    }
     let mut until = now + Duration::hours(1);
     for measurement in [q.gemini_5h, q.gemini_weekly] {
         let m = measurement?;
@@ -393,23 +416,21 @@ async fn complete(
             engine::verifying(t);
             store::event(db, t, actor, "verifying").await?;
             let target = t.recommended_account_id.as_ref().unwrap_or(&t.current_account_id);
+            let proof = r.neon_quota.and_then(|q| verified_until(q, now)).filter(|_| r.keyring_state == Some(Keyring::Unlocked));
             let Some(a) = actual.filter(|a| &a.id == target) else {
                 let Some(identity) = actual.map(|a| a.id.clone()).or(r.signed_in_account).or(r.signed_in_email) else {
                     fail(t, FailureCode::VerificationFailed);
                     return Ok("verification_failed");
                 };
                 t.actual_signed_in_account = Some(identity);
-                // Negative native evidence must override an older positive
-                // proxy sample without mutating anyone else's reservation.
-                t.actual_quota_valid_until = r.neon_quota.map(|q| verified_until(q, now).unwrap_or(now));
+                // A native name is not an inventory ID. Only a resolved
+                // identity and explicit negative match can support consent.
+                t.actual_quota_valid_until =
+                    proof.filter(|_| actual.is_some() && r.outcome == LoginOutcome::AccountMismatch && r.matched_expected == Some(false));
                 fail(t, FailureCode::AccountMismatch);
                 return Ok("account_mismatch");
             };
-            if r.outcome != LoginOutcome::Verified
-                || r.matched_expected == Some(false)
-                || r.keyring_state.is_some_and(|k| k != Keyring::Unlocked)
-                || r.neon_quota.is_some_and(|q| verified_until(q, now).is_none())
-            {
+            if r.outcome != LoginOutcome::Verified || r.matched_expected != Some(true) || proof.is_none() {
                 fail(t, FailureCode::VerificationFailed);
                 return Ok("verification_failed");
             }
@@ -417,13 +438,8 @@ async fn complete(
             t.actual_signed_in_account = None;
             t.actual_quota_valid_until = None;
             t.auth_state = AuthState::Authenticated;
-            t.quota_state = if r.neon_quota.is_some() { QuotaState::Available } else { a.quota(now) };
-            if t.quota_state == QuotaState::Available {
-                close(t, "authenticated");
-            } else {
-                t.resume_after = Some(now + Duration::minutes(5));
-                t.recommended_account_id = None;
-            }
+            t.quota_state = QuotaState::Available;
+            close(t, "authenticated");
         }
     }
     Ok(r.outcome.as_str())
@@ -452,6 +468,60 @@ pub async fn clear_suspension(hub: &Hub, actor: &Actor, provider: &str, id: &str
     fleet.save(&mut tx, &actor.name(), None).await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct PersonalAccount {
+    id: String,
+    provider_id: String,
+    sign_in_recovery: PersonalStates,
+}
+
+#[derive(serde::Serialize)]
+struct PersonalStates {
+    quota_state: QuotaState,
+    auth_state: AuthState,
+    recovery_state: RecoveryState,
+}
+
+// Do not fetch or serialize operator inventory, event history or other users'
+// observations for a member. Shared accounts require a personal binding.
+pub async fn personal_accounts(hub: &Hub, actor: &Actor, provider: &str) -> DResult<Vec<PersonalAccount>> {
+    actor.require(&[Role::Member])?;
+    let user = owner(hub, actor)?;
+    let config = policy(provider)?;
+    let mut tx = hub.db.begin().await?;
+    let now = store::lock(&mut tx).await?;
+    let fleet = Fleet::load(&mut tx, now).await?;
+    fleet.save(&mut tx, "revalidation", None).await?;
+    tx.commit().await?;
+    let pool = &fleet.pools[config.id];
+    let mut rows = Vec::new();
+    for a in pool.accounts.values().filter(|a| a.owned_by(&user)) {
+        let station = pool
+            .stations
+            .iter()
+            .filter(|s| s.unix_user == user && s.last_known_account.as_ref() == Some(&a.id))
+            .max_by_key(|s| s.last_seen_at);
+        if station.is_none() && a.owner.as_deref() != Some(&user) {
+            continue;
+        }
+        let task = fleet
+            .tasks
+            .iter()
+            .find(|t| t.provider_id == provider && t.unix_user == user && t.current_account_id == a.id && t.closed_reason.is_none());
+        let sign_in_recovery = PersonalStates {
+            quota_state: a.quota(now),
+            auth_state: if a.suspended { AuthState::Suspended } else { station.map_or(AuthState::Unknown, |s| s.auth(a)) },
+            recovery_state: task.map(|t| t.recovery_state).unwrap_or(if a.suspended {
+                RecoveryState::Failed
+            } else {
+                RecoveryState::Healthy
+            }),
+        };
+        rows.push(PersonalAccount { id: a.id.clone(), provider_id: provider.into(), sign_in_recovery });
+    }
+    Ok(rows)
 }
 
 pub async fn accounts(hub: &Hub, actor: &Actor, provider: &str) -> DResult<Vec<InspectedAccount>> {
