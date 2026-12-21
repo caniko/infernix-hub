@@ -16,8 +16,22 @@ use uuid::Uuid;
 
 use crate::{ApiErr, AppState, Caller, R, err};
 
+mod recovery;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/me/recovery/queue", get(recovery::queue))
+        .route("/me/recovery/events", get(recovery::events))
+        .route("/me/recovery/tasks/{id}/action", post(recovery::action))
+        .route_layer(axum::Extension(crate::TrayEndpoint))
+        .route("/providers/{id}/accounts", get(list_accounts))
+        .route("/providers/{id}/presence", post(recovery::presence))
+        .route("/providers/{id}/recovery/clear-suspension", post(recovery::clear_suspension))
+        .route("/me/recovery/tasks/{id}/start", post(recovery::start))
+        .route("/me/recovery/tasks/{id}/complete", post(recovery::complete))
+        .route_layer(axum::extract::DefaultBodyLimit::max(8192))
+        .route("/providers/{id}/recovery/identities", post(recovery::identities).layer(axum::extract::DefaultBodyLimit::max(65536)))
+        .route_layer(axum::middleware::from_fn(recovery::no_query))
         // Providers, accounts, quota, models, key groups, routing, logs & settings
         .route("/providers", get(list_providers))
         .route("/providers/settings", get(get_settings).put(set_settings))
@@ -25,7 +39,6 @@ pub fn routes() -> Router<AppState> {
         .route("/providers/operations/{op_id}", get(get_operation))
         .route("/providers/operations/{op_id}/receipt", post(report_operation_receipt))
         .route("/providers/{id}", get(get_provider))
-        .route("/providers/{id}/accounts", get(list_accounts))
         .route("/providers/{id}/quota", get(quota_report))
         .route("/providers/{id}/models", get(list_models))
         .route("/providers/{id}/key-groups", get(list_key_groups))
@@ -65,8 +78,14 @@ async fn get_provider(State(s): State<AppState>, Caller(a): Caller, Path(id): Pa
     domain::providers::get_provider(&s.hub, &a, &id).await.map(Json).map_err(err(&a))
 }
 
-async fn list_accounts(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<String>) -> R<Vec<ModelAccount>> {
-    domain::providers::list_accounts(&s.hub, &a, &id).await.map(Json).map_err(err(&a))
+async fn list_accounts(State(s): State<AppState>, Caller(a): Caller, Path(id): Path<String>) -> Result<axum::response::Response, ApiErr> {
+    use axum::response::IntoResponse;
+    use domain::providers::recovery;
+
+    if a.principal.role == contracts::Role::Member && id == "antigravity" {
+        return Ok(Json(recovery::personal_accounts(&s.hub, &a, &id).await.map_err(err(&a))?).into_response());
+    }
+    Ok(Json(recovery::accounts(&s.hub, &a, &id).await.map_err(err(&a))?).into_response())
 }
 
 async fn quota_report(
@@ -288,6 +307,10 @@ async fn set_clickhouse(State(s): State<AppState>, Caller(a): Caller, Json(confi
 /// Background loop polling server-side `ModelProvider::collect()` implementations
 /// and enforcing capture/detail retention windows.
 pub async fn run_loop(hub: Hub) {
+    tokio::join!(poll_loop(&hub), recovery::revalidation_loop(&hub));
+}
+
+async fn poll_loop(hub: &Hub) {
     let mut poll_tick = tokio::time::interval(Duration::from_secs(60));
     let mut retention_counter = 0u32;
     let mut failures = BTreeMap::new();
@@ -298,15 +321,11 @@ pub async fn run_loop(hub: Hub) {
     loop {
         poll_tick.tick().await;
         for (id, provider) in hub.providers.iter() {
-            poll_provider(&hub, &system_actor, id, provider.as_ref(), failures.entry(id).or_default()).await;
+            poll_provider(hub, &system_actor, id, provider.as_ref(), failures.entry(id).or_default()).await;
         }
         retention_counter = retention_counter.wrapping_add(1);
         if retention_counter.is_multiple_of(15) {
-            crate::record_notification_sync(
-                &hub,
-                "provider-retention",
-                domain::providers::capture::enforce_retention(&hub).await.map(|_| 0),
-            );
+            crate::record_notification_sync(hub, "provider-retention", domain::providers::capture::enforce_retention(hub).await.map(|_| 0));
         }
     }
 }

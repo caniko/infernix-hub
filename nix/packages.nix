@@ -15,6 +15,7 @@
       ../Cargo.toml
       ../Cargo.lock
       ../apps
+      ../clients/tray
       ../crates
       ../registry
     ];
@@ -93,6 +94,7 @@ in {
 
   # ksni and zbus only; no webkit, so it stays in the native graph above.
   fleetix-hub-tray = mkBin "fleetix-hub-tray";
+  fleetix-hub-recovery-tray = mkBin "fleetix-hub-recovery-tray";
 
   # Spillway-compatible multi-account AI agent proxy (Anthropic/OpenAI/Antigravity + T3 Code /v0/management + /v8/management).
   fleetix-agent-proxy = mkBin "fleetix-agent-proxy";

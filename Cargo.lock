@@ -1799,10 +1799,30 @@ dependencies = [
  "chrono",
  "dioxus",
  "hub-contracts",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "fleetix-hub-recovery-tray"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "hub-contracts",
+ "ksni",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zbus",
 ]
 
 [[package]]
@@ -1827,6 +1847,7 @@ dependencies = [
  "chrono",
  "clap",
  "fleetix",
+ "futures-util",
  "hub-contracts",
  "hub-domain",
  "hub-integrations",

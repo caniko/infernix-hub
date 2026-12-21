@@ -97,6 +97,10 @@ impl IntoResponse for ApiErr {
 
 type R<T> = Result<Json<T>, ApiErr>;
 
+/// Only handlers explicitly marked as supporting the restricted notification client.
+#[derive(Clone)]
+struct TrayEndpoint;
+
 /// Authenticated caller extracted from `Authorization: Bearer`.
 pub struct Caller(pub Actor);
 
@@ -121,6 +125,9 @@ impl FromRequestParts<AppState> for Caller {
             .await
             .map_err(|e| ApiErr::domain(e, Some(correlation_id.clone())))?
             .ok_or_else(|| ApiErr::domain(DomainError::Forbidden("unknown token".into()), Some(correlation_id.clone())))?;
+        if principal.role == contracts::Role::RecoveryTray && parts.extensions.get::<TrayEndpoint>().is_none() {
+            return Err(ApiErr::domain(DomainError::Forbidden("recovery tray only".into()), Some(correlation_id)));
+        }
         tracing::Span::current().record("correlation_id", correlation_id.as_str());
         Ok(Caller(Actor { principal, correlation_id: Some(correlation_id) }))
     }

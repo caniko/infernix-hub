@@ -558,6 +558,7 @@ in {
         default = "5m";
         description = "How often to collect local Antigravity, Claude, and OpenCode quotas and push to Fleetix Hub.";
       };
+      recoveryIdentities = lib.mkEnableOption "publishing validated Antigravity login emails from the local proxy to the private Hub";
       tokenFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -766,6 +767,7 @@ in {
                   "collect"
                   "--claim-ops"
                 ]
+                ++ lib.optional (collectorCfg.recoveryIdentities && proxyCfg.enable) "--recovery-identities"
                 ++ lib.optionals (collectorCfg.meridianUrl != null) ["--meridian-url" (lib.escapeShellArg collectorCfg.meridianUrl)]
                 ++ lib.optionals (collectorCfg.accountsFile != null) ["--accounts-file" (lib.escapeShellArg (toString collectorCfg.accountsFile))]
                 ++ lib.optionals proxyCfg.enable [

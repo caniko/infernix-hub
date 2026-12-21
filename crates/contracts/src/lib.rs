@@ -346,13 +346,14 @@ macro_rules! wire_enum {
 
 pub mod intel;
 pub use intel::*;
+pub mod recovery;
 
 wire_enum!(
     /// Who is calling. Agents get scoped hub tools only; publisher and human
     /// approval credentials never map to `Agent`. A member is a second human:
     /// it sees and dismisses only its own notifications. A collector is a
     /// scoped host/user telemetry and operation executor.
-    Role { Operator = "operator", Agent = "agent", Procedure = "procedure", Ingest = "ingest", Member = "member", Collector = "collector" }
+    Role { Operator = "operator", Agent = "agent", Procedure = "procedure", Ingest = "ingest", Member = "member", Collector = "collector", RecoveryTray = "recovery_tray" }
 );
 
 wire_enum!(CanonState { Proposed = "proposed", Accepted = "accepted", Rejected = "rejected", Superseded = "superseded" });

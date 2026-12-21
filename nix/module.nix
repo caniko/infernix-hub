@@ -1001,7 +1001,7 @@ in {
       type = types.attrsOf (types.submodule {
         options = {
           role = mkOption {
-            type = types.enum ["operator" "agent" "procedure" "ingest" "member" "collector"];
+            type = types.enum ["operator" "agent" "procedure" "ingest" "member" "collector" "recovery_tray"];
           };
           file = mkOption {
             type = types.path;

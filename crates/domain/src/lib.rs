@@ -389,7 +389,7 @@ pub async fn migration_status(db: &PgPool) -> DResult<MigrationStatus> {
 }
 
 fn compare_migrations(applied: &[i64]) -> MigrationStatus {
-    let bundled: Vec<_> = MIGRATOR.iter().map(|m| m.version).collect();
+    let bundled: Vec<_> = MIGRATOR.iter().filter(|m| !m.migration_type.is_down_migration()).map(|m| m.version).collect();
     MigrationStatus {
         pending: bundled.iter().copied().filter(|v| !applied.contains(v)).collect(),
         ahead: applied.iter().copied().filter(|v| !bundled.contains(v)).collect(),
@@ -417,7 +417,7 @@ mod owner_tests {
 
     #[test]
     fn distinguishes_missing_and_unknown_migrations() {
-        let mut applied: Vec<_> = MIGRATOR.iter().map(|m| m.version).collect();
+        let mut applied = compare_migrations(&[]).pending;
         let missing = applied.pop().unwrap();
         applied.push(missing + 1);
         assert_eq!(compare_migrations(&applied), MigrationStatus { pending: vec![missing], ahead: vec![missing + 1] });

@@ -846,6 +846,93 @@
           "failure_count": {"type": "integer", "minimum": 0}
         }
       },
+      "RecoveryMeasurement": {
+        "type":"object", "additionalProperties":false, "required":["remaining_fraction"],
+        "properties":{"remaining_fraction":{"type":"number","minimum":0,"maximum":1},"reset_time":{"type":["string","null"],"format":"date-time"}}
+      },
+      "NeonQuota": {
+        "type":["object","null"], "additionalProperties":false, "required":["state"],
+        "properties":{
+          "state":{"enum":["available","exhausted","incomplete","unavailable"]},
+          "gemini_5h":{"anyOf":[{"$ref":"#/components/schemas/RecoveryMeasurement"},{"type":"null"}]},
+          "gemini_weekly":{"anyOf":[{"$ref":"#/components/schemas/RecoveryMeasurement"},{"type":"null"}]}
+        }
+      },
+      "ProviderPresence": {
+        "type":"object", "additionalProperties":false,
+        "required":["schema_version","provider_id","host","unix_user","observed_at","agy_installed","keyring_state","auth_state"],
+        "properties":{
+          "schema_version":{"const":1},"provider_id":{"type":"string"},"host":{"type":"string"},"unix_user":{"type":"string"},
+          "observed_at":{"type":"string","format":"date-time"},"agy_installed":{"type":"boolean"},"reachable":{"type":"boolean"},
+          "keyring_state":{"enum":["unlocked","locked","unavailable"]},
+          "auth_state":{"enum":["authenticated","unauthenticated","expired","ambiguous","suspended","unknown","probe_failed"]},
+          "signed_in_account":{"type":["string","null"]},"signed_in_email":{"type":["string","null"],"format":"email"},
+          "neon_quota":{"$ref":"#/components/schemas/NeonQuota"}
+        }
+      },
+      "RecoveryQuotaSnapshot": {
+        "type":"object","properties":{
+          "remaining_5h_percent":{"type":["number","null"]},"weekly_remaining_percent":{"type":["number","null"]},
+          "weekly_reset_at":{"type":["string","null"],"format":"date-time"}
+        }
+      },
+      "RecoveryTask": {
+        "type":"object", "required":["id","provider_id","host","unix_user","current_account_id","trigger","recovery_state","coverage_gaps"],
+        "properties":{
+          "id":{"type":"string","format":"uuid"},"host":{"type":"string"},"unix_user":{"type":"string"},"provider_id":{"type":"string"},
+          "trigger":{"enum":["quota_exhausted_switch","credential_reauth"]},"current_account_id":{"type":"string"},
+          "expected_account":{"type":["string","null"]},"recommended_account_id":{"type":["string","null"]},
+          "actual_signed_in_account":{"type":["string","null"]},"quota_state":{"enum":["available","exhausted","stale","unknown"]},
+          "actual_quota_valid_until":{"type":["string","null"],"format":"date-time"},"suspension_cleared_at":{"type":["string","null"],"format":"date-time"},
+          "queued_at":{"type":"string","format":"date-time"},"acknowledged_at":{"type":["string","null"],"format":"date-time"},
+          "auth_state":{"enum":["authenticated","unauthenticated","expired","suspended","ambiguous","unknown"]},
+          "recovery_state":{"enum":["healthy","queued","action_required","awaiting_approval","verifying","authenticated","waiting","failed"]},
+          "queue_position":{"type":["integer","null"]},"wait_reason":{"enum":["offline_host","keyring_locked","all_accounts_exhausted","snoozed",null]},
+          "failure_code":{"enum":["account_mismatch","approval_cancelled","approval_expired","account_suspended","transport_failed","verification_failed",null]},
+          "closed_reason":{"type":["string","null"]},"guidance":{"type":["string","null"]},
+          "lease_id":{"type":["string","null"],"format":"uuid"},"lease_expires_at":{"type":["string","null"],"format":"date-time"},
+          "eligible_overrides":{"type":"array","items":{"type":"string"}},"actual_account_conflict_free":{"type":"boolean"},
+          "recommended_quota":{"$ref":"#/components/schemas/RecoveryQuotaSnapshot"},
+          "verified_quota":{"$ref":"#/components/schemas/RecoveryQuotaSnapshot"},
+          "quota_reset_at":{"type":["string","null"],"format":"date-time"},
+          "resume_after":{"type":["string","null"],"format":"date-time"},"actions":{"type":"array","items":{"type":"string"}},
+          "coverage_gaps":{"type":"array","items":{"type":"object","required":["host","unix_user","last_known_account","last_seen_at","reason"]}}
+        }
+      },
+      "RecoveryDecision": {
+        "type":"object","required":["task","next_actionable_task"],
+        "properties":{"task":{"$ref":"#/components/schemas/RecoveryTask"},"next_actionable_task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}}
+      },
+      "RecoveryCompletion": {
+        "type":"object", "additionalProperties":false, "required":["lease_id","host","unix_user","expected_account","outcome"],
+        "properties":{
+          "host":{"type":"string"},"unix_user":{"type":"string"},"lease_id":{"type":"string","format":"uuid"},
+          "outcome":{"enum":["verified","account_mismatch","approval_cancelled","approval_expired","keyring_locked","host_unreachable","account_suspended","transport_failed","verification_failed"]},
+          "expected_account":{"type":"string"},"signed_in_account":{"type":["string","null"]},"signed_in_email":{"type":["string","null"],"format":"email"},
+          "matched_expected":{"type":["boolean","null"]},"keyring_state":{"enum":["unlocked","locked","unavailable"]},"neon_quota":{"$ref":"#/components/schemas/NeonQuota"}
+        }
+      },
+      "RecoveryAction": {
+        "type":"object","required":["action"],"additionalProperties":false,
+        "properties":{
+          "action":{"enum":["prioritize","skip","snooze","override_account","accept_actual_account","retry","cancel_approval","ack_notification"]},
+          "resume_after":{"type":"string","format":"date-time"},"account_id":{"type":"string"},"lease_id":{"type":"string","format":"uuid"}
+        }
+      },
+      "PersonalAccount": {
+        "type":"object","additionalProperties":false,"required":["id","provider_id","sign_in_recovery"],
+        "properties":{
+          "id":{"type":"string"},"provider_id":{"const":"antigravity"},
+          "sign_in_recovery":{"type":"object","additionalProperties":false,"required":["auth_state","quota_state","recovery_state"],
+            "properties":{"auth_state":{"type":"string"},"quota_state":{"type":"string"},"recovery_state":{"type":"string"}}}
+        }
+      },
+      "InspectedAccount": {
+        "allOf":[{"$ref":"#/components/schemas/ModelAccount"},{"type":"object","properties":{
+          "sign_in_recovery":{"type":"object","description":"Operator only, on recovery-enabled providers.","required":["auth_state","quota_state","recovery_state","active_workstations","offline_held_workstations","last_verified_at","suggested_replacement","queue_position","open_tasks","history"],
+            "properties":{"open_tasks":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryTask"}}}}
+        }}]
+      },
       "ModelAccount": {
         "type": "object",
         "required": ["id", "provider_id", "source_account_id", "display_name"],
@@ -2125,6 +2212,72 @@
         "security": [{"bearer": []}]
       }
     },
+    "/v1/providers/{id}/presence": {
+      "post": {
+        "operationId":"provider_presence","summary":"Record a sanitized observation under an explicit workstation collector grant",
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"security":[{"bearer":[]}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ProviderPresence"}}}},
+        "responses":{"204":{"description":"Recorded or superseded by newer presence"}}
+      }
+    },
+    "/v1/providers/{id}/recovery/identities": {
+      "post": {
+        "operationId":"recovery_identities","summary":"Replace private native login bindings for the owning quota collector",
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"security":[{"bearer":[]}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,
+          "required":["host","unix_user","accounts"],"properties":{"host":{"type":"string"},"unix_user":{"type":"string"},
+          "accounts":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","email"],
+          "properties":{"id":{"type":"string"},"email":{"type":"string","format":"email"}}}}}}}}},
+        "responses":{"200":{"description":"Number of matched inventory accounts","content":{"application/json":{"schema":{"type":"integer"}}}}}
+      }
+    },
+    "/v1/providers/{id}/recovery/clear-suspension": {
+      "post": {
+        "operationId":"clear_provider_suspension","summary":"Operator: clear a restriction after resolving it with the provider",
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"security":[{"bearer":[]}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["account_id"],"properties":{"account_id":{"type":"string"}}}}}},
+        "responses":{"204":{"description":"Restriction cleared"}}
+      }
+    },
+    "/v1/me/recovery/queue": {
+      "get": {
+        "operationId":"my_recovery_queue","summary":"Member: open tasks for your Unix user","security":[{"bearer":[]}],
+        "responses":{"200":{"description":"Personal queue","content":{"application/json":{"schema":{
+          "type":"object","properties":{"tasks":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryTask"}},"next_actionable_task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}}
+        }}}}}
+      }
+    },
+    "/v1/me/recovery/events": {
+      "get": {
+        "operationId":"my_recovery_events","summary":"Member: stream changes after Last-Event-ID, or live changes if omitted","security":[{"bearer":[]}],
+        "parameters":[{"name":"Last-Event-ID","in":"header","schema":{"type":"integer","minimum":0}}],
+        "responses":{"200":{"description":"Personal recovery events","content":{"text/event-stream":{"schema":{"type":"string"}}}}}
+      }
+    },
+    "/v1/me/recovery/tasks/{id}/start": {
+      "post": {
+        "operationId":"start_recovery","summary":"Lease the next task for a native browser flow","security":[{"bearer":[]}],
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false}}}},
+        "responses":{"200":{"description":"Approval lease","content":{"application/json":{"schema":{"$ref":"#/components/schemas/RecoveryDecision"}}}}}
+      }
+    },
+    "/v1/me/recovery/tasks/{id}/complete": {
+      "post": {
+        "operationId":"complete_recovery","summary":"Submit a native verification report, never a credential or OAuth callback","security":[{"bearer":[]}],
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/RecoveryCompletion"}}}},
+        "responses":{"200":{"description":"Result and handoff","content":{"application/json":{"schema":{"$ref":"#/components/schemas/RecoveryDecision"}}}}}
+      }
+    },
+    "/v1/me/recovery/tasks/{id}/action": {
+      "post": {
+        "operationId":"act_on_recovery","summary":"Change a personal task before or during approval","security":[{"bearer":[]}],
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string","format":"uuid"}}],
+        "requestBody":{"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/RecoveryAction"}}}},
+        "responses":{"200":{"description":"Result and handoff","content":{"application/json":{"schema":{"$ref":"#/components/schemas/RecoveryDecision"}}}}}
+      }
+    },
     "/v1/providers/{id}/accounts": {
       "get": {
         "operationId": "provider_accounts",
@@ -2134,7 +2287,7 @@
           {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
         ],
         "responses": {
-          "200": {"description": "Success", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ModelAccount"}}}}},
+          "200": {"description": "Members see only personal Antigravity account states. Operator inventory includes recovery history.", "content": {"application/json": {"schema": {"type": "array", "items": {"oneOf": [{"$ref": "#/components/schemas/InspectedAccount"}, {"$ref": "#/components/schemas/PersonalAccount"}]}}}}},
           "4XX": {"description": "Request rejected", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}}
         },
         "security": [{"bearer": []}]

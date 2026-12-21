@@ -93,6 +93,7 @@ pub fn TodayView() -> Element {
                     h1 { "Needs attention" }
                     p { class: "hint", "Your review, production, and follow-up queues." }
                 }
+                super::recovery::PersonalCard {}
                 if let Some(error) = today.error.clone() {
                     ErrorCard { code: error.code, message: error.message }
                 }
@@ -128,7 +129,7 @@ pub fn TodayView() -> Element {
                                 }
                             }
                             if shown.is_empty() {
-                                EmptyState { title: "Nothing needs attention".to_string(), hint: None }
+                                EmptyState { title: "No other queue items".to_string(), hint: None }
                             }
                         }
                     },

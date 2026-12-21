@@ -130,7 +130,7 @@
     });
   in {
     packages = forAllSystems (system: {
-      inherit (perSystem.${system}.packages) fleetix-hubd hubctl fleetix-hub-desktop fleetix-hub-tray fleetix-agent-proxy n8n-workflows;
+      inherit (perSystem.${system}.packages) fleetix-hubd hubctl fleetix-hub-desktop fleetix-hub-tray fleetix-hub-recovery-tray fleetix-agent-proxy n8n-workflows;
       default = perSystem.${system}.packages.fleetix-hubd;
     });
 
