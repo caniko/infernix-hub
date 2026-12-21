@@ -121,13 +121,13 @@ pub(super) struct Station {
     quota: BTreeMap<String, BTreeMap<String, Sample>>,
 }
 
-pub(super) fn samples(p: &Presence) -> DResult<BTreeMap<&'static str, Sample>> {
-    let policy = super::policy(&p.provider_id)?;
+pub(super) fn samples(provider: &str, at: DateTime<Utc>, quota: Option<NeonQuota>) -> DResult<BTreeMap<&'static str, Sample>> {
+    let policy = super::policy(provider)?;
     let mut samples = BTreeMap::new();
-    if let Some(q) = p.neon_quota {
+    if let Some(q) = quota {
         for (key, window) in [(policy.short, q.gemini_5h), (policy.weekly, q.gemini_weekly)] {
             if let Some(measured) = window {
-                samples.insert(key, Sample { measured, at: p.observed_at, stale: false });
+                samples.insert(key, Sample { measured, at, stale: false });
             }
         }
     }

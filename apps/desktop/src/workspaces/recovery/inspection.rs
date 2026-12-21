@@ -16,24 +16,6 @@ struct Account {
     sign_in_recovery: Option<SignInRecovery>,
 }
 
-trait Inspection {
-    fn current(&self) -> Option<&RecoveryTask>;
-}
-
-impl Inspection for SignInRecovery {
-    fn current(&self) -> Option<&RecoveryTask> {
-        self.history.iter().rev().filter_map(|e| e.task.as_ref()).find(|t| {
-            t.closed_reason.is_none()
-                && t.recovery_state == self.recovery_state
-                && t.queue_position == self.queue_position
-                && !self
-                    .history
-                    .iter()
-                    .any(|event| event.task.as_ref().is_some_and(|later| later.id == t.id && later.closed_reason.is_some()))
-        })
-    }
-}
-
 #[derive(Default)]
 struct Inventory {
     accounts: BTreeMap<String, Account>,
@@ -76,7 +58,8 @@ pub(in crate::workspaces) fn use_inspections(enabled: bool) {
 pub(super) fn OperatorQueue(mask: bool) -> Element {
     let data = use_context::<Data>();
     let inventory = data.read();
-    let mut tasks: Vec<_> = inventory.accounts.values().filter_map(|row| row.sign_in_recovery.as_ref()?.current()).collect();
+    let mut tasks: Vec<_> =
+        inventory.accounts.values().filter_map(|row| row.sign_in_recovery.as_ref()).flat_map(|view| &view.open_tasks).collect();
     if tasks.is_empty() {
         return rsx! {};
     }
@@ -147,7 +130,7 @@ pub(in crate::workspaces) fn Status(id: String) -> Element {
     rsx! {
         if let Some(view) = &row.sign_in_recovery {
             {columns(view)}
-            if let Some(t) = view.current() { span { class: "form-help", "{t.unix_user}@{t.host}" } }
+            for t in &view.open_tasks { span { class: "form-help", "{t.unix_user}@{t.host}" } }
         }
     }
 }
@@ -165,8 +148,8 @@ pub(in crate::workspaces) fn Inspector(id: String, mask: bool) -> Element {
         .accounts
         .values()
         .filter_map(|a| a.sign_in_recovery.as_ref())
-        .find(|other| other.suggested_replacement.as_ref() == Some(&id))
-        .and_then(Inspection::current);
+        .flat_map(|other| &other.open_tasks)
+        .find(|t| t.recommended_account_id.as_ref() == Some(&id));
     let latest = view.last_verified_at.map(fmt_dt).unwrap_or_else(|| "Not verified".into());
     rsx! {
         section { class: "inspector-section stack", style: "overflow-wrap:anywhere", aria_label: "Sign-in & recovery",
@@ -191,7 +174,7 @@ pub(in crate::workspaces) fn Inspector(id: String, mask: bool) -> Element {
             }
             if let Some(target) = &view.suggested_replacement { div { "Suggested replacement: {identity(target, mask)}" } }
             if let Some(t) = reserved { div { "Reserved for {t.unix_user}@{t.host}" } }
-            if let Some(t) = view.current() {
+            for t in &view.open_tasks {
                 div { "{t.unix_user}@{t.host} · " {task::description(t, mask, &t.recommended_quota)} }
                 {task::gaps(t, mask)}
             }
@@ -216,6 +199,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn operator_queue_includes_every_workstation_even_without_recent_history() {
+        use super::super::tests::row;
+        let mut dom = VirtualDom::new(|| {
+            use_context_provider(|| {
+                let mut second = row("two", Queued, 2);
+                second["recommended_account_id"] = json!("third");
+                let account = serde_json::from_value(json!({
+                    "id":"main", "windows":[], "sign_in_recovery":{
+                        "auth_state":"authenticated", "quota_state":"exhausted", "recovery_state":"action_required",
+                        "active_workstations":[], "offline_held_workstations":[], "history":[],
+                        "open_tasks":[row("one", ActionRequired, 1), second]
+                    }
+                }))
+                .unwrap();
+                Signal::new(Inventory { accounts: BTreeMap::from([("main".into(), account)]), failed: false })
+            });
+            rsx! { OperatorQueue { mask:false } }
+        });
+        let output = format!("{:?}", dom.rebuild_to_vec());
+        for value in ["alice@one", "alice@two", "secondary", "third"] {
+            assert!(output.contains(value), "{output}");
+        }
+    }
+
+    #[test]
     fn older_proxy_zero_cannot_override_reconciled_recovery_state() {
         for key in ["gemini-5h", "gemini-weekly"] {
             let mut dom = VirtualDom::new_with_props(
@@ -226,6 +234,7 @@ mod tests {
                         "sign_in_recovery":{
                             "auth_state":"authenticated", "quota_state":"available", "recovery_state":"queued", "queue_position":2,
                             "last_verified_at":"2026-01-02T03:04:00Z",
+                            "open_tasks":[],
                             "active_workstations":[{"unix_user":"alice","host":"one"}],
                             "offline_held_workstations":[{"unix_user":"alice","host":"two"}],
                             "suggested_replacement":"other", "history":[

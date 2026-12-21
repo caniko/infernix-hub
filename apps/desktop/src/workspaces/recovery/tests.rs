@@ -21,7 +21,7 @@ use crate::{
     workspaces::{notifications::NotificationsView, today::TodayView},
 };
 
-fn row(host: &str, state: RecoveryState, position: i32) -> Value {
+pub(super) fn row(host: &str, state: RecoveryState, position: i32) -> Value {
     json!({
         "id":Uuid::new_v4(), "provider_id":"antigravity", "unix_user":"alice", "host":host,
         "current_account_id":"main", "recommended_account_id":"secondary", "expected_account":"secondary",

@@ -305,6 +305,46 @@ async fn waiting_does_not_block_reachable_work_and_quota_ingest_releases_obsolet
 }
 
 #[tokio::test]
+async fn operator_sees_both_claims_and_fast_clock_does_not_fence_completion() {
+    let Some(h) = Test::new().await else { return };
+    let mut p = presence("one", "a");
+    p["observed_at"] = json!(Utc::now() + Duration::seconds(45));
+    h.observe(p).await;
+    h.observe(presence("two", "a")).await;
+    let rows = h.inspector("a").await;
+    let open = rows["open_tasks"].as_array().unwrap();
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0]["host"], "one");
+    assert_eq!(open[1]["host"], "two");
+    assert_ne!(open[0]["recommended_account_id"], open[1]["recommended_account_id"]);
+    let lease = h.start(&h.next().await).await;
+    let done = h.complete(&lease, "verified", "d").await;
+    assert_eq!(done.task.recovery_state, RecoveryState::Authenticated);
+    assert_eq!(h.next().await.host, "two");
+    assert_eq!(h.inspector("a").await["open_tasks"].as_array().unwrap().len(), 1);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn mismatch_refreshes_both_quota_windows_without_binding_before_consent() {
+    let Some(mut h) = Test::new().await else { return };
+    h.sql("delete from model_quota_latest where account_id='g'").await;
+    h.observe(presence("one", "a")).await;
+    let lease = h.start(&h.next().await).await;
+    let mismatch = h.complete(&lease, "account_mismatch", "g").await;
+    assert!(mismatch.task.actual_account_conflict_free);
+    h.restart().await;
+    assert_eq!(h.inspector("a").await["active_workstations"][0]["host"], "one");
+    assert_eq!(h.inspector("g").await["quota_state"], "available");
+    assert_eq!(h.inspector("g").await["active_workstations"], json!([]));
+    let done = h.action(&lease, json!({"action":"accept_actual_account"})).await;
+    assert_eq!(done.task.verified_quota.weekly_remaining_percent, Some(50.));
+    assert_eq!(done.task.verified_quota.remaining_5h_percent, Some(70.));
+    assert_eq!(h.inspector("g").await["active_workstations"][0]["host"], "one");
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn mismatches_are_explicit_and_never_steal_another_workstations_claim() {
     let Some(h) = Test::new().await else { return };
     h.observe(presence("one", "a")).await;

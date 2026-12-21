@@ -929,7 +929,8 @@
       },
       "InspectedAccount": {
         "allOf":[{"$ref":"#/components/schemas/ModelAccount"},{"type":"object","properties":{
-          "sign_in_recovery":{"type":"object","description":"Operator only, on recovery-enabled providers.","required":["auth_state","quota_state","recovery_state","active_workstations","offline_held_workstations","last_verified_at","suggested_replacement","queue_position","history"]}
+          "sign_in_recovery":{"type":"object","description":"Operator only, on recovery-enabled providers.","required":["auth_state","quota_state","recovery_state","active_workstations","offline_held_workstations","last_verified_at","suggested_replacement","queue_position","open_tasks","history"],
+            "properties":{"open_tasks":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryTask"}}}}
         }}]
       },
       "ModelAccount": {

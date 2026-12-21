@@ -283,6 +283,7 @@ pub struct SignInRecovery {
     pub last_verified_at: Option<DateTime<Utc>>,
     pub suggested_replacement: Option<String>,
     pub queue_position: Option<i32>,
+    pub open_tasks: Vec<RecoveryTask>,
     pub history: Vec<RecoveryDomainEvent>,
 }
 

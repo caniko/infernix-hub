@@ -47,7 +47,7 @@ pub(super) async fn grant(db: &mut PgConnection, actor: &Actor, provider: &str, 
 }
 
 pub(super) async fn presence(db: &mut PgConnection, p: &Presence, id: Option<&str>) -> DResult<bool> {
-    let samples = super::inventory::samples(p)?;
+    let samples = super::inventory::samples(&p.provider_id, p.observed_at, p.neon_quota)?;
     let verified = (p.auth_state == AuthState::Authenticated && id.is_some()).then_some(p.observed_at);
     let result = sqlx::query(
         "insert into provider_account_presence as old (provider_id, host, unix_user, last_seen_at, reachable, keyring_state, auth_state,
@@ -64,6 +64,24 @@ pub(super) async fn presence(db: &mut PgConnection, p: &Presence, id: Option<&st
         .bind(p.keyring_state.as_str()).bind(p.auth_state.as_str()).bind(id).bind(verified)
         .bind(Json(samples)).execute(db).await?;
     Ok(result.rows_affected() == 1)
+}
+
+// A verified alternative has fresh windows but is not the workstation's
+// accepted binding. Leave last_seen_at, identity and reservations untouched.
+pub(super) async fn mismatch_quota(db: &mut PgConnection, t: &RecoveryTask, id: &str, now: DateTime<Utc>, quota: NeonQuota) -> DResult<()> {
+    let samples = super::inventory::samples(&t.provider_id, now, Some(quota))?;
+    sqlx::query(
+        "update provider_account_presence set quota=jsonb_set(quota,array[$4],$5)
+         where provider_id=$1 and host=$2 and unix_user=$3",
+    )
+    .bind(&t.provider_id)
+    .bind(&t.host)
+    .bind(&t.unix_user)
+    .bind(id)
+    .bind(Json(samples))
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn restriction(db: &mut PgConnection, provider: &str, id: &str, actor: &str, suspended: bool) -> DResult<()> {

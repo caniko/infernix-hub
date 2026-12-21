@@ -169,7 +169,7 @@ pub async fn identities(hub: &Hub, actor: &Actor, provider: &str, input: Identit
     Ok(result.rows_affected() as usize)
 }
 
-pub async fn ingest_presence(hub: &Hub, actor: &Actor, provider: &str, p: Presence) -> DResult<()> {
+pub async fn ingest_presence(hub: &Hub, actor: &Actor, provider: &str, mut p: Presence) -> DResult<()> {
     actor.require(&[Role::Collector])?;
     let config = policy(provider)?;
     if p.provider_id != provider || p.schema_version != 1 {
@@ -182,6 +182,9 @@ pub async fn ingest_presence(hub: &Hub, actor: &Actor, provider: &str, p: Presen
     if p.observed_at > now + Duration::minutes(1) {
         return Err(invalid("invalid_presence", "future observation"));
     }
+    // A tolerated fast workstation clock must not fence a later leased
+    // receipt, which uses the Hub clock under this same writer lock.
+    p.observed_at = p.observed_at.min(now);
     let pool = Pool::load(&mut tx, config).await?;
     let identity = p.signed_in_account.as_deref().or_else(|| {
         (p.auth_state == AuthState::Suspended && p.signed_in_email.is_none())
@@ -427,6 +430,12 @@ async fn complete(
                 // identity and explicit negative match can support consent.
                 t.actual_quota_valid_until =
                     proof.filter(|_| actual.is_some() && r.outcome == LoginOutcome::AccountMismatch && r.matched_expected == Some(false));
+                if let (Some(a), Some(quota)) = (actual, r.neon_quota)
+                    && t.actual_quota_valid_until.is_some()
+                    && a.id != t.current_account_id
+                {
+                    store::mismatch_quota(db, t, &a.id, now, quota).await?;
+                }
                 fail(t, FailureCode::AccountMismatch);
                 return Ok("account_mismatch");
             };
@@ -541,8 +550,13 @@ pub async fn accounts(hub: &Hub, actor: &Actor, provider: &str) -> DResult<Vec<I
         .into_iter()
         .map(|account| {
             let sign_in_recovery = pool.accounts.get(&account.id).map(|a| {
-                let task =
-                    fleet.tasks.iter().find(|t| t.provider_id == provider && t.current_account_id == a.id && t.closed_reason.is_none());
+                let open_tasks: Vec<_> = fleet
+                    .tasks
+                    .iter()
+                    .filter(|t| t.provider_id == provider && t.current_account_id == a.id && t.closed_reason.is_none())
+                    .map(|t| fleet.project(t))
+                    .collect();
+                let task = open_tasks.first();
                 let mut active_workstations = Vec::new();
                 let mut offline_held_workstations = Vec::new();
                 let mut latest = None;
@@ -574,6 +588,7 @@ pub async fn accounts(hub: &Hub, actor: &Actor, provider: &str) -> DResult<Vec<I
                     last_verified_at,
                     suggested_replacement: task.and_then(|t| t.recommended_account_id.clone()),
                     queue_position: task.and_then(|t| t.queue_position),
+                    open_tasks,
                     history,
                 }
             });
