@@ -296,6 +296,22 @@ pub async fn decide(hub: &Hub, actor: &Actor, id: Uuid, command: Command) -> DRe
             fleet.pools.insert(config.id, Pool::load(&mut tx, config).await?);
             kind
         }
+        Command::Action(Action::ClaimLogin { lease_id }) => {
+            engine::check_lease(task, lease_id)?;
+            let claim = sqlx::query(
+                "update provider_recovery_attempts set claimed_at=$3
+                 where attempt_id=$1 and task_id=$2 and claimed_at is null and finished_at is null and lease_expires_at > $3",
+            )
+            .bind(lease_id)
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            if claim.rows_affected() != 1 {
+                return Err(conflict("approval_unavailable", "approval already claimed or expired"));
+            }
+            "login_claimed"
+        }
         Command::Action(Action::AcceptActualAccount { account_id, verified_at }) => {
             let actual = task
                 .actual_signed_in_account

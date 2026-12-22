@@ -213,6 +213,50 @@ fn presence(host: &str, account: &str) -> Value {
 }
 
 #[tokio::test]
+async fn same_local_part_on_different_domains_cannot_verify_the_requested_google_account() {
+    let Some(h) = Test::new().await else { return };
+    h.sql(
+        "update model_accounts set email='work@gmail.com' where id='d'; update model_accounts set email='work@protonmail.com' where id='e'",
+    )
+    .await;
+    h.observe(presence("one", "a")).await;
+    let t = h.start(&h.next().await).await;
+    assert_eq!(t.expected_account.as_deref(), Some("work"));
+    let mut report = report(&t, "account_mismatch", "work-proton");
+    report["verification"]["signed_in_display"] = json!("work@protonmail.com");
+    let mismatch = h.call(&t, "complete", report).await.task;
+    assert_eq!(mismatch.failure_code, Some(FailureCode::AccountMismatch));
+    assert_eq!(mismatch.actual_signed_in_account.as_deref(), Some("e"));
+    assert!(mismatch.can_accept_actual_account);
+    h.action(&mismatch, keep(&mismatch)).await;
+    assert_eq!(h.inspector("e").await["active_workstations"][0]["host"], "one");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn only_one_member_bridge_can_launch_an_attempt_even_across_restart() {
+    let Some(mut h) = Test::new().await else { return };
+    h.observe(presence("one", "a")).await;
+    let lease = h.start(&h.next().await).await;
+    let url = path(&lease, "action");
+    let claim = json!({"action":"claim_login","lease_id":lease.lease_id});
+    assert_eq!(h.post("tray", &url, claim.clone()).await.status(), 403);
+    assert_eq!(h.post("bob", &url, claim.clone()).await.status(), 404);
+    let (a, b) = tokio::join!(h.post("alice", &url, claim.clone()), h.post("alice", &url, claim.clone()));
+    let mut codes = [a.status().as_u16(), b.status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409]);
+    h.restart().await;
+    assert_eq!(h.post("alice", &url, claim.clone()).await.status(), 409);
+    h.action(&lease, json!({"action":"cancel_approval","lease_id":lease.lease_id})).await;
+    let fresh = h.start(&h.next().await).await;
+    assert_eq!(h.post("alice", &url, claim).await.status(), 409);
+    h.action(&fresh, json!({"action":"claim_login","lease_id":fresh.lease_id})).await;
+    assert_eq!(h.complete(&fresh, "verified", "d").await.task.recovery_state, RecoveryState::Authenticated);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn concurrent_exhaustions_serialize_approval_across_restart_and_handoff() {
     let Some(mut h) = Test::new().await else { return };
     h.sql(
@@ -1015,7 +1059,7 @@ async fn scoped_grants_personal_stream_and_operator_boundaries_reject_secret_fie
 async fn migration_can_be_reversed_and_reapplied() {
     let Some(h) = Test::new().await else { return };
     MIGRATOR.undo(&h.hub.db, 36).await.unwrap();
-    assert_eq!(domain::pending_migrations(&h.hub.db).await.unwrap(), [37, 38]);
+    assert_eq!(domain::pending_migrations(&h.hub.db).await.unwrap(), [37, 38, 39]);
     let down = include_str!("../../domain/migrations/0037_provider_recovery.down.sql");
     h.sql(down).await;
     MIGRATOR.run(&h.hub.db).await.unwrap();

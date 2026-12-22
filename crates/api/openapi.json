@@ -949,10 +949,12 @@
       },
       "RecoveryAction": {
         "type":"object","required":["action"],"additionalProperties":false,
-        "if":{"properties":{"action":{"const":"accept_actual_account"}}},
-        "then":{"required":["account_id","verified_at"]},
+        "allOf":[
+          {"if":{"properties":{"action":{"const":"accept_actual_account"}}},"then":{"required":["account_id","verified_at"]}},
+          {"if":{"properties":{"action":{"enum":["claim_login","cancel_approval"]}}},"then":{"required":["lease_id"]}}
+        ],
         "properties":{
-          "action":{"enum":["prioritize","skip","cancel","snooze","override_account","accept_actual_account","retry","cancel_approval","ack_notification"]},
+          "action":{"enum":["prioritize","skip","cancel","snooze","override_account","accept_actual_account","retry","claim_login","cancel_approval","ack_notification"],"description":"A member bridge must claim_login once before launching the native client. Reused, revoked or expired leases return 409."},
           "preset":{"enum":["15m","1h","tomorrow","until_reset"],"description":"For snooze, supply either a preset or a future resume_after. Tomorrow means 09:00 UTC."},
           "verified_at":{"type":"string","format":"date-time","description":"Echo the mismatch verification time together with the displayed actual account ID. Stale consent returns 409."},
           "resume_after":{"type":"string","format":"date-time"},"account_id":{"type":"string"},"lease_id":{"type":"string","format":"uuid"}

@@ -215,6 +215,9 @@ pub enum Action {
         verified_at: DateTime<Utc>,
     },
     Retry {},
+    ClaimLogin {
+        lease_id: Uuid,
+    },
     CancelApproval {
         lease_id: Uuid,
     },
