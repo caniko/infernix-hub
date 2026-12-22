@@ -124,7 +124,7 @@ pub fn NotificationsView() -> Element {
                     Chip { label: format!("{} total", list.len()), tone: None }
                 }
             }
-            super::recovery::PersonalCard {}
+            super::recovery::PersonalCard { notifications: true }
             div { class: "toolbar", role: "group", aria_label: "Notification filter",
                 button {
                     class: "filter-chip",

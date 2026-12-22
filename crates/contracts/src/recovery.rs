@@ -3,15 +3,7 @@ use chrono::{DateTime, TimeDelta, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Horizon {
-    Minutes15,
-    Hour,
-    Tomorrow,
-    UntilReset,
-}
-
-impl Horizon {
+impl SnoozePreset {
     pub const MENU: [(Self, &'static str); 4] = [
         (Self::Minutes15, "15 minutes"),
         (Self::Hour, "1 hour"),
@@ -28,7 +20,7 @@ impl Horizon {
                 let tomorrow = now.with_timezone(zone).date_naive().succ_opt()?.and_hms_opt(9, 0, 0)?;
                 zone.from_local_datetime(&tomorrow).earliest()?.to_utc()
             }
-            Self::UntilReset => reset.filter(|at| *at > now).unwrap_or(hour),
+            Self::UntilReset => reset.filter(|at| *at > now)?,
         })
     }
 }
@@ -40,9 +32,20 @@ wire_enum!(AuthState {
 });
 wire_enum!(RecoveryState {
     Healthy = "healthy", Queued = "queued", ActionRequired = "action_required", AwaitingApproval = "awaiting_approval",
-    Verifying = "verifying", Authenticated = "authenticated", Waiting = "waiting", Failed = "failed"
+    Verifying = "verifying", Authenticated = "authenticated", Waiting = "waiting", Failed = "failed",
+    Completed = "completed", Skipped = "skipped", Cancelled = "cancelled", RecoveredAutomatically = "recovered_automatically"
 });
-wire_enum!(Trigger { QuotaExhaustedSwitch = "quota_exhausted_switch", CredentialReauth = "credential_reauth" });
+wire_enum!(Trigger {
+    #[serde(alias = "quota_exhausted_switch")] QuotaExhausted = "quota_exhausted",
+    #[serde(alias = "credential_reauth")] AuthExpired = "auth_expired",
+    AccountSuspended = "account_suspended"
+});
+wire_enum!(ConflictReason {
+    UnknownAccount = "unknown_account", Disabled = "disabled", Suspended = "suspended",
+    QuotaExhausted = "quota_exhausted", QuotaStale = "quota_stale", ActiveElsewhere = "active_elsewhere",
+    HeldOfflineElsewhere = "held_offline_elsewhere", ReservedElsewhere = "reserved_elsewhere"
+});
+wire_enum!(SnoozePreset { Minutes15 = "15m", Hour = "1h", Tomorrow = "tomorrow", UntilReset = "until_reset" });
 wire_enum!(WaitReason {
     OfflineHost = "offline_host", KeyringLocked = "keyring_locked", AllAccountsExhausted = "all_accounts_exhausted", Snoozed = "snoozed"
 });
@@ -52,25 +55,49 @@ wire_enum!(FailureCode {
 });
 wire_enum!(Keyring { Unlocked = "unlocked", Locked = "locked", Unavailable = "unavailable" });
 wire_enum!(QuotaReportState { Available = "available", Exhausted = "exhausted", Incomplete = "incomplete", Unavailable = "unavailable" });
-wire_enum!(LoginOutcome {
-    Verified = "verified", AccountMismatch = "account_mismatch", ApprovalCancelled = "approval_cancelled",
-    ApprovalExpired = "approval_expired", KeyringLocked = "keyring_locked", HostUnreachable = "host_unreachable",
-    AccountSuspended = "account_suspended", TransportFailed = "transport_failed", VerificationFailed = "verification_failed"
+wire_enum!(AccountMapping { Matched = "matched", Ambiguous = "ambiguous", Unmapped = "unmapped", None = "none" });
+wire_enum!(LoginOutcome { Verified = "verified", Cancelled = "cancelled", Failed = "failed" });
+wire_enum!(LoginError {
+    AccountMismatch = "account_mismatch", ApprovalCancelled = "approval_cancelled", ApprovalTimeout = "approval_timeout",
+    KeyringLocked = "keyring_locked", OfflineHost = "offline_host", AccountSuspended = "account_suspended",
+    BridgeError = "bridge_error", VerificationFailed = "verification_failed"
 });
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measurement {
     pub remaining_fraction: f64,
     pub reset_time: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NeonQuota {
     pub state: QuotaReportState,
+    #[serde(default, deserialize_with = "measurement")]
     pub gemini_5h: Option<Measurement>,
+    #[serde(default, deserialize_with = "measurement")]
     pub gemini_weekly: Option<Measurement>,
+}
+
+// The native probe sends an object with a null fraction for an unobserved window.
+fn measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Measurement>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Window {
+        remaining_fraction: Option<f64>,
+        reset_time: Option<DateTime<Utc>>,
+    }
+    Ok(Option::<Window>::deserialize(d)?
+        .and_then(|w| w.remaining_fraction.map(|remaining_fraction| Measurement { remaining_fraction, reset_time: w.reset_time })))
+}
+
+/// No source credentials, inventory metadata, or foreign bindings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskAccount {
+    pub account_id: String,
+    pub quota_state: QuotaState,
+    pub neon_quota: NeonQuota,
 }
 
 /// An explicit inventory binding, never inferred from masked labels or file names.
@@ -119,7 +146,6 @@ pub fn valid_email(email: &str) -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Presence {
-    pub schema_version: u32,
     pub provider_id: String,
     pub host: String,
     pub unix_user: String,
@@ -127,51 +153,68 @@ pub struct Presence {
     pub agy_installed: bool,
     pub reachable: Option<bool>,
     pub keyring_state: Keyring,
-    #[serde(deserialize_with = "probe_auth")]
     pub auth_state: AuthState,
     pub signed_in_account: Option<String>,
-    pub signed_in_email: Option<String>,
+    pub signed_in_display: Option<String>,
+    pub account_mapping: AccountMapping,
     pub neon_quota: Option<NeonQuota>,
-}
-
-fn probe_auth<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AuthState, D::Error> {
-    let value = String::deserialize(d)?;
-    if value == "probe_failed" {
-        return Ok(AuthState::Unknown);
-    }
-    AuthState::parse(&value).ok_or_else(|| serde::de::Error::custom("invalid auth state"))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Start {}
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Completion {
-    /// The caller wraps the native report with the lease returned by /start.
-    pub lease_id: Uuid,
+pub struct LoginVerificationReport {
+    pub attempt_id: Uuid,
+    pub outcome: LoginOutcome,
+    pub error_code: Option<LoginError>,
+    pub verification: Verification,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Verification {
     pub host: String,
     pub unix_user: String,
-    pub outcome: LoginOutcome,
-    pub expected_account: String,
+    pub auth_state: AuthState,
     pub signed_in_account: Option<String>,
-    pub signed_in_email: Option<String>,
-    pub matched_expected: Option<bool>,
-    pub keyring_state: Option<Keyring>,
+    pub signed_in_display: Option<String>,
     pub neon_quota: Option<NeonQuota>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
+pub struct LoginRun {
+    pub task_id: Uuid,
+    pub attempt_id: Uuid,
+    pub target_host: String,
+    pub target_user: String,
+    pub expected_account: String,
+    pub trigger_kind: Trigger,
+    pub timeout_seconds: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Prioritize {},
     Skip {},
-    Snooze { resume_after: DateTime<Utc> },
-    OverrideAccount { account_id: String },
+    Cancel {},
+    Snooze {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset: Option<SnoozePreset>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resume_after: Option<DateTime<Utc>>,
+    },
+    OverrideAccount {
+        account_id: String,
+    },
     AcceptActualAccount {},
     Retry {},
-    CancelApproval { lease_id: Uuid },
+    CancelApproval {
+        lease_id: Uuid,
+    },
     AckNotification {},
 }
 
@@ -190,13 +233,6 @@ pub struct CoverageGap {
     pub reason: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct QuotaSnapshot {
-    pub remaining_5h_percent: Option<f64>,
-    pub weekly_remaining_percent: Option<f64>,
-    pub weekly_reset_at: Option<DateTime<Utc>>,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryTask {
     pub id: Uuid,
@@ -204,7 +240,19 @@ pub struct RecoveryTask {
     pub host: String,
     pub unix_user: String,
     pub current_account_id: String,
-    pub trigger: Trigger,
+    #[serde(alias = "trigger")]
+    pub trigger_kind: Trigger,
+    #[serde(default)]
+    pub explicit_target: bool,
+    pub current_account: Option<TaskAccount>,
+    pub recommended_account: Option<TaskAccount>,
+    pub verified_account: Option<TaskAccount>,
+    pub verified_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub eligible_overrides: Vec<TaskAccount>,
+    #[serde(default)]
+    pub can_accept_actual_account: bool,
+    pub actual_account_conflict_reason: Option<ConflictReason>,
     pub recommended_account_id: Option<String>,
     /// Native identity for the login runner (not necessarily the Hub inventory key).
     pub expected_account: Option<String>,
@@ -216,6 +264,7 @@ pub struct RecoveryTask {
     pub recovery_state: RecoveryState,
     pub wait_reason: Option<WaitReason>,
     pub resume_after: Option<DateTime<Utc>>,
+    pub snooze_until: Option<DateTime<Utc>>,
     pub failure_code: Option<FailureCode>,
     pub lease_id: Option<Uuid>,
     pub lease_expires_at: Option<DateTime<Utc>>,
@@ -223,37 +272,43 @@ pub struct RecoveryTask {
     pub queued_at: DateTime<Utc>,
     pub acknowledged_at: Option<DateTime<Utc>>,
     pub closed_reason: Option<String>,
+    pub closed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub coverage_gaps: Vec<CoverageGap>,
     #[serde(default)]
     pub actions: Vec<String>,
     pub guidance: Option<String>,
-    /// Computed under the reservation lock. Historical events retain the
-    /// snapshot at the time of the decision, not a live inventory reference.
-    #[serde(default)]
-    pub eligible_overrides: Vec<String>,
-    #[serde(default)]
-    pub actual_account_conflict_free: bool,
-    #[serde(default)]
-    pub recommended_quota: QuotaSnapshot,
-    #[serde(default)]
-    pub verified_quota: QuotaSnapshot,
-    pub quota_reset_at: Option<DateTime<Utc>>,
+}
+
+impl RecoveryTask {
+    pub fn reset(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let q = self.current_account.as_ref().map(|a| a.neon_quota);
+        q.into_iter()
+            .flat_map(|q| [q.gemini_5h, q.gemini_weekly])
+            .flatten()
+            .filter(|m| m.remaining_fraction <= 0.)
+            .filter_map(|m| m.reset_time)
+            .chain(self.resume_after.filter(|_| self.wait_reason == Some(WaitReason::AllAccountsExhausted)))
+            .filter(|at| *at > now)
+            .min()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct RecoveryQueue {
     pub tasks: Vec<RecoveryTask>,
     pub next_actionable_task: Option<RecoveryTask>,
+    pub next_actionable_task_id: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Decision {
     pub task: RecoveryTask,
+    pub next_actionable_task_id: Option<Uuid>,
     pub next_actionable_task: Option<RecoveryTask>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecoveryDomainEvent {
     pub event_id: i64,
     pub occurred_at: DateTime<Utc>,
@@ -264,6 +319,44 @@ pub struct RecoveryDomainEvent {
     pub event_type: String,
     pub task_id: Option<Uuid>,
     pub task: Option<RecoveryTask>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OperatorRecovery {
+    pub tasks: Vec<RecoveryTask>,
+    pub workstations: Vec<WorkstationPresence>,
+    pub accounts: Vec<OperatorAccount>,
+    pub history: Vec<RecoveryAudit>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecoveryAudit {
+    pub actor: String,
+    #[serde(flatten)]
+    pub event: RecoveryDomainEvent,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OperatorAccount {
+    #[serde(flatten)]
+    pub account: TaskAccount,
+    pub auth_state: AuthState,
+    pub recovery_state: RecoveryState,
+    pub last_verified_at: Option<DateTime<Utc>>,
+    pub queue_position: Option<i32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkstationPresence {
+    pub host: String,
+    pub unix_user: String,
+    pub reachable: bool,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub last_verified_at: Option<DateTime<Utc>>,
+    pub current_account: Option<String>,
+    pub last_known_account: Option<String>,
+    pub keyring_state: Keyring,
+    pub auth_state: AuthState,
 }
 
 #[derive(Serialize, Deserialize)]

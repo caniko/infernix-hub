@@ -26,6 +26,9 @@ pub fn routes() -> Router<AppState> {
         .route_layer(axum::Extension(crate::TrayEndpoint))
         .route("/providers/{id}/accounts", get(list_accounts))
         .route("/providers/{id}/presence", post(recovery::presence))
+        .route("/providers/{id}/recovery", get(recovery::provider))
+        .route("/providers/{id}/accounts/{account_id}/recovery", get(recovery::account))
+        .route("/providers/{id}/accounts/{account_id}/recovery/history/before/{event_id}", get(recovery::account_history))
         .route("/providers/{id}/recovery/clear-suspension", post(recovery::clear_suspension))
         .route("/me/recovery/tasks/{id}/start", post(recovery::start))
         .route("/me/recovery/tasks/{id}/complete", post(recovery::complete))
@@ -306,8 +309,8 @@ async fn set_clickhouse(State(s): State<AppState>, Caller(a): Caller, Json(confi
 
 /// Background loop polling server-side `ModelProvider::collect()` implementations
 /// and enforcing capture/detail retention windows.
-pub async fn run_loop(hub: Hub) {
-    tokio::join!(poll_loop(&hub), recovery::revalidation_loop(&hub));
+pub async fn run_loop(hub: Hub, wake: tokio::sync::watch::Sender<()>) {
+    tokio::join!(poll_loop(&hub), recovery::workers(&hub, wake));
 }
 
 async fn poll_loop(hub: &Hub) {

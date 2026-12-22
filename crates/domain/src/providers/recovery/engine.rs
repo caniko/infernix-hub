@@ -29,9 +29,11 @@ pub(super) fn fail(t: &mut RecoveryTask, code: FailureCode) {
     }
 }
 
-pub(super) fn close(t: &mut RecoveryTask, reason: &str) {
-    transition(t, if reason == "recovered_automatically" { Healthy } else { Authenticated });
-    t.closed_reason = Some(reason.into());
+pub(super) fn close(t: &mut RecoveryTask, state: RecoveryState, now: DateTime<Utc>) {
+    transition(t, state);
+    t.snooze_until = None;
+    t.closed_at = Some(now);
+    t.closed_reason = Some(if state == Authenticated { Completed } else { state }.as_str().into());
 }
 
 fn wait(t: &mut RecoveryTask, reason: WaitReason, until: Option<DateTime<Utc>>) {
@@ -40,14 +42,20 @@ fn wait(t: &mut RecoveryTask, reason: WaitReason, until: Option<DateTime<Utc>>) 
     t.resume_after = until;
     t.recommended_account_id = None;
     t.expected_account = None;
+    t.explicit_target = false;
 }
 
 fn trigger(auth: AuthState, quota: QuotaState) -> Option<Trigger> {
-    match (auth, quota) {
-        (AuthState::Authenticated, QuotaState::Exhausted) => Some(Trigger::QuotaExhaustedSwitch),
-        (AuthState::Unauthenticated | AuthState::Expired, QuotaState::Available) => Some(Trigger::CredentialReauth),
+    match auth {
+        AuthState::Suspended => Some(Trigger::AccountSuspended),
+        AuthState::Unauthenticated | AuthState::Expired => Some(Trigger::AuthExpired),
+        AuthState::Authenticated | AuthState::Unknown if quota == QuotaState::Exhausted => Some(Trigger::QuotaExhausted),
         _ => None,
     }
+}
+
+fn replacement(t: &RecoveryTask) -> bool {
+    t.trigger_kind != Trigger::AuthExpired || t.quota_state == QuotaState::Exhausted
 }
 
 fn new_task(provider: &str, station: &Station, current: &str, cause: Trigger, now: DateTime<Utc>) -> RecoveryTask {
@@ -57,7 +65,17 @@ fn new_task(provider: &str, station: &Station, current: &str, cause: Trigger, no
         host: station.host.clone(),
         unix_user: station.unix_user.clone(),
         current_account_id: current.into(),
-        trigger: cause,
+        trigger_kind: cause,
+        explicit_target: false,
+        current_account: None,
+        recommended_account: None,
+        verified_account: None,
+        verified_at: None,
+        eligible_overrides: Vec::new(),
+        can_accept_actual_account: false,
+        actual_account_conflict_reason: None,
+        snooze_until: None,
+        closed_at: None,
         recommended_account_id: None,
         expected_account: None,
         actual_signed_in_account: None,
@@ -78,126 +96,121 @@ fn new_task(provider: &str, station: &Station, current: &str, cause: Trigger, no
         coverage_gaps: Vec::new(),
         actions: Vec::new(),
         guidance: None,
-        eligible_overrides: Vec::new(),
-        actual_account_conflict_free: false,
-        recommended_quota: QuotaSnapshot::default(),
-        verified_quota: QuotaSnapshot::default(),
-        quota_reset_at: None,
-    }
-}
-
-fn unavailable(s: &Station, now: DateTime<Utc>) -> Option<WaitReason> {
-    if s.gap(now).is_some() {
-        Some(WaitReason::OfflineHost)
-    } else {
-        (s.keyring_state != Keyring::Unlocked).then_some(WaitReason::KeyringLocked)
     }
 }
 
 fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>) {
     t.coverage_gaps = pool.stations.iter().filter_map(|s| s.gap(now)).collect();
+    let muted = t.snooze_until.is_some_and(|at| at > now);
+    let waking = !muted && t.snooze_until.take().is_some();
     if t.failure_code == Some(FailureCode::AccountSuspended) {
+        // Only operator clearance followed by an explicit retry can unlock it.
         return;
     }
-    let Some(current) = s.last_known_account.as_ref().and_then(|id| pool.accounts.get(id)) else {
+    let Some(observed) = s.last_known_account.as_ref().and_then(|id| pool.accounts.get(id)).filter(|a| a.assigned_to(&t.unix_user)) else {
         fail(t, FailureCode::VerificationFailed);
         return;
     };
-    t.auth_state = s.auth(current);
+    let changed = observed.id != t.current_account_id;
+    let leased = t.recovery_state == AwaitingApproval && t.lease_expires_at.is_some_and(|at| at > now);
+    if leased && changed && t.recommended_account_id.as_ref() != Some(&observed.id) {
+        t.actual_signed_in_account = Some(observed.id.clone());
+        t.actual_quota_valid_until = None;
+    }
+    // A native heartbeat may race /complete. A different login never consents
+    // to a mismatch, even after retry or a Hub restart.
+    let wrong = changed && t.actual_signed_in_account.as_ref() == Some(&observed.id);
+    let current = if wrong || (changed && leased) {
+        let Some(original) = pool.accounts.get(&t.current_account_id) else {
+            fail(t, FailureCode::VerificationFailed);
+            return;
+        };
+        original
+    } else {
+        observed
+    };
+    if !(wrong || changed && leased) {
+        t.auth_state = s.auth(current);
+    }
     t.quota_state = current.quota(now);
-    if t.auth_state == AuthState::Suspended
-        || t.recommended_account_id.as_ref().is_some_and(|id| pool.accounts.get(id).is_some_and(|a| a.suspended))
-    {
+    let target_suspended = t.recommended_account_id.as_ref().is_some_and(|id| pool.accounts.get(id).is_some_and(|a| a.suspended));
+    if (target_suspended && (t.explicit_target || leased)) || (leased && current.suspended && t.recommended_account_id.is_none()) {
         fail(t, FailureCode::AccountSuspended);
         return;
     }
-    // A reporter can see the native login before its leased receipt, even
-    // when reauth keeps the same account. A quota reset on the original
-    // account during a switch is still an automatic recovery.
-    let changed_account = current.id != t.current_account_id;
-    if t.recovery_state == AwaitingApproval && (changed_account || t.trigger == Trigger::CredentialReauth) {
-        if changed_account && t.recommended_account_id.as_ref() != Some(&current.id) {
-            t.actual_signed_in_account = Some(current.id.clone());
-            t.actual_quota_valid_until = None;
+    let restored = t.quota_state == QuotaState::Available
+        || (t.trigger_kind == Trigger::AuthExpired && !changed && t.quota_state != QuotaState::Exhausted);
+    let keep_lease = leased && (changed || t.recommended_account_id.is_none());
+    if !keep_lease && !wrong && restored && t.auth_state == AuthState::Authenticated && (t.recovery_state != Failed || muted || waking) {
+        t.verified_account = Some(current.snapshot(now));
+        t.verified_at = s.last_verified_at;
+        close(t, RecoveredAutomatically, now);
+        return;
+    }
+    if t.recovery_state == Failed && (!waking || t.failure_code == Some(FailureCode::AccountMismatch)) {
+        if t.recommended_account_id.as_ref().is_some_and(|id| pool.conflict(id, t, now, false).is_some()) {
+            t.recommended_account_id = None;
         }
-        if t.lease_expires_at.is_some_and(|at| at > now) {
-            if let Some(reason) = unavailable(s, now) {
-                wait(t, reason, None);
+        return;
+    }
+    if s.offline(now) {
+        wait(t, WaitReason::OfflineHost, None);
+        return;
+    }
+    if s.keyring_state != Keyring::Unlocked {
+        wait(t, WaitReason::KeyringLocked, None);
+        return;
+    }
+    if muted {
+        wait(t, WaitReason::Snoozed, t.snooze_until);
+        return;
+    }
+    if (!current.suspended && !current.usable(&t.unix_user)) || t.auth_state == AuthState::Ambiguous {
+        fail(t, FailureCode::VerificationFailed);
+        return;
+    }
+    if leased
+        && t.recommended_account_id
+            .as_ref()
+            .map_or_else(|| t.quota_state != QuotaState::Exhausted, |id| pool.conflict(id, t, now, true).is_none())
+    {
+        return;
+    }
+    if matches!(t.recovery_state, AwaitingApproval | Waiting | Failed) {
+        transition(t, Queued);
+    }
+    if !wrong {
+        if let Some(cause) = trigger(t.auth_state, t.quota_state) {
+            if cause != t.trigger_kind || t.current_account_id != current.id {
+                t.trigger_kind = cause;
+                t.current_account_id.clone_from(&current.id);
+                t.recommended_account_id = None;
+                t.explicit_target = false;
+                transition(t, Queued);
+            }
+        } else {
+            // Passing a reset timestamp alone cannot prove restored quota.
+            if t.recovery_state != Verifying {
+                verifying(t);
+                t.recommended_account_id = None;
+                t.expected_account = None;
+                t.resume_after = Some(now + Duration::minutes(5));
+            } else if t.resume_after.is_some_and(|at| at <= now) {
+                fail(t, FailureCode::VerificationFailed);
             }
             return;
         }
     }
-    let wrong_login = changed_account && t.actual_signed_in_account.as_ref() == Some(&current.id);
-    if t.auth_state == AuthState::Authenticated && t.quota_state == QuotaState::Available && !wrong_login {
-        close(t, "recovered_automatically");
-        return;
-    }
-    if t.recovery_state == Failed {
-        if t.recommended_account_id.as_ref().is_some_and(|id| !pool.eligible(id, t, now, false)) {
-            t.recommended_account_id = None;
-        }
-        return;
-    }
-    if t.wait_reason == Some(WaitReason::Snoozed) && t.resume_after.is_some_and(|at| at > now) {
-        return;
-    }
-    if let Some(reason) = unavailable(s, now) {
-        wait(t, reason, None);
-        return;
-    }
-    if !current.usable() || !current.owned_by(&t.unix_user) || t.auth_state == AuthState::Ambiguous {
-        fail(t, FailureCode::VerificationFailed);
-        return;
-    }
-    if wrong_login {
-        // A later presence packet for the mismatched identity cannot accept
-        // it on the user's behalf, including after an explicit retry.
-        if t.trigger == Trigger::CredentialReauth {
-            let Some(original) = pool
-                .accounts
-                .get(&t.current_account_id)
-                .filter(|a| a.usable() && a.owned_by(&t.unix_user) && a.quota(now) == QuotaState::Available)
-            else {
-                fail(t, FailureCode::VerificationFailed);
-                return;
-            };
-            t.expected_account = Some(original.login.clone());
-        }
-    } else if let Some(cause) = trigger(t.auth_state, t.quota_state) {
-        if cause != t.trigger || changed_account {
-            t.trigger = cause;
-            t.current_account_id.clone_from(&current.id);
-            t.recommended_account_id = None;
-            transition(t, Queued);
-        }
-    } else if t.quota_state != QuotaState::Exhausted {
-        // A reset or lost probe is not evidence that another login is needed.
-        // Wait for fresh verification rather than starting an obsolete flow.
-        if t.recovery_state != Verifying {
-            verifying(t);
-            t.recommended_account_id = None;
-            t.expected_account = None;
-            t.resume_after = Some(now + Duration::minutes(5));
-        } else if t.resume_after.is_some_and(|at| at <= now) {
-            fail(t, FailureCode::VerificationFailed);
-        }
-        return;
-    } else {
-        wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(&t.unix_user, now));
-        return;
-    }
     if t.recovery_state == Verifying {
         transition(t, Queued);
     }
-    if t.recommended_account_id.as_ref().is_some_and(|id| !pool.eligible(id, t, now, false)) {
+    if !replacement(t) {
         t.recommended_account_id = None;
-        transition(t, Queued);
-    }
-    if t.lease_expires_at.is_some_and(|at| at <= now) || t.recovery_state == Waiting {
-        transition(t, Queued);
-    }
-    if t.trigger == Trigger::CredentialReauth && !wrong_login {
-        t.expected_account = Some(current.login.clone());
+        t.explicit_target = false;
+        t.expected_account = Some(current.login().to_owned());
+    } else if t.recommended_account_id.as_ref().is_some_and(|id| pool.conflict(id, t, now, false).is_some()) {
+        t.recommended_account_id = None;
+        t.explicit_target = false;
     }
 }
 
@@ -205,45 +218,61 @@ pub(super) fn reconcile(tasks: &mut Vec<RecoveryTask>, provider: &str, pool: &Po
     // Two passes: retire stale claims before selecting any new targets. Existing
     // valid claims (including overrides) win over recomputing a better rank.
     for s in &pool.stations {
-        if let Some(t) = tasks.iter_mut().find(|t| t.provider_id == provider && t.closed_reason.is_none() && s.matches(t)) {
+        if let Some(t) = tasks.iter_mut().find(|t| t.provider_id == provider && s.matches(t)) {
+            if t.closed_reason.is_some() {
+                continue;
+            }
             revalidate(t, pool, s, now);
         } else if let Some(a) = s.last_known_account.as_ref().and_then(|id| pool.accounts.get(id))
             && let Some(cause) = trigger(s.auth(a), a.quota(now))
-            && a.usable()
-            && a.owned_by(&s.unix_user)
+            && (a.usable(&s.unix_user) || (a.suspended && a.assigned_to(&s.unix_user)))
+            && s.dismissed_at.is_none_or(|at| s.last_seen_at.is_some_and(|seen| seen > at))
         {
             let mut t = new_task(provider, s, &a.id, cause, now);
             revalidate(&mut t, pool, s, now);
             tasks.push(t);
         }
     }
-    tasks.sort_by_key(|t| (t.queued_at, t.id));
+    tasks.sort_by(|a, b| (a.queued_at, &a.host, a.id).cmp(&(b.queued_at, &b.host, b.id)));
     let mut held: BTreeSet<_> = tasks
         .iter()
         .filter(|t| t.provider_id == provider && t.closed_reason.is_none())
         .filter_map(|t| t.recommended_account_id.clone())
         .collect();
-    for t in tasks.iter_mut().filter(|t| {
-        t.provider_id == provider
-            && t.trigger == Trigger::QuotaExhaustedSwitch
-            && matches!(t.recovery_state, Queued | ActionRequired | AwaitingApproval)
-    }) {
+    for t in tasks
+        .iter_mut()
+        .filter(|t| t.provider_id == provider && replacement(t) && matches!(t.recovery_state, Queued | ActionRequired | AwaitingApproval))
+    {
         if t.recommended_account_id.is_none() {
-            let Some(id) = pool.recommend(t, now, |id| !held.contains(id)) else {
+            let best = pool.candidates(t, now, |id| !held.contains(id)).min_by(super::inventory::Candidate::compare);
+            let Some(account) = best.map(|candidate| candidate.account) else {
                 wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(&t.unix_user, now));
                 continue;
             };
-            held.insert(id.clone());
-            t.recommended_account_id = Some(id);
+            held.insert(account.id.clone());
+            t.recommended_account_id = Some(account.id.clone());
         }
-        t.expected_account = t.recommended_account_id.as_ref().and_then(|id| pool.accounts.get(id)).map(|a| a.login.clone());
+        t.expected_account = t.recommended_account_id.as_ref().and_then(|id| pool.accounts.get(id)).map(|a| a.login().to_owned());
+    }
+    // Snoozing mutes prompts, not the underlying wait or its reset deadline.
+    for t in tasks.iter_mut().filter(|t| t.provider_id == provider && t.wait_reason == Some(WaitReason::Snoozed) && replacement(t)) {
+        if pool.candidates(t, now, |id| !held.contains(id)).next().is_none() {
+            wait(t, WaitReason::AllAccountsExhausted, pool.earliest_reset(&t.unix_user, now));
+        }
     }
 }
 
 pub(super) fn positions(tasks: &mut [RecoveryTask]) {
     // A returning workstation or a priority change can move ahead of the
     // leased task. Keep the current slot for a fresh click on cancellation.
-    tasks.sort_by_key(|t| (t.recovery_state != AwaitingApproval, t.queued_at, t.id));
+    tasks.sort_by(|a, b| {
+        (a.recovery_state != AwaitingApproval, a.queued_at, &a.host, a.id).cmp(&(
+            b.recovery_state != AwaitingApproval,
+            b.queued_at,
+            &b.host,
+            b.id,
+        ))
+    });
     let (active, rest) = tasks.split_at_mut(tasks.partition_point(|t| t.recovery_state == AwaitingApproval));
     for t in active {
         if let Some(first) =
@@ -277,32 +306,35 @@ pub(super) fn personal(mut t: RecoveryTask) -> RecoveryTask {
     present(t)
 }
 
-pub(super) fn can_override(t: &RecoveryTask) -> bool {
-    t.trigger == Trigger::QuotaExhaustedSwitch
-        && (matches!(t.recovery_state, ActionRequired | Queued)
-            || (t.recovery_state == Failed && t.failure_code != Some(FailureCode::AccountSuspended)))
+fn can_override(t: &RecoveryTask) -> bool {
+    replacement(t) && matches!(t.recovery_state, ActionRequired | Queued | Failed)
 }
 
 pub(super) fn present(mut t: RecoveryTask) -> RecoveryTask {
     let actions: &[&str] = match t.recovery_state {
-        Failed if t.actual_account_conflict_free => &["retry", "accept_actual_account"],
-        Waiting => &["retry", "snooze"],
+        Failed if t.failure_code == Some(FailureCode::AccountMismatch) && t.can_accept_actual_account => {
+            &["retry", "accept_actual_account", "snooze"]
+        }
         Failed if t.failure_code == Some(FailureCode::AccountSuspended) && t.suspension_cleared_at.is_none() => {
             t.guidance = Some(
                 "Account restricted. Resolve the provider restriction and have an operator clear the suspension before retrying.".into(),
             );
-            &[]
+            &["snooze"]
         }
-        Failed => &["retry"],
-        AwaitingApproval => &["cancel_approval", "skip"],
+        Failed => &["retry", "snooze"],
+        Waiting => &["retry", "snooze"],
+        AwaitingApproval => &["cancel_approval"],
         ActionRequired | Queued => &["prioritize", "skip", "snooze"],
         _ => &[],
     };
     t.actions = actions.iter().map(|s| (*s).into()).collect();
+    if matches!(t.recovery_state, ActionRequired | Queued | Waiting | Failed) {
+        t.actions.push("cancel".into());
+    }
     if t.recovery_state == ActionRequired {
         t.actions.push("start".into());
     }
-    if can_override(&t) {
+    if can_override(&t) && !t.eligible_overrides.is_empty() {
         t.actions.push("override_account".into());
     }
     t
@@ -339,16 +371,31 @@ pub(super) fn action(t: &mut RecoveryTask, action: Action, pool: &Pool, first: D
             t.queued_at = first - Duration::microseconds(1);
             Ok("prioritized")
         }
-        Action::Skip {} if queued || t.recovery_state == AwaitingApproval => {
-            transition(t, Queued);
-            t.queued_at = now;
+        Action::Skip {} if queued => {
+            close(t, Skipped, now);
             Ok("skipped")
         }
-        Action::Snooze { resume_after } if queued || t.recovery_state == Waiting => {
-            if resume_after <= now {
-                return Err(invalid("invalid_snooze", "resume_after must be in the future"));
+        Action::Cancel {} if queued || matches!(t.recovery_state, Waiting | Failed) => {
+            close(t, Cancelled, now);
+            Ok("cancelled")
+        }
+        Action::Snooze { preset, resume_after } if queued || matches!(t.recovery_state, Waiting | Failed) => {
+            let until = match (preset, resume_after) {
+                (Some(mode), None) => {
+                    let reset = pool
+                        .accounts
+                        .get(&t.current_account_id)
+                        .and_then(|a| a.exhausted_resets(now).min())
+                        .or_else(|| pool.earliest_reset(&t.unix_user, now));
+                    mode.deadline(now, &chrono::Local, reset).ok_or_else(|| invalid("invalid_snooze", "no upcoming deadline"))?
+                }
+                (None, Some(at)) if at > now => at,
+                _ => return Err(invalid("invalid_snooze", "provide one preset or a future resume_after")),
+            };
+            t.snooze_until = Some(until);
+            if queued {
+                wait(t, WaitReason::Snoozed, Some(until));
             }
-            wait(t, WaitReason::Snoozed, Some(resume_after));
             Ok("snoozed")
         }
         Action::CancelApproval { lease_id } => {
@@ -357,19 +404,26 @@ pub(super) fn action(t: &mut RecoveryTask, action: Action, pool: &Pool, first: D
             Ok("approval_cancelled")
         }
         Action::OverrideAccount { account_id } if can_override(t) => {
-            if !pool.eligible(&account_id, t, now, false) {
+            if pool.conflict(&account_id, t, now, false).is_some() {
                 return Err(conflict("account_unavailable", "account is not eligible"));
             }
             if t.recovery_state == Failed {
+                t.snooze_until = None;
+                t.actual_quota_valid_until = None;
                 transition(t, Queued);
             }
             t.recommended_account_id = Some(account_id);
+            t.explicit_target = true;
             Ok("account_overridden")
         }
         Action::Retry {}
             if matches!(t.recovery_state, Failed | Waiting)
                 && (t.failure_code != Some(FailureCode::AccountSuspended) || t.suspension_cleared_at.is_some()) =>
         {
+            t.snooze_until = None;
+            t.verified_account = None;
+            t.verified_at = None;
+            t.actual_quota_valid_until = None;
             transition(t, Queued);
             Ok("retried")
         }
