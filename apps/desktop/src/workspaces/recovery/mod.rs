@@ -260,7 +260,7 @@ pub(super) fn QueuePanel(member: bool, notifications: bool, mask: bool) -> Eleme
                         h2 { if notifications { "Workstation sign-ins" } else { "Sign-in required" } }
                         if count > 1 && count > done { Chip { label: format!("{} of {count} workstations", done + 1), tone: Some("warn".into()) } }
                     }
-                    for row in rows.iter().filter(|row| row.id == first.id || (notifications && visible(row, true))) {
+                    for row in rows.iter().filter(|row| visible(row, notifications) && (notifications || row.id == first.id || row.recovery_state == Failed)) {
                         TaskRow { key: "{row.id}:{row.recovery_state}", item: row.clone(), mask, disabled, send,
                             notifications, chained: done > 0 && row.id == first.id }
                     }

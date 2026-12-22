@@ -423,6 +423,21 @@ async fn personal_views_launch_only_on_click() {
 }
 
 #[tokio::test]
+async fn today_keeps_mismatch_controls_beside_the_next_workstation() {
+    let fixture = Fixture::new().await;
+    let mut mismatch = row("one", Failed, 1);
+    mismatch["failure_code"] = json!("account_mismatch");
+    mismatch["actual_signed_in_account"] = json!("wrong");
+    mismatch["can_accept_actual_account"] = json!(true);
+    *fixture.queue.lock().unwrap() = vec![row("two", ActionRequired, 1), mismatch];
+    let mut dom = fixture.mount(|| member(Workspace::Today));
+    let edits = until(&mut dom, "Keep wrong").await;
+    assert!(edits.text.contains("Signed into wrong, expected secondary."));
+    assert!(edits.text.contains("alice@two"));
+    assert_eq!(edits.buttons.iter().filter(|(label, _)| label == "Continue with Google").count(), 1);
+}
+
+#[tokio::test]
 async fn three_workstations_reload_cancel_and_advance_without_a_second_launch() {
     let fixture = Fixture::new().await;
     let app = || member(Workspace::Today);
