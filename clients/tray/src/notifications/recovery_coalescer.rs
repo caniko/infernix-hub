@@ -143,7 +143,15 @@ impl Group {
             });
         }
         self.quiet = quiet;
-        let Some(first) = visible.first() else { return self.retract(desktop).await };
+        let Some(first) = visible.first() else {
+            // Reuse the group during approval instead of ringing at each handoff.
+            if badge.queued > 0
+                && queue.tasks.iter().any(|t| t.closed_reason.is_none() && matches!(t.recovery_state, AwaitingApproval | Verifying))
+            {
+                return Ok(());
+            }
+            return self.retract(desktop).await;
+        };
         badge.urgent = true;
         let count = visible.len() + badge.queued;
         let (title, body) = if count == 1 {

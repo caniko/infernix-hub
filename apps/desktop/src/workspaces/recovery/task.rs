@@ -172,8 +172,12 @@ pub(super) fn TaskRow(
                     }
                     if mismatch {
                         if t.can_accept_actual_account && can("accept_actual_account")
-                            && t.actual_quota_valid_until.is_none_or(|at| at > Utc::now()) && let Some(actual) = &t.actual_signed_in_account {
-                            button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Keep), "Keep {identity(actual, mask)}" }
+                            && t.actual_quota_valid_until.is_some_and(|at| at > Utc::now())
+                            && let (Some(actual), Some(at)) = (&t.actual_signed_in_account, t.verified_at) {
+                            {
+                                let id = actual.clone();
+                                rsx! { button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Keep(id.clone(), at)), "Keep {identity(actual, mask)}" } }
+                            }
                         } else {
                             span { class: "form-help", "Cannot keep this account: " {t.actual_account_conflict_reason.map_or_else(|| "Eligibility not verified.".into(), |reason| reason.as_str().replace('_', " "))} }
                         }

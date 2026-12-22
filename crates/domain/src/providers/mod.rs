@@ -1429,6 +1429,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             // account's windows, and record a prune tombstone for the superseded live source so a
             // stale duplicate batch can never rewind `created_batch_at` past the replacement.
             if source_changed || replaced_pruned_source {
+                recovery::forget_source(&mut tx, provider_id, &acct.id).await?;
                 if let Some((prev_src, prev_host, prev_user, prev_pub)) = prev_source_owner {
                     sqlx::query(
                         "insert into provider_account_prunes

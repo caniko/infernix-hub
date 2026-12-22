@@ -91,6 +91,11 @@ async fn burst_replaces_one_group_and_retracts_obsolete_tasks() {
     assert_eq!(mock.calls.borrow().iter().map(|c| c.0).collect::<Vec<_>>(), [0, 73, 73]);
     assert_eq!(mock.calls.borrow()[2].2, "alpha, bravo, charlie");
     assert!(mock.tags.borrow().iter().all(|tag| tag == "can:provider-signin-recovery"));
+    for state_name in ["awaiting_approval", "verifying"] {
+        mock.show(&mut state, vec![task(0, state_name), task(1, "queued"), task(2, "queued")]).await;
+        assert!(mock.closes.borrow().is_empty());
+        assert_eq!(mock.popups(), 1);
+    }
     let mut healed = task(0, "action_required");
     healed["closed_reason"] = json!("recovered_automatically");
     mock.show(&mut state, vec![healed, task(1, "authenticated"), task(2, "action_required")]).await;

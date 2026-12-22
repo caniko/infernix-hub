@@ -74,6 +74,31 @@ impl Fleet {
     }
 }
 
+// Account IDs can be reused after a proxy inventory replacement. Invalidate
+// the old native measurements and consent in the same writer transaction.
+pub(super) async fn forget_source(db: &mut PgConnection, provider: &str, id: &str) -> DResult<()> {
+    if !POLICIES.iter().any(|p| p.id == provider) {
+        return Ok(());
+    }
+    store::lock(db).await?;
+    sqlx::query("update provider_workstation_presence set quota=quota - $2::text where provider_id=$1 and quota ? $2")
+        .bind(provider)
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("delete from provider_recovery_identities where provider_id=$1 and account_id=$2")
+        .bind(provider)
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("update provider_recovery_tasks set actual_quota_valid_until=null where provider_id=$1 and closed_reason is null and actual_signed_in_account=$2")
+        .bind(provider)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn on_quota_ingest(db: &mut PgConnection, provider: &str) -> DResult<()> {
     if POLICIES.iter().any(|p| p.id == provider) {
         reconcile_db(db).await?;
@@ -271,12 +296,15 @@ pub async fn decide(hub: &Hub, actor: &Actor, id: Uuid, command: Command) -> DRe
             fleet.pools.insert(config.id, Pool::load(&mut tx, config).await?);
             kind
         }
-        Command::Action(Action::AcceptActualAccount {}) => {
+        Command::Action(Action::AcceptActualAccount { account_id, verified_at }) => {
             let actual = task
                 .actual_signed_in_account
                 .as_deref()
                 .filter(|_| task.failure_code == Some(FailureCode::AccountMismatch))
                 .ok_or_else(|| conflict("no_mismatch", "no verified alternative identity"))?;
+            if actual != account_id || task.verified_at != Some(verified_at) {
+                return Err(conflict("stale_verification", "the signed-in account must be reviewed again"));
+            }
             if fleet.actual_conflict(task, pool, actual).is_some() {
                 return Err(conflict("account_unavailable", "account or workstation unavailable"));
             }
@@ -360,6 +388,18 @@ async fn complete(
     }
     validate_quota(r.neon_quota)?;
     let event = report.error_code.map_or("verified", LoginError::as_str);
+    // Native exhaustion supersedes positive proxy evidence even on failed verification.
+    if r.auth_state == AuthState::Authenticated
+        && matches!(report.error_code, None | Some(LoginError::VerificationFailed | LoginError::AccountMismatch))
+        && let Some(q) = r.neon_quota
+        && [q.gemini_5h, q.gemini_weekly]
+            .into_iter()
+            .flatten()
+            .any(|m| m.remaining_fraction <= 0. && m.reset_time.is_none_or(|at| at > now))
+        && let Some(a) = pool.resolve(&t.unix_user, r.signed_in_account.as_deref(), r.signed_in_display.as_deref())?
+    {
+        store::receipt_quota(db, t, &a.id, now, q).await?;
+    }
     match (report.outcome, report.error_code) {
         (LoginOutcome::Cancelled, Some(LoginError::ApprovalCancelled)) | (LoginOutcome::Failed, Some(LoginError::ApprovalTimeout)) => {
             engine::cancel(t);
@@ -432,7 +472,7 @@ async fn complete(
                     && t.actual_quota_valid_until.is_some()
                     && a.id != t.current_account_id
                 {
-                    store::mismatch_quota(db, t, &a.id, now, quota).await?;
+                    store::receipt_quota(db, t, &a.id, now, quota).await?;
                 }
                 fail(t, FailureCode::AccountMismatch);
                 return Ok("account_mismatch");

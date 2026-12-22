@@ -186,6 +186,9 @@ async fn inspection_limits_each_account_and_pages_older_audit_without_repeating_
 fn path(t: &RecoveryTask, op: &str) -> String {
     format!("me/recovery/tasks/{}/{op}", t.id)
 }
+fn keep(t: &RecoveryTask) -> Value {
+    json!({"action":"accept_actual_account","account_id":t.actual_signed_in_account.as_ref().unwrap(),"verified_at":t.verified_at.unwrap()})
+}
 fn report(t: &RecoveryTask, outcome: &str, actual: &str) -> Value {
     let (outcome, error) = match outcome {
         "verified" => ("verified", None),
@@ -398,7 +401,7 @@ async fn mismatch_refreshes_both_quota_windows_without_binding_before_consent() 
     assert_eq!(h.inspector("a").await["active_workstations"][0]["host"], "one");
     assert_eq!(h.inspector("g").await["quota_state"], "available");
     assert_eq!(h.inspector("g").await["active_workstations"], json!([]));
-    let done = h.action(&lease, json!({"action":"accept_actual_account"})).await;
+    let done = h.action(&lease, keep(&mismatch.task)).await;
     let quota = done.task.verified_account.unwrap().neon_quota;
     assert_eq!(quota.gemini_weekly.unwrap().remaining_fraction, 0.5);
     assert_eq!(quota.gemini_5h.unwrap().remaining_fraction, 0.7);
@@ -418,7 +421,7 @@ async fn mismatches_are_explicit_and_never_steal_another_workstations_claim() {
     assert_eq!(wrong.task.actual_account_conflict_reason, Some(ConflictReason::ReservedElsewhere));
     assert!(!wrong.task.can_accept_actual_account);
     assert!(!wrong.task.actions.iter().any(|a| a == "accept_actual_account"));
-    assert_eq!(h.post("alice", &path(&t, "action"), json!({"action":"accept_actual_account"})).await.status(), 409);
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&wrong.task)).await.status(), 409);
     assert_eq!(h.reservations().await, ["d", "e"]);
     let retry = h.action(&t, json!({"action":"retry"})).await.task;
     assert_eq!(retry.expected_account.as_deref(), Some("d"));
@@ -426,12 +429,108 @@ async fn mismatches_are_explicit_and_never_steal_another_workstations_claim() {
     let mismatch = h.complete(&t, "account_mismatch", "g").await.task;
     assert!(mismatch.can_accept_actual_account);
     assert!(mismatch.actions.iter().any(|a| a == "accept_actual_account"));
-    let accepted = h.action(&t, json!({"action":"accept_actual_account"})).await;
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&wrong.task)).await.status(), 409);
+    let accepted = h.action(&t, keep(&mismatch)).await;
     assert_eq!(accepted.task.closed_reason.as_deref(), Some("completed"));
     assert_eq!(accepted.task.quota_state, QuotaState::Available);
     assert_eq!(accepted.next_actionable_task.unwrap().host, "two");
     assert_eq!(h.reservations().await, ["e"]);
     assert_eq!(h.inspector("g").await["active_workstations"][0]["host"], "one");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn pending_mismatch_is_held_without_stealing_prior_claims_and_keep_is_fenced() {
+    let Some(mut h) = Test::new().await else { return };
+    h.sql("update model_accounts set enabled=false where id > 'e'").await;
+    h.observe(presence("one", "a")).await;
+    let t = h.start(&h.next().await).await;
+    let mismatch = h.complete(&t, "account_mismatch", "e").await.task;
+    h.restart().await;
+    h.observe(presence("two", "b")).await;
+    let q = h.queue().await;
+    let second = q.tasks.iter().find(|t| t.host == "two").unwrap();
+    assert_eq!(second.wait_reason, Some(WaitReason::AllAccountsExhausted));
+    assert_eq!(h.post("alice", &path(second, "action"), json!({"action":"override_account","account_id":"e"})).await.status(), 409);
+    let retry = h.action(&t, json!({"action":"retry"})).await.task;
+    let next = h.complete(&h.start(&retry).await, "account_mismatch", "e").await.task;
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&mismatch)).await.status(), 409);
+    assert!(next.can_accept_actual_account);
+    h.action(&t, keep(&next)).await;
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn failed_verification_retires_exhausted_target_and_fresh_presence_retires_failure() {
+    let Some(h) = Test::new().await else { return };
+    h.observe(presence("one", "a")).await;
+    for (outcome, target) in [("verified", "d"), ("verification_failed", "e")] {
+        let t = h.start(&h.next().await).await;
+        assert_eq!(t.expected_account.as_deref(), Some(target));
+        let mut receipt = report(&t, outcome, target);
+        receipt["verification"]["neon_quota"] = quota(0.5, 0.);
+        let failed = h.call(&t, "complete", receipt).await.task;
+        assert_eq!(failed.failure_code, Some(FailureCode::VerificationFailed));
+        assert_eq!(h.inspector(target).await["quota_state"], "exhausted");
+        if target == "d" {
+            h.action(&failed, json!({"action":"retry"})).await;
+        }
+    }
+    let mut healed = presence("one", "a");
+    healed["neon_quota"] = quota(0.6, 0.3);
+    h.observe(healed).await;
+    assert!(h.queue().await.tasks.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn unavailable_mismatch_releases_target_and_uncertain_identity_is_disclosed() {
+    let Some(h) = Test::new().await else { return };
+    h.sql("update model_accounts set enabled=false where id > 'd'").await;
+    h.observe(presence("one", "a")).await;
+    let t = h.start(&h.next().await).await;
+    h.complete(&t, "account_mismatch", "stranger").await;
+    let mut p = presence("one", "a");
+    p["reachable"] = json!(false);
+    h.observe(p).await;
+    let mut unknown = presence("three", "c");
+    unknown["signed_in_account"] = Value::Null;
+    unknown["account_mapping"] = json!("unmapped");
+    h.observe(unknown).await;
+    h.observe(presence("two", "b")).await;
+    let next = h.next().await;
+    assert_eq!(next.host, "two");
+    assert_eq!(next.expected_account.as_deref(), Some("d"));
+    assert!(next.coverage_gaps.iter().any(|g| g.host == "three" && g.reason == "ambiguous_identity" && g.last_known_account.is_none()));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn newer_exhaustion_incident_supersedes_old_quota_until_both_windows_refresh() {
+    let Some(h) = Test::new().await else { return };
+    h.sql("update model_accounts set error_kind='quota_exhausted',error_at=now() where id='e'").await;
+    h.observe(presence("one", "e")).await;
+    assert_eq!(h.next().await.trigger_kind, Trigger::QuotaExhausted);
+    h.sql("update model_quota_latest set observed_at=now() where account_id='e' and window_key='gemini-5h'").await;
+    assert_eq!(h.next().await.quota_state, QuotaState::Exhausted);
+    h.sql("update model_quota_latest set observed_at=now() where account_id='e' and window_key='gemini-weekly'").await;
+    assert!(h.queue().await.tasks.is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn replacement_source_cannot_inherit_native_quota() {
+    let Some(h) = Test::new().await else { return };
+    let mut p = presence("one", "d");
+    p["neon_quota"] = quota(0.6, 0.8);
+    h.observe(p).await;
+    h.observe(presence("one", "a")).await;
+    assert_eq!(h.inspector("d").await["quota_state"], "available");
+    let batch = json!({"provider_id":"antigravity","provider_label":"Antigravity","provider_family":"antigravity","source_host":"one","source_user":"alice",
+        "collected_at":Utc::now(),"evidence_kinds":["account_inventory"],"accounts":[{"provider_id":"antigravity","id":"d","source_account_id":"new-d","display_name":"new-d","enabled":true}]});
+    h.post("operator", "providers/antigravity/observations", batch).await.error_for_status().unwrap();
+    assert_eq!(h.inspector("d").await["quota_state"], "unknown");
+    assert_ne!(h.next().await.recommended_account_id.as_deref(), Some("d"));
     h.finish().await;
 }
 
@@ -688,15 +787,16 @@ async fn completion_needs_current_native_proof_and_mismatch_consent_cannot_outli
     h.sql("update model_accounts set email='different@example.test' where id='e'").await;
     let mut alias = report(&t, "account_mismatch", "e");
     alias["verification"]["signed_in_display"] = json!("e@stranger.example");
-    assert!(!h.call(&t, "complete", alias).await.task.can_accept_actual_account);
-    let accept = json!({"action":"accept_actual_account"});
-    assert_eq!(h.post("alice", &path(&t, "action"), accept.clone()).await.status(), 409);
+    let alias = h.call(&t, "complete", alias).await.task;
+    assert!(!alias.can_accept_actual_account);
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&alias)).await.status(), 409);
     let t = h.start(&h.action(&t, json!({"action":"retry"})).await.task).await;
-    assert!(h.complete(&t, "account_mismatch", "g").await.task.can_accept_actual_account);
+    let actual = h.complete(&t, "account_mismatch", "g").await.task;
+    assert!(actual.can_accept_actual_account);
     let mut expired = presence("one", "g");
     expired["auth_state"] = json!("expired");
     h.observe(expired).await;
-    assert_eq!(h.post("alice", &path(&t, "action"), accept).await.status(), 409);
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&actual)).await.status(), 409);
     h.finish().await;
 }
 
@@ -704,23 +804,24 @@ async fn completion_needs_current_native_proof_and_mismatch_consent_cannot_outli
 async fn mismatch_needs_eligible_verified_identity_and_explicit_consent() {
     let Some(h) = Test::new().await else { return };
     h.observe(presence("one", "a")).await;
-    let accept = json!({"action":"accept_actual_account"});
     let mut t = h.start(&h.next().await).await;
     let mut unknown = report(&t, "account_mismatch", "stranger");
     unknown["verification"]["signed_in_display"] = json!("stranger@example.test");
     let mismatch = h.call(&t, "complete", unknown).await.task;
     assert_eq!(mismatch.actual_signed_in_account.as_deref(), Some("stranger"));
     assert_eq!(mismatch.actual_account_conflict_reason, Some(ConflictReason::UnknownAccount));
-    assert_eq!(h.post("alice", &path(&t, "action"), accept.clone()).await.status(), 409);
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&mismatch)).await.status(), 409);
     t = h.start(&h.action(&t, json!({"action":"retry"})).await.task).await;
     let mut empty = report(&t, "account_mismatch", "e");
     empty["verification"]["neon_quota"] = quota(0.5, 0.);
-    assert_eq!(h.call(&t, "complete", empty).await.task.actual_account_conflict_reason, Some(ConflictReason::QuotaExhausted));
-    assert_eq!(h.post("alice", &path(&t, "action"), accept.clone()).await.status(), 409);
+    let empty = h.call(&t, "complete", empty).await.task;
+    assert_eq!(empty.actual_account_conflict_reason, Some(ConflictReason::QuotaExhausted));
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&empty)).await.status(), 409);
     t = h.start(&h.action(&t, json!({"action":"retry"})).await.task).await;
     h.observe(presence("two", "g")).await;
-    assert_eq!(h.complete(&t, "account_mismatch", "g").await.task.actual_account_conflict_reason, Some(ConflictReason::ActiveElsewhere));
-    assert_eq!(h.post("alice", &path(&t, "action"), accept).await.status(), 409);
+    let active = h.complete(&t, "account_mismatch", "g").await.task;
+    assert_eq!(active.actual_account_conflict_reason, Some(ConflictReason::ActiveElsewhere));
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&active)).await.status(), 409);
     h.observe(presence("one", "g")).await;
     assert_eq!(h.queue().await.tasks[0].failure_code, Some(FailureCode::AccountMismatch));
     let retry = h.action(&t, json!({"action":"retry"})).await.task;
@@ -1109,7 +1210,7 @@ async fn mismatch_consent_rechecks_live_inventory_and_offline_holds() {
     ] {
         h.sql(sql).await;
         assert_eq!(h.queue().await.tasks[0].actual_account_conflict_reason, Some(reason));
-        assert_eq!(h.post("alice", &path(&t, "action"), json!({"action":"accept_actual_account"})).await.status(), 409);
+        assert_eq!(h.post("alice", &path(&t, "action"), keep(&actual)).await.status(), 409);
     }
     h.sql("update model_quota_latest set remaining_percent=50 where account_id='h'").await;
     let mut p = presence("private", "h");
@@ -1118,12 +1219,12 @@ async fn mismatch_consent_rechecks_live_inventory_and_offline_holds() {
     let q = h.queue().await;
     assert_eq!(q.tasks[0].actual_account_conflict_reason, Some(ConflictReason::HeldOfflineElsewhere));
     assert!(!q.tasks[0].can_accept_actual_account);
-    assert_eq!(h.post("alice", &path(&t, "action"), json!({"action":"accept_actual_account"})).await.status(), 409);
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&actual)).await.status(), 409);
     let mut p = presence("private", "h");
     p["auth_state"] = json!("suspended");
     h.observe(p).await;
     assert_eq!(h.queue().await.tasks[0].actual_account_conflict_reason, Some(ConflictReason::Suspended));
-    assert_eq!(h.post("alice", &path(&t, "action"), json!({"action":"accept_actual_account"})).await.status(), 409);
+    assert_eq!(h.post("alice", &path(&t, "action"), keep(&actual)).await.status(), 409);
     h.finish().await;
 }
 

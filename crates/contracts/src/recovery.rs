@@ -210,7 +210,10 @@ pub enum Action {
     OverrideAccount {
         account_id: String,
     },
-    AcceptActualAccount {},
+    AcceptActualAccount {
+        account_id: String,
+        verified_at: DateTime<Utc>,
+    },
     Retry {},
     CancelApproval {
         lease_id: Uuid,

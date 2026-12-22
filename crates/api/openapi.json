@@ -949,9 +949,12 @@
       },
       "RecoveryAction": {
         "type":"object","required":["action"],"additionalProperties":false,
+        "if":{"properties":{"action":{"const":"accept_actual_account"}}},
+        "then":{"required":["account_id","verified_at"]},
         "properties":{
           "action":{"enum":["prioritize","skip","cancel","snooze","override_account","accept_actual_account","retry","cancel_approval","ack_notification"]},
           "preset":{"enum":["15m","1h","tomorrow","until_reset"],"description":"For snooze, supply either a preset or a future resume_after. Tomorrow means 09:00 UTC."},
+          "verified_at":{"type":"string","format":"date-time","description":"Echo the mismatch verification time together with the displayed actual account ID. Stale consent returns 409."},
           "resume_after":{"type":"string","format":"date-time"},"account_id":{"type":"string"},"lease_id":{"type":"string","format":"uuid"}
         }
       },

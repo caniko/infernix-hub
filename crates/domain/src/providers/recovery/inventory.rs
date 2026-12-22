@@ -57,6 +57,9 @@ impl Account {
     }
 
     pub fn quota(&self, now: DateTime<Utc>) -> QuotaState {
+        if self.exhausted_at.is_some_and(|at| self.windows.iter().any(|w| w.is_none_or(|sample| sample.at <= at))) {
+            return QuotaState::Exhausted;
+        }
         let mut available = 0;
         let mut stale = false;
         for s in self.windows.iter().flatten() {
@@ -159,6 +162,7 @@ impl Station {
             None => "missing_presence",
             Some(_) if !self.reachable => "offline_host",
             Some(at) if now - at >= Duration::minutes(5) => "stale_presence",
+            _ if self.auth_state == AuthState::Ambiguous => "ambiguous_identity",
             _ => return None,
         };
         Some(CoverageGap {
@@ -312,9 +316,7 @@ impl Pool {
         if !a.usable(&task.unix_user) {
             return Some(Disabled);
         }
-        if a.cooldown_until.is_some_and(|until| until > now)
-            || a.exhausted_at.is_some_and(|at| a.windows.iter().flatten().any(|w| w.at <= at))
-        {
+        if a.cooldown_until.is_some_and(|until| until > now) {
             return Some(QuotaExhausted);
         }
         match a.quota(now) {

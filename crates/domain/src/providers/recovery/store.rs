@@ -70,12 +70,11 @@ pub(super) async fn presence(db: &mut PgConnection, p: &Presence, id: Option<&st
     Ok(result.rows_affected() == 1)
 }
 
-// A verified alternative has fresh windows but is not the workstation's
-// accepted binding. Leave last_seen_at, identity and reservations untouched.
-pub(super) async fn mismatch_quota(db: &mut PgConnection, t: &RecoveryTask, id: &str, now: DateTime<Utc>, quota: NeonQuota) -> DResult<()> {
+// Store measured windows without accepting an unapproved workstation binding.
+pub(super) async fn receipt_quota(db: &mut PgConnection, t: &RecoveryTask, id: &str, now: DateTime<Utc>, quota: NeonQuota) -> DResult<()> {
     let samples = super::inventory::samples(&t.provider_id, now, Some(quota))?;
     sqlx::query(
-        "update provider_workstation_presence set quota=jsonb_set(quota,array[$4],$5)
+        "update provider_workstation_presence set quota=jsonb_set(quota,array[$4],coalesce(quota -> $4::text,'{}') || $5::jsonb)
          where provider_id=$1 and host=$2 and unix_user=$3",
     )
     .bind(&t.provider_id)
