@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 use zbus::{Message, zvariant::Value};
 
-use crate::policy::{Badge, Horizon, Notifications, Toast};
+use crate::notifications::{Badge, Horizon, Notifications, Toast};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Input {
@@ -42,7 +42,10 @@ impl Tray for Item {
         env!("CARGO_PKG_NAME").into()
     }
     fn title(&self) -> String {
-        format!("Sign-in recovery: {} pending · {} snoozed", self.badge.pending, self.badge.muted)
+        format!(
+            "Sign-in recovery: {} actionable · {} queued · {} waiting or snoozed",
+            self.badge.actionable_count, self.badge.queued, self.badge.muted
+        )
     }
     fn status(&self) -> Status {
         if self.badge.urgent { Status::NeedsAttention } else { Status::Active }
@@ -61,12 +64,26 @@ impl Tray for Item {
     }
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut menu = vec![
-            entry("Open Personal Console", || Input::Open),
+            entry("Review & Continue", || Input::Open),
             StandardItem { label: self.title(), enabled: false, ..Default::default() }.into(),
         ];
-        for &(id, ref host) in &self.badge.snoozable {
-            let submenu = Horizon::MENU.into_iter().map(|(h, label)| entry(label, move || Input::Snooze(id, h))).collect();
-            menu.push(SubMenu { label: format!("Snooze {host}"), submenu, ..Default::default() }.into());
+        for task in &self.badge.entries {
+            if !task.snoozable {
+                menu.push(entry(&task.label, || Input::Open));
+                continue;
+            }
+            let id = task.id;
+            let submenu = Horizon::MENU
+                .into_iter()
+                .map(|(h, label)| {
+                    if h == Horizon::UntilReset && task.reset.is_none() {
+                        StandardItem { label: label.into(), enabled: false, ..Default::default() }.into()
+                    } else {
+                        entry(label, move || Input::Snooze(id, h))
+                    }
+                })
+                .collect();
+            menu.push(SubMenu { label: format!("{} · Snooze", task.label), submenu, ..Default::default() }.into());
         }
         menu.push(entry("Quit", || Input::Quit));
         menu
@@ -79,7 +96,7 @@ fn badge_icon(badge: &Badge) -> Icon {
     const GLYPHS: [u16; 11] = [0o75557, 0o26227, 0o71747, 0o71717, 0o55711, 0o74717, 0o74757, 0o71111, 0o75757, 0o75717, 0o02720];
     let mut icon = Icon { width: 32, height: 32, data: vec![0; 32 * 32 * 4] };
     let color = if badge.urgent { [255, 170, 56, 20] } else { [255, 53, 78, 99] };
-    let label = if badge.pending > 99 { "99+".into() } else { badge.pending.to_string() };
+    let label = if badge.actionable_count > 99 { "99+".into() } else { badge.actionable_count.to_string() };
     let scale = if label.len() == 3 { 2 } else { 3 };
     let left = (32 - (label.len() * 4 - 1) * scale) / 2;
     for (i, pixel) in icon.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -119,10 +136,15 @@ impl Desktop {
 }
 
 impl Notifications for Desktop {
-    async fn notify(&self, replace: u32, toast: &Toast) -> Result<u32> {
-        let hints = HashMap::from([("urgency", Value::U8(u8::from(replace == 0))), ("suppress-sound", Value::Bool(replace != 0))]);
+    async fn notify(&self, replace: u32, toast: &Toast, ring: bool) -> Result<u32> {
+        let hints = HashMap::from([
+            ("urgency", Value::U8(u8::from(ring))),
+            ("suppress-sound", Value::Bool(!ring)),
+            ("x-canonical-private-synchronous", Value::from(toast.tag.as_str())),
+            ("x-dunst-stack-tag", Value::from(toast.tag.as_str())),
+        ]);
         let body = toast.body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let actions = ["default", "Open Personal Console", "ack", "Acknowledge"];
+        let actions = ["default", "Review & Continue", "ack", "Acknowledge"];
         let args = ("Fleetix Hub", replace, "dialog-password", &toast.title, body, &actions[..], hints, 0i32);
         Ok(self.0.call("Notify", &args).await?)
     }
@@ -151,8 +173,8 @@ pub fn signal(message: Message) -> Option<Input> {
     }
 }
 
-// The console itself forwards --workspace to its existing activation socket.
-// No task data, credential or login command belongs in this launch request.
+// Only the desktop wrapper selects the member credential; never forward
+// task data, OAuth parameters or the restricted notification credential.
 pub fn console() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("fleetix-hub-desktop");
     command.args(["--workspace", "today"]).env_remove("HUB_RECOVERY_TRAY_TOKEN_FILE");

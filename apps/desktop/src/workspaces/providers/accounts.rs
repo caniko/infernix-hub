@@ -257,7 +257,7 @@ pub(super) fn Accounts(providers: Vec<ProviderSummary>) -> Element {
             }
         } else {
             if recovery_visible {
-                recovery::QueuePanel { member: false, table: true, mask: settings.mask_emails }
+                recovery::QueuePanel { member: false, notifications: false, mask: settings.mask_emails }
             }
             div { id: "accounts-connect", class: "stack", hidden: !connecting(),
                 if connecting() {

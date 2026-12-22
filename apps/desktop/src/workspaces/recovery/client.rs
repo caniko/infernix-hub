@@ -14,6 +14,7 @@ pub(super) struct Personal {
     pub origin: String,
     pub token: String,
     pub socket: Option<PathBuf>,
+    pub bridge_token_file: Option<PathBuf>,
 }
 
 impl Personal {
@@ -23,31 +24,38 @@ impl Personal {
             return None;
         }
         let token = std::env::var("HUB_TOKEN").ok().filter(|s| !s.is_empty())?;
-        let socket = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("canix/agy-login.sock"));
-        Some(Self { hub, origin: base.trim_end_matches('/').to_owned(), token, socket })
+        let socket = std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("canix/agy-login-bridge.sock"));
+        let bridge_token_file = socket.as_ref().map(|path| path.with_extension("token"));
+        Some(Self { hub, origin: base.trim_end_matches('/').to_owned(), token, socket, bridge_token_file })
     }
 
     pub async fn queue(&self) -> Result<RecoveryQueue, UiError> {
         api::timed(self.hub.get("/me/recovery/queue")).await
     }
 
-    async fn post(&self, id: Uuid, op: &str, body: serde_json::Value) -> Result<RecoveryTask, UiError> {
-        let response: Decision = api::timed(self.hub.post(&format!("/me/recovery/tasks/{id}/{op}"), &body)).await?;
-        Ok(response.task)
+    pub(super) async fn post(&self, id: Uuid, op: &str, body: serde_json::Value) -> Result<Decision, UiError> {
+        api::timed(self.hub.post(&format!("/me/recovery/tasks/{id}/{op}"), &body)).await
     }
 
     // Only called by the click handler. Recheck the lease against what the
     // person actually saw: a poll, a different console or a returning PC can
     // change the recommendation or the coverage disclosure during /start.
-    pub async fn submit(&self, shown: &RecoveryTask, command: Command) -> Result<RecoveryTask, &'static str> {
+    pub async fn submit(&self, shown: &RecoveryTask, command: Command) -> Result<Decision, &'static str> {
         let stale = "The queue changed. Check the workstation and account again.";
         if !matches!(command, Command::Start) {
+            if let Command::Cancel(attempt) = command {
+                return self.cancel_run(shown.id, attempt).await;
+            }
             return self
                 .post(shown.id, "action", command.body())
                 .await
                 .map_err(|_| "Couldn't apply that action. Check the queue and retry.");
         }
-        let task = self.post(shown.id, "start", json!({})).await.map_err(|_| stale)?;
+        if shown.recovery_state != RecoveryState::ActionRequired || shown.provider_id != "antigravity" {
+            return Err(stale);
+        }
+        let decision = self.post(shown.id, "start", json!({})).await.map_err(|_| stale)?;
+        let task = &decision.task;
         let Some(lease) = task.lease_id.filter(|_| task.id == shown.id && task.recovery_state == RecoveryState::AwaitingApproval) else {
             return Err(stale);
         };
@@ -55,7 +63,7 @@ impl Personal {
             || task.unix_user != shown.unix_user
             || task.expected_account != shown.expected_account
             || task.recommended_account_id != shown.recommended_account_id
-            || task.trigger != shown.trigger
+            || task.trigger_kind != shown.trigger_kind
             || task.current_account_id != shown.current_account_id
             || task.coverage_gaps != shown.coverage_gaps
             || task.lease_expires_at.is_none_or(|at| at <= Utc::now())
@@ -64,7 +72,7 @@ impl Personal {
             self.release(task.id, lease).await?;
             return Err(stale);
         }
-        Ok(task)
+        Ok(decision)
     }
 
     async fn release(&self, id: Uuid, lease: Uuid) -> Result<(), &'static str> {
@@ -80,38 +88,6 @@ impl Personal {
             return Err(message);
         }
         Ok(())
-    }
-
-    async fn request_launch(&self, task: &RecoveryTask, lease: Uuid) -> Result<(), &'static str> {
-        let unavailable = "Can't reach this desktop’s sign-in service. Check the desktop session and try again.";
-        let socket = self.socket.as_ref().filter(|s| s.is_absolute()).ok_or(unavailable)?;
-        let expected = task.expected_account.as_deref().filter(|s| !s.is_empty()).ok_or("Missing Google account. Refresh the queue.")?;
-        // The user-session service owns the browser, verification and /complete.
-        // No Hub credentials, command strings or callback data cross this socket.
-        let descriptor = json!({"task_id":task.id, "attempt_id":lease, "target_host":task.host,
-            "target_user":task.unix_user, "expected_account":expected});
-        // The socket answers only after the native flow posts /complete.
-        // Use a dedicated, credential-free client with no network fallback.
-        let response = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .unix_socket(socket.as_path())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(315))
-            .build()
-            .map_err(|_| unavailable)?
-            .post("http://localhost/launch")
-            .header("Origin", &self.origin)
-            .json(&descriptor)
-            .send()
-            .await
-            .map_err(|_| unavailable)?;
-        match response.status().as_u16() {
-            204 => Ok(()),
-            400 => Err("Invalid sign-in target. Refresh the queue before retrying."),
-            409 => Err("The desktop is busy or this approval expired. Check your browser before retrying."),
-            _ => Err(unavailable),
-        }
     }
 
     // Closed tasks are absent from GET /queue. Only a committed event (or
@@ -161,6 +137,7 @@ impl Personal {
 pub(super) enum Command {
     Start,
     Cancel(Uuid),
+    Acknowledge,
     Prioritize,
     Skip,
     Retry,
@@ -170,16 +147,18 @@ pub(super) enum Command {
 }
 
 impl Command {
-    fn body(&self) -> serde_json::Value {
-        match self {
-            Self::Start => json!({}),
-            Self::Cancel(id) => json!({"action":"cancel_approval", "lease_id":id}),
-            Self::Prioritize => json!({"action":"prioritize"}),
-            Self::Skip => json!({"action":"skip"}),
-            Self::Retry => json!({"action":"retry"}),
-            Self::Override(id) => json!({"action":"override_account", "account_id":id}),
-            Self::Snooze(at) => json!({"action":"snooze", "resume_after":at}),
-            Self::Keep => json!({"action":"accept_actual_account"}),
-        }
+    pub(super) fn body(&self) -> serde_json::Value {
+        let action = match self {
+            Self::Start => return json!({}),
+            Self::Cancel(id) => Action::CancelApproval { lease_id: *id },
+            Self::Acknowledge => Action::AckNotification {},
+            Self::Prioritize => Action::Prioritize {},
+            Self::Skip => Action::Skip {},
+            Self::Retry => Action::Retry {},
+            Self::Override(id) => Action::OverrideAccount { account_id: id.clone() },
+            Self::Snooze(at) => Action::Snooze { preset: None, resume_after: Some(*at) },
+            Self::Keep => Action::AcceptActualAccount {},
+        };
+        json!(action)
     }
 }

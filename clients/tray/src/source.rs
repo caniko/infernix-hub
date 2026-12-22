@@ -1,15 +1,13 @@
 use std::{io, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
-use contracts::recovery::{Decision, RecoveryDomainEvent};
+use contracts::recovery::Decision;
 use futures_util::{StreamExt, TryStreamExt};
 use reqwest::{
     Client, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
     redirect::Policy,
 };
-use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio_util::{
     codec::{FramedRead, LinesCodec},
@@ -17,20 +15,7 @@ use tokio_util::{
 };
 use uuid::Uuid;
 
-use crate::policy::Queue;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Action {
-    AckNotification,
-    Snooze { resume_after: DateTime<Utc> },
-}
-
-pub trait RecoveryQueueSource {
-    async fn queue(&self) -> Result<Queue>;
-    async fn events(&self, dirty: &mpsc::Sender<()>) -> Result<()>;
-    async fn action(&self, id: Uuid, action: Action) -> Result<Decision>;
-}
+use crate::notifications::{Action, Queue, RecoveryNotificationEvent, RecoveryQueueReadPort};
 
 pub struct Personal {
     root: String,
@@ -48,19 +33,14 @@ impl Personal {
         let file = std::env::var_os("HUB_RECOVERY_TRAY_TOKEN_FILE")
             .context("set HUB_RECOVERY_TRAY_TOKEN_FILE to a personal recovery credential")?;
         let token = std::fs::read_to_string(file)?;
-        let origin = std::env::var("HUB_URL").context("set HUB_URL to the Hub origin")?;
-        Self::connect(&origin, token.trim(), std::env::var("HUB_RECOVERY_VPN_ORIGIN").ok().as_deref())
+        Self::new(&std::env::var("HUB_URL").context("set HUB_URL to the Hub origin")?, token.trim())
     }
 
-    #[cfg(test)]
-    pub(crate) fn new(origin: &str, token: &str) -> Result<Self> {
-        Self::connect(origin, token, None)
-    }
-
-    fn connect(origin: &str, token: &str, vpn: Option<&str>) -> Result<Self> {
+    fn origin(origin: &str) -> Result<Url> {
         let url = Url::parse(origin)?;
         let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let private_vpn = vpn == Some(origin)
+        let vpn = std::env::var("HUB_RECOVERY_VPN_ORIGIN").ok();
+        let private_vpn = vpn.as_deref() == Some(origin)
             && url.host_str().and_then(|host| host.parse::<std::net::Ipv4Addr>().ok()).is_some_and(|ip| ip.is_private());
         ensure!(
             (url.scheme() == "https" || ((local || private_vpn) && url.scheme() == "http"))
@@ -72,6 +52,11 @@ impl Personal {
                 && url.fragment().is_none(),
             "expected a secure Hub origin, not an endpoint"
         );
+        Ok(url)
+    }
+
+    pub(crate) fn new(origin: &str, token: &str) -> Result<Self> {
+        let url = Self::origin(origin)?;
         ensure!(!token.is_empty() && !token.contains(char::is_whitespace), "invalid personal credential");
         let mut bearer = HeaderValue::from_str(&format!("Bearer {token}"))?;
         bearer.set_sensitive(true);
@@ -103,29 +88,32 @@ pub fn denied(error: &anyhow::Error) -> bool {
     )
 }
 
-impl RecoveryQueueSource for Personal {
+impl RecoveryQueueReadPort for Personal {
     async fn queue(&self) -> Result<Queue> {
         let response = self.client.get(format!("{}/queue", self.root)).timeout(TIMEOUT).send().await?;
         Ok(success(response)?.json().await?)
     }
 
     async fn action(&self, id: Uuid, action: Action) -> Result<Decision> {
-        let response = self.client.post(format!("{}/tasks/{id}/action", self.root)).timeout(TIMEOUT).json(&action).send().await?;
+        let body = contracts::recovery::Action::from(action);
+        let response = self.client.post(format!("{}/tasks/{id}/action", self.root)).timeout(TIMEOUT).json(&body).send().await?;
         Ok(success(response)?.json().await?)
     }
+}
 
-    async fn events(&self, dirty: &mpsc::Sender<()>) -> Result<()> {
+impl Personal {
+    pub async fn events(&self, dirty: &mpsc::Sender<Option<RecoveryNotificationEvent>>) -> Result<()> {
         let response = self.client.get(format!("{}/events", self.root)).header("accept", "text/event-stream").send().await?;
         let bytes = success(response)?.bytes_stream().map_err(io::Error::other);
         let mut lines = FramedRead::new(StreamReader::new(bytes), LinesCodec::new_with_max_length(1024 * 1024));
         // Subscribe before fetching. On every reconnect the snapshot covers
         // the gap, including tasks removed while the stream was down.
-        let _ = dirty.try_send(());
+        dirty.send(None).await?;
         while let Some(line) = lines.next().await {
             // Axum's json_data writes one JSON data line per recovery event.
             if let Some(data) = line?.strip_prefix("data:") {
-                let _: RecoveryDomainEvent = serde_json::from_str(data)?;
-                let _ = dirty.try_send(());
+                let event: RecoveryNotificationEvent = serde_json::from_str(data)?;
+                dirty.send(Some(event)).await?;
             }
         }
         Ok(())

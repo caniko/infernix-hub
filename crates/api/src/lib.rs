@@ -350,20 +350,23 @@ pub async fn run(settings: bootstrap::Settings, packs: Vec<Box<dyn Pack>>) -> an
         None => Vec::new(),
     };
     let activity = Arc::new(paperclip_activity::Monitor::default());
+    let recovery_wake = tokio::sync::watch::Sender::new(());
     if !settings.no_worker {
         state.mail_calendar.spawn(state.hub.clone());
         if let Ok(mut states) = state.hub.feeds.write() {
             *states = feeds::pending_states(&feeds);
         }
         tokio::spawn(feeds::run(state.hub.clone(), feeds));
-        tokio::spawn(providers::run_loop(state.hub.clone()));
+        tokio::spawn(providers::run_loop(state.hub.clone(), recovery_wake.clone()));
         tokio::spawn(paperclip_activity::run(state.hub.clone(), activity.clone()));
         spawn_worker(&state.hub, Duration::from_secs(2));
         tokio::spawn(notify_loop(state.hub.clone(), state.fleet_status_file.clone(), state.secret_inventory_file.clone()));
     }
     let listener = tokio::net::TcpListener::bind(&settings.bind).await.with_context(|| format!("binding {}", settings.bind))?;
     tracing::info!(bind = %settings.bind, "listening");
-    axum::serve(listener, router_with_activity(state, routes, activity))
+    let router = router_with_activity(state, routes, activity);
+    let router = if settings.no_worker { router } else { router.layer(axum::Extension(recovery_wake)) };
+    axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

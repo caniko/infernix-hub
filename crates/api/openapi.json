@@ -848,7 +848,7 @@
       },
       "RecoveryMeasurement": {
         "type":"object", "additionalProperties":false, "required":["remaining_fraction"],
-        "properties":{"remaining_fraction":{"type":"number","minimum":0,"maximum":1},"reset_time":{"type":["string","null"],"format":"date-time"}}
+        "properties":{"remaining_fraction":{"type":["number","null"],"maximum":1,"description":"Null means unobserved, zero or less means exhausted until reset."},"reset_time":{"type":["string","null"],"format":"date-time"}}
       },
       "NeonQuota": {
         "type":["object","null"], "additionalProperties":false, "required":["state"],
@@ -860,33 +860,62 @@
       },
       "ProviderPresence": {
         "type":"object", "additionalProperties":false,
-        "required":["schema_version","provider_id","host","unix_user","observed_at","agy_installed","keyring_state","auth_state"],
+        "required":["account_mapping","provider_id","host","unix_user","observed_at","agy_installed","keyring_state","auth_state"],
         "properties":{
-          "schema_version":{"const":1},"provider_id":{"type":"string"},"host":{"type":"string"},"unix_user":{"type":"string"},
+          "account_mapping":{"enum":["matched","ambiguous","unmapped","none"]},"provider_id":{"type":"string"},"host":{"type":"string"},"unix_user":{"type":"string"},
           "observed_at":{"type":"string","format":"date-time"},"agy_installed":{"type":"boolean"},"reachable":{"type":"boolean"},
           "keyring_state":{"enum":["unlocked","locked","unavailable"]},
-          "auth_state":{"enum":["authenticated","unauthenticated","expired","ambiguous","suspended","unknown","probe_failed"]},
-          "signed_in_account":{"type":["string","null"]},"signed_in_email":{"type":["string","null"],"format":"email"},
+          "auth_state":{"enum":["authenticated","unauthenticated","expired","ambiguous","suspended","unknown"]},
+          "signed_in_account":{"type":["string","null"]},"signed_in_display":{"type":["string","null"],"format":"email"},
           "neon_quota":{"$ref":"#/components/schemas/NeonQuota"}
         }
       },
-      "RecoveryQuotaSnapshot": {
-        "type":"object","properties":{
-          "remaining_5h_percent":{"type":["number","null"]},"weekly_remaining_percent":{"type":["number","null"]},
-          "weekly_reset_at":{"type":["string","null"],"format":"date-time"}
+      "RecoveryAccount": {
+        "type":"object","required":["account_id","quota_state","neon_quota"],
+        "properties":{
+          "account_id":{"type":"string"},"quota_state":{"enum":["available","exhausted","stale","unknown"]},
+          "neon_quota":{"$ref":"#/components/schemas/NeonQuota"}
+        }
+      },
+      "OperatorRecovery": {
+        "type":"object","required":["tasks","workstations","accounts","history"],
+        "properties":{
+          "tasks":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryTask"}},
+          "workstations":{"type":"array","items":{"type":"object","properties":{
+            "host":{"type":"string"},"unix_user":{"type":"string"},"reachable":{"type":"boolean"},
+            "last_seen_at":{"type":["string","null"],"format":"date-time"},"last_verified_at":{"type":["string","null"],"format":"date-time"},
+            "keyring_state":{"type":"string"},"auth_state":{"type":"string"},
+            "current_account":{"type":["string","null"]},"last_known_account":{"type":["string","null"]}
+          }}},
+          "accounts":{"type":"array","items":{"allOf":[{"$ref":"#/components/schemas/RecoveryAccount"},{"type":"object","properties":{
+            "auth_state":{"type":"string"},"recovery_state":{"type":"string"},"queue_position":{"type":["integer","null"]},
+            "last_verified_at":{"type":["string","null"],"format":"date-time"}
+          }}]}},
+          "history":{"type":"array","items":{"type":"object","properties":{
+            "event_id":{"type":"integer"},"occurred_at":{"type":"string","format":"date-time"},"actor":{"type":"string"},"event_type":{"type":"string"},
+            "provider_id":{"type":"string"},"account_id":{"type":"string"},"host":{"type":["string","null"]},"unix_user":{"type":["string","null"]},
+            "task_id":{"type":["string","null"],"format":"uuid"},"task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}
+          }}}
         }
       },
       "RecoveryTask": {
-        "type":"object", "required":["id","provider_id","host","unix_user","current_account_id","trigger","recovery_state","coverage_gaps"],
+        "type":"object", "required":["id","provider_id","host","unix_user","current_account_id","trigger_kind","recovery_state","coverage_gaps"],
         "properties":{
           "id":{"type":"string","format":"uuid"},"host":{"type":"string"},"unix_user":{"type":"string"},"provider_id":{"type":"string"},
-          "trigger":{"enum":["quota_exhausted_switch","credential_reauth"]},"current_account_id":{"type":"string"},
+          "trigger_kind":{"enum":["quota_exhausted","auth_expired","account_suspended"]},"current_account_id":{"type":"string"},
+          "explicit_target":{"type":"boolean"},"current_account":{"anyOf":[{"$ref":"#/components/schemas/RecoveryAccount"},{"type":"null"}]},
+          "recommended_account":{"anyOf":[{"$ref":"#/components/schemas/RecoveryAccount"},{"type":"null"}]},
+          "verified_account":{"anyOf":[{"$ref":"#/components/schemas/RecoveryAccount"},{"type":"null"}]},
+          "verified_at":{"type":["string","null"],"format":"date-time"},"eligible_overrides":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryAccount"}},
+          "can_accept_actual_account":{"type":"boolean"},
+          "actual_account_conflict_reason":{"enum":["unknown_account","disabled","suspended","quota_exhausted","quota_stale","active_elsewhere","held_offline_elsewhere","reserved_elsewhere",null]},
           "expected_account":{"type":["string","null"]},"recommended_account_id":{"type":["string","null"]},
           "actual_signed_in_account":{"type":["string","null"]},"quota_state":{"enum":["available","exhausted","stale","unknown"]},
           "actual_quota_valid_until":{"type":["string","null"],"format":"date-time"},"suspension_cleared_at":{"type":["string","null"],"format":"date-time"},
           "queued_at":{"type":"string","format":"date-time"},"acknowledged_at":{"type":["string","null"],"format":"date-time"},
           "auth_state":{"enum":["authenticated","unauthenticated","expired","suspended","ambiguous","unknown"]},
-          "recovery_state":{"enum":["healthy","queued","action_required","awaiting_approval","verifying","authenticated","waiting","failed"]},
+          "recovery_state":{"enum":["healthy","queued","action_required","awaiting_approval","verifying","authenticated","waiting","failed","completed","skipped","cancelled","recovered_automatically"]},
+          "snooze_until":{"type":["string","null"],"format":"date-time"},"closed_at":{"type":["string","null"],"format":"date-time"},
           "queue_position":{"type":["integer","null"]},"wait_reason":{"enum":["offline_host","keyring_locked","all_accounts_exhausted","snoozed",null]},
           "failure_code":{"enum":["account_mismatch","approval_cancelled","approval_expired","account_suspended","transport_failed","verification_failed",null]},
           "closed_reason":{"type":["string","null"]},"guidance":{"type":["string","null"]},
@@ -900,22 +929,26 @@
         }
       },
       "RecoveryDecision": {
-        "type":"object","required":["task","next_actionable_task"],
-        "properties":{"task":{"$ref":"#/components/schemas/RecoveryTask"},"next_actionable_task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}}
+        "type":"object","required":["task","next_actionable_task","next_actionable_task_id"],
+        "properties":{"task":{"$ref":"#/components/schemas/RecoveryTask"},"next_actionable_task_id":{"type":["string","null"],"format":"uuid"},"next_actionable_task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}}
       },
       "RecoveryCompletion": {
-        "type":"object", "additionalProperties":false, "required":["lease_id","host","unix_user","expected_account","outcome"],
+        "type":"object", "additionalProperties":false,"required":["attempt_id","outcome","verification"],
         "properties":{
-          "host":{"type":"string"},"unix_user":{"type":"string"},"lease_id":{"type":"string","format":"uuid"},
-          "outcome":{"enum":["verified","account_mismatch","approval_cancelled","approval_expired","keyring_locked","host_unreachable","account_suspended","transport_failed","verification_failed"]},
-          "expected_account":{"type":"string"},"signed_in_account":{"type":["string","null"]},"signed_in_email":{"type":["string","null"],"format":"email"},
-          "matched_expected":{"type":["boolean","null"]},"keyring_state":{"enum":["unlocked","locked","unavailable"]},"neon_quota":{"$ref":"#/components/schemas/NeonQuota"}
+          "attempt_id":{"type":"string","format":"uuid","description":"Lease returned by start."},
+          "outcome":{"enum":["verified","cancelled","failed"]},
+          "error_code":{"enum":[null,"account_mismatch","approval_cancelled","approval_timeout","keyring_locked","offline_host","account_suspended","bridge_error","verification_failed"]},
+          "verification":{"type":"object","additionalProperties":false,"required":["host","unix_user","auth_state"],"properties":{
+            "host":{"type":"string"},"unix_user":{"type":"string"},"auth_state":{"enum":["authenticated","unauthenticated","expired","suspended","ambiguous","unknown"]},
+            "signed_in_account":{"type":["string","null"]},"signed_in_display":{"type":["string","null"],"format":"email"},"neon_quota":{"$ref":"#/components/schemas/NeonQuota"}
+          }}
         }
       },
       "RecoveryAction": {
         "type":"object","required":["action"],"additionalProperties":false,
         "properties":{
-          "action":{"enum":["prioritize","skip","snooze","override_account","accept_actual_account","retry","cancel_approval","ack_notification"]},
+          "action":{"enum":["prioritize","skip","cancel","snooze","override_account","accept_actual_account","retry","cancel_approval","ack_notification"]},
+          "preset":{"enum":["15m","1h","tomorrow","until_reset"],"description":"For snooze, supply either a preset or a future resume_after. Tomorrow means 09:00 UTC."},
           "resume_after":{"type":"string","format":"date-time"},"account_id":{"type":"string"},"lease_id":{"type":"string","format":"uuid"}
         }
       },
@@ -2231,6 +2264,23 @@
         "responses":{"200":{"description":"Number of matched inventory accounts","content":{"application/json":{"schema":{"type":"integer"}}}}}
       }
     },
+    "/v1/providers/{id}/recovery": {
+      "get": {
+        "operationId":"provider_recovery","summary":"Operator: inspect the provider queue, workstation assignments and audit history",
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],"security":[{"bearer":[]}],
+        "responses":{"200":{"description":"Provider recovery status","content":{"application/json":{"schema":{"$ref":"#/components/schemas/OperatorRecovery"}}}},
+          "4XX":{"description":"Request rejected","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"}}}}}
+      }
+    },
+    "/v1/providers/{id}/accounts/{account_id}/recovery": {
+      "get": {
+        "operationId":"provider_account_recovery","summary":"Operator: inspect assignments, tasks and audit history for one account",
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"account_id","in":"path","required":true,"schema":{"type":"string"}}],
+        "security":[{"bearer":[]}],
+        "responses":{"200":{"description":"Account recovery status","content":{"application/json":{"schema":{"$ref":"#/components/schemas/OperatorRecovery"}}}},
+          "4XX":{"description":"Request rejected","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"}}}}}
+      }
+    },
     "/v1/providers/{id}/recovery/clear-suspension": {
       "post": {
         "operationId":"clear_provider_suspension","summary":"Operator: clear a restriction after resolving it with the provider",
@@ -2243,7 +2293,7 @@
       "get": {
         "operationId":"my_recovery_queue","summary":"Member: open tasks for your Unix user","security":[{"bearer":[]}],
         "responses":{"200":{"description":"Personal queue","content":{"application/json":{"schema":{
-          "type":"object","properties":{"tasks":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryTask"}},"next_actionable_task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}}
+          "type":"object","properties":{"tasks":{"type":"array","items":{"$ref":"#/components/schemas/RecoveryTask"}},"next_actionable_task_id":{"type":["string","null"],"format":"uuid"},"next_actionable_task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}}
         }}}}}
       }
     },

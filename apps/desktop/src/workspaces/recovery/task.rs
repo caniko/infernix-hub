@@ -7,61 +7,96 @@ fn expected(t: &RecoveryTask, mask: bool) -> String {
     identity(t.expected_account.as_ref().or(t.recommended_account_id.as_ref()).unwrap_or(&t.current_account_id), mask)
 }
 
-pub(super) fn confirmation(item: &RecoveryTask, mask: bool) -> String {
-    let t = item;
-    let account = if t.closed_reason.as_deref() == Some("accepted_actual_account") {
-        t.actual_signed_in_account.as_deref().map(|name| identity(name, mask))
-    } else {
-        None
+pub(super) fn badges(auth: AuthState, quota: QuotaState, state: RecoveryState, reset: Option<String>) -> Element {
+    let auth = match auth {
+        AuthState::Authenticated => "Authenticated",
+        AuthState::Expired => "Expired",
+        AuthState::Suspended => "Suspended",
+        AuthState::Unauthenticated => "Signed out",
+        AuthState::Ambiguous => "Ambiguous",
+        AuthState::Unknown => "Unknown",
+    };
+    let balance = match quota {
+        QuotaState::Available => "Available",
+        QuotaState::Exhausted => "Exhausted",
+        QuotaState::Stale => "Stale",
+        QuotaState::Unknown => "Unknown",
+    };
+    rsx! {
+        div { class: "row", style: "flex-wrap:wrap;gap:6px",
+            Chip { label: format!("Auth: {auth}"), tone: Some("muted".into()) }
+            Chip { label: format!("Quota: {balance}"), tone: Some(if quota == QuotaState::Exhausted { "warn" } else { "muted" }.into()) }
+            if let Some(text) = reset { span { class: "form-help", "{text}" } }
+            Chip { label: format!("Recovery: {}", label(state)), tone: Some(match state {
+                Failed => "bad", ActionRequired => "warn", Healthy | Authenticated => "ok", _ => "muted"
+            }.into()) }
+        }
     }
-    .unwrap_or_else(|| expected(t, mask));
-    let mut text = format!("Signed in as {account} on {}", t.host);
-    if let Some(percent) = item.verified_quota.weekly_remaining_percent {
-        text.push_str(&format!(" · {percent:.0}% weekly remaining"));
-    }
-    if let Some(percent) = item.verified_quota.remaining_5h_percent {
-        text.push_str(&format!(" · {percent:.0}% 5h remaining"));
-    }
-    text
 }
 
-pub(super) fn description(t: &RecoveryTask, mask: bool, quota: &QuotaSnapshot) -> String {
+pub(super) fn meters(account: Option<&TaskAccount>) -> Element {
+    let q = account.map(|a| a.neon_quota);
+    let windows = [("gemini-5h", q.and_then(|q| q.gemini_5h)), ("gemini-weekly", q.and_then(|q| q.gemini_weekly))]
+        .map(|(name, m)| (name, m.map(|m| m.remaining_fraction * 100.), m.and_then(|m| m.reset_time)));
+    rsx! {
+        div { style: "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:10px",
+            for (name, left, reset) in windows {
+                div { class: "stack", style: "gap:3px;min-width:0",
+                    span { "{name} · " if let Some(p) = left { "{p:.0}% remaining" } else { "Quota not reported" } }
+                    if let Some(p) = left { meter { aria_label: "{name} remaining", min: "0", max: "100", value: "{p}", style: "width:100%" } }
+                    span { class: "form-help", if let Some(at) = reset { "Resets {fmt_dt(at)}" } else { "Reset not reported" } }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn confirmation(t: &RecoveryTask, mask: bool) -> String {
+    let account = t.actual_signed_in_account.as_deref().map(|name| identity(name, mask)).unwrap_or_else(|| expected(t, mask));
+    format!("Signed in as {account} on {}@{}", t.unix_user, t.host)
+}
+
+pub(super) fn description(t: &RecoveryTask, mask: bool) -> String {
     let target = expected(t, mask);
+    let current = identity(&t.current_account_id, mask);
     match t.recovery_state {
         Healthy => "Signed in, quota available".into(),
         Queued => t.queue_position.map_or_else(|| "Waiting in queue".into(), |position| format!("Queue position #{position}")),
-        ActionRequired => match t.trigger {
-            Trigger::CredentialReauth => format!("Session expired — reauthenticate {target}"),
-            Trigger::QuotaExhaustedSwitch => {
-                let mut text = format!("Quota exhausted — switch to {target}");
-                if let Some(left) = quota.weekly_remaining_percent { text.push_str(&format!(" · {left:.0}% weekly remaining")); }
-                if let Some(reset) = quota.weekly_reset_at { text.push_str(&format!(" · weekly reset {}", fmt_dt(reset))); }
-                text
-            }
+        ActionRequired => match t.trigger_kind {
+            Trigger::AuthExpired => format!("Session expired on {current}. Sign in again as {target}."),
+            Trigger::QuotaExhausted => format!("Quota exhausted on {current}. Recommended replacement: {target}"),
+            Trigger::AccountSuspended => format!("{current} is suspended and excluded. Recommended replacement: {target}"),
         },
-        AwaitingApproval => format!("Complete sign-in for {target} in your browser"),
-        Verifying => "Checking signed-in Google account and Neon 5h/weekly quota…".into(),
+        AwaitingApproval => format!("Complete Google sign-in in your browser for {target} on {}@{}", t.unix_user, t.host),
+        Verifying => "Verifying signed-in Google account and Neon quota...".into(),
         Authenticated => format!("Signed in as {target}"),
         Waiting => match t.wait_reason {
             Some(WaitReason::OfflineHost) => "PC offline".into(),
-            Some(WaitReason::KeyringLocked) => "Desktop keyring locked".into(),
-            Some(WaitReason::AllAccountsExhausted) => t.resume_after.map_or_else(|| "All accounts exhausted".into(), |at| format!("All accounts exhausted — earliest reset {}", fmt_dt(at))),
+            Some(WaitReason::KeyringLocked) => format!("Desktop keyring locked — unlock desktop session on {}", t.host),
+            Some(WaitReason::AllAccountsExhausted) => t.resume_after.map_or_else(
+                || "All eligible accounts exhausted".into(),
+                |at| format!("All eligible accounts exhausted — earliest reset at {}", fmt_dt(at)),
+            ),
             Some(WaitReason::Snoozed) => t.resume_after.map_or_else(|| "Snoozed".into(), |at| format!("Snoozed until {}", fmt_dt(at))),
             None => "Waiting for workstation status".into(),
         },
         Failed => match t.failure_code {
             Some(FailureCode::AccountMismatch) => {
                 let actual = identity(t.actual_signed_in_account.as_deref().unwrap_or("a different account"), mask);
-                format!("Signed into {actual} instead of {target}")
+                format!("Signed into {actual}, expected {target}.")
             }
-            Some(FailureCode::AccountSuspended) if t.suspension_cleared_at.is_none() =>
-                "Excluded — Google or Antigravity has restricted this account. Resolve the restriction and ask an operator to clear the suspension before retrying.".into(),
+            Some(FailureCode::AccountSuspended) if t.suspension_cleared_at.is_none() => {
+                "Google or Antigravity has restricted this account. Resolve the restriction before retrying.".into()
+            }
             Some(FailureCode::AccountSuspended) => "Restriction cleared. Retry to verify the account.".into(),
             Some(FailureCode::ApprovalCancelled) => "Sign-in cancelled. Retry when you’re ready.".into(),
-            Some(FailureCode::ApprovalExpired) => "Approval expired. Retry to request a new sign-in.".into(),
-            Some(FailureCode::TransportFailed) => "Couldn't reach the workstation. Check its connection and retry.".into(),
+            Some(FailureCode::ApprovalExpired) => "Approval timed out. Retry and complete Google sign-in in your browser.".into(),
+            Some(FailureCode::TransportFailed) => {
+                "Sign-in bridge unavailable. Check the desktop session and workstation connection, then retry.".into()
+            }
             _ => "Couldn't verify the Google account or quota. Check the desktop session and retry.".into(),
         },
+        Completed | RecoveredAutomatically | Cancelled | Skipped => label(t.recovery_state).into(),
     }
 }
 
@@ -74,90 +109,111 @@ pub(super) fn gaps(t: &RecoveryTask, mask: bool) -> Element {
                         "{gap.host} "
                         match gap.reason.as_str() {
                             "offline_host" => "is offline",
-                            "stale_presence" => "has not checked in recently",
+                            "stale_presence" => "has not reported recently",
                             _ => "has not reported its account",
                         }
-                        if let Some(id) = &gap.last_known_account { " (keeping last-known account {identity(id, mask)} reserved)" }
+                        if let Some(id) = &gap.last_known_account { "; last known account {identity(id, mask)} is held out of recommendations" }
+                        else { " — coverage not fully verified" }
                     }
                 }
-                "Unchecked PCs could still hold another session."
             }
         }
     }
 }
 
 #[component]
-pub(super) fn TaskRow(item: RecoveryTask, mask: bool, disabled: bool, send: Callback<(Uuid, Command)>) -> Element {
+pub(super) fn TaskRow(
+    item: RecoveryTask,
+    mask: bool,
+    disabled: bool,
+    send: Callback<(RecoveryTask, Command)>,
+    notifications: bool,
+    chained: bool,
+) -> Element {
     let t = &item;
-    let id = t.id;
     let state = t.recovery_state;
     let mismatch = state == Failed && t.failure_code == Some(FailureCode::AccountMismatch);
     let suspended = t.failure_code == Some(FailureCode::AccountSuspended) && t.suspension_cleared_at.is_none();
-    let can = |action: &str| !suspended && t.actions.iter().any(|a| a == action);
-    let reset = item.quota_reset_at;
+    let can = |action: &str| t.actions.iter().any(|a| a == action);
+    let reset = t.reset(Utc::now());
     let mut choosing = use_signal(|| false);
     let mut snoozing = use_signal(|| false);
-    let submit = move |command| send.call((id, command));
+    let shown = item.clone();
+    let submit = use_callback(move |command| send.call((shown.clone(), command)));
+    let compact = chained && state == ActionRequired;
     rsx! {
-        div { class: if state == Queued { "row" } else { "stack" },
-            style: "min-width:0;gap:8px;overflow-wrap:anywhere",
-            div { class: "row",
-                strong { "{t.unix_user}@{t.host}" }
-                Chip { label: label(state).to_string(), tone: Some(if state == Failed { "bad" } else { "muted" }.into()) }
+        div { class: "stack", style: "min-width:0;gap:8px;overflow-wrap:anywhere;padding-block:10px;border-top:1px solid var(--line-subtle)",
+            strong { "{t.unix_user}@{t.host}" }
+            {badges(t.auth_state, t.quota_state, state, reset.map(|at| format!("Reset {}", fmt_dt(at))))}
+            div { role: "status", {description(t, mask)} }
+            if state == ActionRequired { {meters(t.recommended_account.as_ref().or(t.current_account.as_ref()))} }
+            if state == Authenticated { {meters(t.verified_account.as_ref())} }
+            if matches!(state, ActionRequired | Failed) { {gaps(t, mask)} }
+            if matches!(state, AwaitingApproval | Verifying) {
+                progress { aria_label: "Sign-in progress" }
+                if state == AwaitingApproval && let Some(at) = t.lease_expires_at { span { "Approval expires {fmt_dt(at)}" } }
             }
-            div { role: "status", {description(t, mask, &item.recommended_quota)} }
-            if state != Queued { {gaps(t, mask)} }
-            if !matches!(state, Verifying | Healthy | Authenticated) && !suspended {
-                div { class: "row",
+            if suspended { Chip { label: "Excluded".to_string(), tone: Some("bad".into()) } }
+            if !matches!(state, Verifying | Healthy | Authenticated) {
+                div { class: "row", style: "flex-wrap:wrap",
                     if state == ActionRequired && can("start") {
-                        button { class: "btn primary", id: "recovery-start", disabled: disabled || choosing() || snoozing(),
-                            onclick: move |_| submit(Command::Start), "Continue with Google" }
+                        button { class: "btn primary", disabled: disabled || choosing() || snoozing(),
+                            onclick: move |_| submit.call(Command::Start), "Continue with Google" }
                     }
                     if state == Queued && can("prioritize") {
-                        button { class: "btn secondary", disabled, onclick: move |_| submit(Command::Prioritize), "Prioritize" }
+                        button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Prioritize), "Prioritize" }
                     }
                     if state == AwaitingApproval && let Some(lease) = t.lease_id && can("cancel_approval") {
-                        button { class: "btn secondary", disabled, onclick: move |_| submit(Command::Cancel(lease)), "Cancel" }
+                            button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Cancel(lease)), "Cancel" }
                     }
-                    if matches!(state, Waiting | Failed) && can("retry") {
-                        button { class: "btn secondary", disabled, onclick: move |_| submit(Command::Retry),
-                            if mismatch { "Retry with {expected(t, mask)}" } else { "Retry" } }
+                    if matches!(state, Waiting | Failed) && !suspended && can("retry") {
+                        button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Retry),
+                            if mismatch { "Retry as {expected(t, mask)}" } else { "Retry" } }
                     }
-                    if mismatch && can("accept_actual_account") && item.actual_account_conflict_free
-                        && t.actual_quota_valid_until.is_none_or(|at| at > Utc::now()) && let Some(actual) = &t.actual_signed_in_account {
-                        button { class: "btn secondary", disabled, onclick: move |_| submit(Command::Keep), "Keep {identity(actual, mask)}" }
+                    if mismatch {
+                        if t.can_accept_actual_account && can("accept_actual_account")
+                            && t.actual_quota_valid_until.is_none_or(|at| at > Utc::now()) && let Some(actual) = &t.actual_signed_in_account {
+                            button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Keep), "Keep {identity(actual, mask)}" }
+                        } else {
+                            span { class: "form-help", "Cannot keep this account: " {t.actual_account_conflict_reason.map_or_else(|| "Eligibility not verified.".into(), |reason| reason.as_str().replace('_', " "))} }
+                        }
                     }
-                    if matches!(state, ActionRequired | Failed) && can("override_account") {
+                    if !compact && can("override_account") {
                         button { class: "btn secondary", disabled, aria_expanded: choosing(), onclick: move |_| { choosing.toggle(); snoozing.set(false); }, "Change account" }
                     }
                     if matches!(state, ActionRequired | Queued) && can("skip") {
-                        button { class: "btn secondary", disabled, onclick: move |_| submit(Command::Skip), "Skip" }
+                        button { class: "btn secondary", disabled, onclick: move |_| submit.call(Command::Skip), "Skip" }
                     }
-                    if matches!(state, ActionRequired | Waiting) && can("snooze") {
+                    if !compact && can("snooze") {
                         button { class: "btn secondary", disabled, aria_expanded: snoozing(), onclick: move |_| { snoozing.toggle(); choosing.set(false); }, "Snooze" }
+                    }
+                    if notifications && !compact && state != AwaitingApproval && t.acknowledged_at.is_none() {
+                        button { class: "btn ghost", disabled, onclick: move |_| submit.call(Command::Acknowledge), "Acknowledge" }
                     }
                 }
                 if choosing() {
-                    div { class: "row", role: "group", aria_label: "Replacement account",
-                        if item.eligible_overrides.is_empty() {
-                            span { "No other eligible accounts." }
-                        }
-                        for account in &item.eligible_overrides {
+                    div { class: "stack", role: "group", aria_label: "Replacement account",
+                        if item.eligible_overrides.is_empty() { span { "No other eligible accounts." } }
+                        for candidate in &item.eligible_overrides {
                             {
-                                let value = account.clone();
-                                rsx! { button { class: "btn secondary", disabled, key: "{account}",
-                                    onclick: move |_| { choosing.set(false); submit(Command::Override(value.clone())); },
-                                    "{identity(account, mask)}" } }
+                                let id = &candidate.account_id;
+                                let value = id.clone();
+                                rsx! { div { key: "{id}", class: "stack",
+                                    button { class: "btn secondary", disabled,
+                                        onclick: move |_| { choosing.set(false); submit.call(Command::Override(value.clone())); },
+                                        "{identity(id, mask)}" }
+                                    {meters(Some(candidate))}
+                                } }
                             }
                         }
                     }
                 }
                 if snoozing() {
-                    div { class: "row", role: "group", aria_label: "Snooze sign-in",
-                        for (mode, caption) in Horizon::MENU {
-                            button { class: "btn secondary", disabled: disabled || mode.deadline(Utc::now(), &Local, reset).is_none(),
+                    div { class: "row", role: "group", aria_label: "Snooze sign-in", style: "flex-wrap:wrap",
+                        for (preset, caption) in SnoozePreset::MENU {
+                            button { class: "btn secondary", disabled: disabled || preset.deadline(Utc::now(), &Local, reset).is_none(),
                                 onclick: move |_| {
-                                    if let Some(at) = mode.deadline(Utc::now(), &Local, reset) { snoozing.set(false); submit(Command::Snooze(at)); }
+                                    if let Some(at) = preset.deadline(Utc::now(), &Local, reset) { snoozing.set(false); submit.call(Command::Snooze(at)); }
                                 }, "{caption}" }
                         }
                     }

@@ -93,7 +93,7 @@ pub fn TodayView() -> Element {
                     h1 { "Needs attention" }
                     p { class: "hint", "Your review, production, and follow-up queues." }
                 }
-                super::recovery::PersonalCard {}
+                super::recovery::PersonalCard { notifications: false }
                 if let Some(error) = today.error.clone() {
                     ErrorCard { code: error.code, message: error.message }
                 }

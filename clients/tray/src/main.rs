@@ -1,31 +1,61 @@
 //! Personal sign-in alerts. Run without HUB_TOKEN/HUB_TOKEN_FILE, with
-//! HUB_URL and HUB_RECOVERY_TRAY_TOKEN_FILE. TZ selects the operator's local zone.
+//! HUB_URL and HUB_RECOVERY_TRAY_TOKEN_FILE. TZ selects the user's local zone.
 mod desktop;
-#[path = "notifications/recovery_policy.rs"]
-mod policy;
+mod notifications;
 mod source;
 #[cfg(test)]
 mod tests;
-#[path = "notifications/recovery_wake.rs"]
-mod wake;
 
-use std::time::Duration;
+use std::{pin::Pin, time::Duration};
 
 use anyhow::Result;
 use chrono::Utc;
 use desktop::{Desktop, Input, Item};
 use futures_util::StreamExt;
 use ksni::TrayMethods;
-use source::{Personal, RecoveryQueueSource};
-use tokio::{sync::mpsc, time::sleep};
-use wake::Recovery;
+use notifications::{Recovery, RecoveryNotificationEvent};
+use source::Personal;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, Sleep, sleep},
+};
 
-async fn listen(source: &impl RecoveryQueueSource, dirty: mpsc::Sender<()>) {
+const BURST: Duration = Duration::from_millis(500);
+
+async fn listen(source: &Personal, dirty: mpsc::Sender<Option<RecoveryNotificationEvent>>) -> Result<()> {
+    let mut backoff = Duration::from_secs(1);
     loop {
+        let started = Instant::now();
         if let Err(error) = source.events(&dirty).await {
+            if source::denied(&error) {
+                return Err(error);
+            }
             eprintln!("recovery stream disconnected: {error}");
         }
-        sleep(Duration::from_secs(5)).await;
+        if started.elapsed() >= Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn refresh_due(mut tick: Pin<&mut Sleep>, changes: &mut mpsc::Receiver<Option<RecoveryNotificationEvent>>, state: &mut Recovery) {
+    loop {
+        tokio::select! {
+            _ = &mut tick => return,
+            Some(change) = changes.recv() => {
+                if let Some(event) = change {
+                    state.observe(&event);
+                }
+                // Bound the burst from its first event; never postpone an
+                // earlier snooze deadline or starve a busy personal queue.
+                let deadline = Instant::now() + BURST;
+                if tick.deadline() > deadline {
+                    tick.as_mut().reset(deadline);
+                }
+            }
+        }
     }
 }
 
@@ -37,7 +67,7 @@ async fn main() -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (send, mut input) = mpsc::unbounded_channel();
     let handle = Item { badge: Default::default(), send }.assume_sni_available(true).spawn().await?;
-    let (dirty, mut changes) = mpsc::channel(1);
+    let (dirty, mut changes) = mpsc::channel(32);
     let stream = listen(&source, dirty);
     tokio::pin!(stream);
     let mut state = Recovery::default();
@@ -47,9 +77,12 @@ async fn main() -> Result<()> {
         tokio::pin!(tick);
         loop {
             let event = tokio::select! {
-                _ = &mut stream, if state.has_snapshot() => unreachable!(),
-                _ = &mut tick => break,
-                Some(()) = changes.recv() => break,
+                result = &mut stream, if state.has_snapshot() => {
+                    handle.shutdown().await;
+                    state.group.retract(&desktop).await?;
+                    return result;
+                }
+                _ = refresh_due(tick.as_mut(), &mut changes, &mut state) => break,
                 Some(action) = input.recv() => action,
                 Some(message) = signals.next() => match desktop::signal(message) {
                     Some(event) => event,
@@ -65,8 +98,13 @@ async fn main() -> Result<()> {
                 }
                 Input::Activate(id) if !state.group.active(id) => continue,
                 Input::Open | Input::Activate(_) => {
-                    tokio::spawn(async {
-                        if let Err(error) = desktop::console().status().await {
+                    let mut command = desktop::console();
+                    tokio::spawn(async move {
+                        if let Err(error) = command
+                            .status()
+                            .await
+                            .and_then(|status| if status.success() { Ok(()) } else { Err(std::io::Error::other(status.to_string())) })
+                        {
                             eprintln!("opening Personal Console: {error}");
                         }
                     });
@@ -84,14 +122,15 @@ async fn main() -> Result<()> {
                     state.group.closed(id);
                 }
                 Input::Snooze(id, mode) => {
-                    if let Err(error) = state.snooze(&source, id, mode, Utc::now()).await {
+                    if let Err(error) = state.snooze(&source, &desktop, id, mode, Utc::now()).await {
                         eprintln!("snoozing sign-in: {error}");
                     }
+                    handle.update(|item| item.badge.clone_from(&state.badge)).await;
                     break;
                 }
             }
         }
-        next = match state.refresh(&source, &desktop).await {
+        next = match state.refresh(&source, &desktop, Utc::now()).await {
             Ok(()) => state.delay(Utc::now()),
             Err(error) if source::denied(&error) => {
                 handle.shutdown().await;
