@@ -7,6 +7,7 @@ pub(super) mod tests;
 
 use std::{sync::Arc, time::Duration};
 
+use chrono::{DateTime, Utc};
 use client::{Command, Personal};
 use contracts::{
     Role,
@@ -68,14 +69,14 @@ impl Progress {
     }
 }
 
-fn visible(row: &RecoveryTask, notifications: bool) -> bool {
+fn visible(row: &RecoveryTask, notifications: bool, now: DateTime<Utc>) -> bool {
     !notifications
         || matches!(row.recovery_state, AwaitingApproval | Verifying)
-        || (row.acknowledged_at.is_none() && row.wait_reason != Some(WaitReason::Snoozed))
+        || (row.acknowledged_at.is_none() && row.snooze_until.map_or(row.wait_reason != Some(WaitReason::Snoozed), |until| until <= now))
 }
 
-fn focused(tasks: &[RecoveryTask], notifications: bool) -> Option<&RecoveryTask> {
-    tasks.iter().filter(|row| visible(row, notifications)).min_by_key(|i| match i.recovery_state {
+fn focused(tasks: &[RecoveryTask], notifications: bool, now: DateTime<Utc>) -> Option<&RecoveryTask> {
+    tasks.iter().filter(|row| visible(row, notifications, now)).min_by_key(|i| match i.recovery_state {
         AwaitingApproval => 0,
         ActionRequired => 1,
         Failed if !i.actions.is_empty() => 2,
@@ -235,7 +236,8 @@ pub(super) fn QueuePanel(member: bool, notifications: bool, mask: bool) -> Eleme
     let done = progress.completed.len();
     let count = rows.iter().filter(|i| !matches!(i.recovery_state, Waiting | Failed)).count() + done;
     let disabled = busy() || failed_read();
-    let focus = focused(&rows, notifications);
+    let now = Utc::now();
+    let focus = focused(&rows, notifications, now);
     rsx! {
         if inspection_only { inspection::OperatorQueue { mask } }
         if failed_read() || message().is_some() {
@@ -260,7 +262,7 @@ pub(super) fn QueuePanel(member: bool, notifications: bool, mask: bool) -> Eleme
                         h2 { if notifications { "Workstation sign-ins" } else { "Sign-in required" } }
                         if count > 1 && count > done { Chip { label: format!("{} of {count} workstations", done + 1), tone: Some("warn".into()) } }
                     }
-                    for row in rows.iter().filter(|row| visible(row, notifications) && (notifications || row.id == first.id || row.recovery_state == Failed)) {
+                    for row in rows.iter().filter(|row| visible(row, notifications, now) && (notifications || row.id == first.id || row.recovery_state == Failed)) {
                         TaskRow { key: "{row.id}:{row.recovery_state}", item: row.clone(), mask, disabled, send,
                             notifications, chained: done > 0 && row.id == first.id }
                     }

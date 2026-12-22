@@ -147,6 +147,42 @@ impl Test {
     }
 }
 
+#[tokio::test]
+async fn inspection_limits_each_account_and_pages_older_audit_without_repeating_events() {
+    let Some(h) = Test::new().await else { return };
+    h.sql(
+        "insert into provider_recovery_audit_events(provider_id,account_id,actor,event_type)
+         values ('antigravity','b','quiet','test');
+         insert into provider_recovery_audit_events(provider_id,account_id,actor,event_type)
+         select 'antigravity','a',n::text,'test' from generate_series(1,42) as series(n) order by series.n",
+    )
+    .await;
+    let fleet: OperatorRecovery =
+        h.get("operator", "providers/antigravity/recovery").await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(fleet.history.len(), 21);
+    assert_eq!(fleet.history.last().unwrap().actor, "quiet");
+    let detail = "providers/antigravity/accounts/a/recovery";
+    let account: OperatorRecovery = h.get("operator", detail).await.error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(account.history.len(), 20);
+    assert_eq!(account.history[0].actor, "42");
+    assert_eq!(account.history[19].actor, "23");
+    let mut before = account.history[19].event.event_id;
+    let page = |id| format!("{detail}/history/before/{id}");
+    for user in ["alice", "tray", "agent", "collector"] {
+        assert_eq!(h.get(user, &page(before)).await.status(), 403);
+    }
+    assert_eq!(h.get("operator", &format!("{}?code=bad", page(before))).await.status(), 400);
+    assert_eq!(h.get("operator", &format!("{detail}/history/before/bad")).await.status(), 400);
+    for range in [3..23, 1..3, 0..0] {
+        let rows: Vec<RecoveryAudit> = h.get("operator", &page(before)).await.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.actor.parse::<i32>().unwrap()).collect::<Vec<_>>(), range.rev().collect::<Vec<_>>());
+        if let Some(last) = rows.last() {
+            before = last.event.event_id;
+        }
+    }
+    h.finish().await;
+}
+
 fn path(t: &RecoveryTask, op: &str) -> String {
     format!("me/recovery/tasks/{}/{op}", t.id)
 }

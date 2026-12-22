@@ -655,10 +655,25 @@ async fn acknowledge_hides_only_the_notification() {
     .await
     .unwrap();
     let item = f.client.queue().await.unwrap().tasks.remove(0);
-    assert!(!visible(&item, true));
+    assert!(!visible(&item, true, Utc::now()));
     let mut today = f.mount(|| member(Workspace::Today));
     assert!(until(&mut today, "Continue with Google").await.text.contains("alice@one"));
     assert_eq!(f.starts(), 0);
+}
+
+#[test]
+fn snoozes_hide_failures_and_underlying_waits_only_in_notifications() {
+    let now = Utc::now();
+    let until = now + chrono::Duration::minutes(15);
+    for reason in [None, Some("offline_host"), Some("keyring_locked"), Some("all_accounts_exhausted")] {
+        let mut item = row("pc", if reason.is_some() { Waiting } else { Failed }, 1);
+        item["wait_reason"] = json!(reason);
+        item["snooze_until"] = json!(until);
+        let tasks = [serde_json::from_value(item).unwrap()];
+        assert!(focused(&tasks, true, now).is_none());
+        assert!(focused(&tasks, false, now).is_some());
+        assert!(focused(&tasks, true, until).is_some());
+    }
 }
 
 #[tokio::test]

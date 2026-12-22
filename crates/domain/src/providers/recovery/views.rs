@@ -90,6 +90,24 @@ impl Fleet {
     }
 }
 
+/// Older account history is read without taking the fleet's decision lock.
+pub async fn account_history(hub: &Hub, actor: &Actor, provider: &str, account: &str, before: i64) -> DResult<Vec<RecoveryAudit>> {
+    actor.require(OPERATOR)?;
+    let provider = policy(provider)?.id;
+    crate::decode(
+        sqlx::query_scalar(
+            "select to_jsonb(e) from provider_recovery_audit_events e where provider_id=$1 and event_id < $3
+             and (account_id=$2 or task->>'recommended_account_id'=$2 or task->'verified_account'->>'account_id'=$2)
+             order by event_id desc limit 20",
+        )
+        .bind(provider)
+        .bind(account)
+        .bind(before)
+        .fetch_all(&hub.db)
+        .await?,
+    )
+}
+
 pub async fn inspect(hub: &Hub, actor: &Actor, provider: &str, account: Option<&str>) -> DResult<OperatorRecovery> {
     actor.require(OPERATOR)?;
     let provider = policy(provider)?.id;
@@ -101,18 +119,16 @@ pub async fn inspect(hub: &Hub, actor: &Actor, provider: &str, account: Option<&
         return Err(DomainError::NotFound("provider account"));
     }
     fleet.save(&mut tx, "revalidation", None).await?;
-    let history = crate::decode(
-        sqlx::query_scalar(
-            "select to_jsonb(e) from provider_recovery_audit_events e where provider_id=$1
-          and ($2::text is null or account_id=$2 or task->>'recommended_account_id'=$2 or task->'verified_account'->>'account_id'=$2)
-          order by event_id desc",
-        )
-        .bind(provider)
-        .bind(account)
-        .fetch_all(&mut *tx)
-        .await?,
-    )?;
-    tx.commit().await?;
+    // Account detail also matches historical recommendations and verification
+    // snapshots. Keep that JSON search outside the writer transaction.
+    let history = if let Some(id) = account {
+        tx.commit().await?;
+        account_history(hub, actor, provider, id, i64::MAX).await?
+    } else {
+        let history = store::recent_history(&mut tx, provider).await?;
+        tx.commit().await?;
+        history
+    };
     let tasks = fleet
         .tasks
         .iter()

@@ -20,7 +20,7 @@ use engine::{close, fail, personal, present};
 pub use events::{NoopRecoveryEventSink, RecoveryEvent, RecoveryEventSink, dispatch};
 use inventory::{POLICIES, Pool, validate_quota};
 pub use store::subscribe;
-pub use views::inspect;
+pub use views::{account_history, inspect};
 
 fn owner(hub: &Hub, actor: &Actor) -> DResult<String> {
     actor.require(&[Role::Member, Role::RecoveryTray])?;

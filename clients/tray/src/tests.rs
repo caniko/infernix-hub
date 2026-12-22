@@ -54,10 +54,13 @@ impl RecoveryQueueReadPort for Mock {
         match action {
             Action::AckNotification => row["acknowledged_at"] = json!(now()),
             Action::Snooze { resume_after } => {
-                row["recovery_state"] = json!("waiting");
-                row["actions"] = json!([]);
-                row["wait_reason"] = json!("snoozed");
-                row["resume_after"] = json!(resume_after);
+                row["snooze_until"] = json!(resume_after);
+                if row["recovery_state"] != "failed" {
+                    row["recovery_state"] = json!("waiting");
+                    row["actions"] = json!([]);
+                    row["wait_reason"] = json!("snoozed");
+                    row["resume_after"] = json!(resume_after);
+                }
             }
         }
         Ok(Decision { task: serde_json::from_value(row.clone())?, next_actionable_task: None, next_actionable_task_id: None })
@@ -197,6 +200,23 @@ async fn concurrent_wakes_ring_once_and_keep_the_active_replacement() {
 }
 
 #[tokio::test]
+async fn retry_revokes_a_future_snooze_on_the_first_successful_refresh() {
+    let (mock, mut state) = (Mock::default(), Recovery::default());
+    let mut muted = task(0, "failed");
+    muted["actions"] = json!(["retry", "snooze"]);
+    mock.show(&mut state, vec![muted]).await;
+    state.snooze(&mock, &mock, Uuid::from_u128(1), Horizon::Minutes15, now()).await.unwrap();
+    assert_eq!(*mock.closes.borrow(), [73]);
+    mock.rows.replace(vec![Value::Null]);
+    assert!(state.refresh(&mock, &mock, now()).await.is_err());
+    assert_eq!((mock.popups(), state.badge.muted), (1, 1));
+    for _ in 0..2 {
+        mock.show(&mut state, vec![task(0, "action_required")]).await;
+    }
+    assert_eq!((mock.popups(), state.badge.actionable_count, state.badge.muted), (2, 1, 0));
+}
+
+#[tokio::test]
 async fn menu_targets_the_selected_workstation_and_only_offers_real_deadlines() {
     let (mock, mut state) = (Mock::default(), Recovery::default());
     let mut row = task(1, "action_required");
@@ -298,7 +318,6 @@ async fn every_snooze_revalidates_once_after_early_reconnect() {
             assert_eq!(*mock.closes.borrow(), [73]);
             assert_eq!(mock.popups(), 1);
             tokio::time::advance((resume_after - clock()).to_std().unwrap() - Duration::from_secs(1)).await;
-            mock.rows.replace(vec![active.clone()]);
             state.refresh(&mock, &mock, clock()).await.unwrap();
             assert_eq!(state.delay(clock()), Duration::from_secs(1));
             assert_eq!((mock.popups(), state.badge.actionable_count, state.badge.muted), (1, 0, 1));

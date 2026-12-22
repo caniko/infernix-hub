@@ -222,7 +222,9 @@ pub(super) async fn save(db: &mut PgConnection, fleet: &super::Fleet, actor: &st
     Ok(())
 }
 
-pub(super) async fn history(db: &mut PgConnection, provider: &str) -> DResult<BTreeMap<String, Vec<RecoveryDomainEvent>>> {
+// Use the (provider_id, account_id, event_id desc) index independently for
+// each account so a busy workstation cannot crowd out quieter accounts.
+pub(super) async fn recent_history<T: serde::de::DeserializeOwned>(db: &mut PgConnection, provider: &str) -> DResult<Vec<T>> {
     let rows = sqlx::query_scalar(
         "select to_jsonb(h) from model_accounts a cross join lateral (
             select * from provider_recovery_audit_events e where e.provider_id=a.provider_id and e.account_id=a.id order by event_id desc limit 20
@@ -231,8 +233,12 @@ pub(super) async fn history(db: &mut PgConnection, provider: &str) -> DResult<BT
     .bind(provider)
     .fetch_all(db)
     .await?;
+    crate::decode(rows)
+}
+
+pub(super) async fn history(db: &mut PgConnection, provider: &str) -> DResult<BTreeMap<String, Vec<RecoveryDomainEvent>>> {
     let mut history: BTreeMap<String, Vec<_>> = BTreeMap::new();
-    for event in crate::decode::<RecoveryDomainEvent>(rows)? {
+    for event in recent_history::<RecoveryDomainEvent>(db, provider).await? {
         history.entry(event.account_id.clone()).or_default().push(event);
     }
     Ok(history)

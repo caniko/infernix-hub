@@ -59,6 +59,16 @@ pub(super) async fn account(
     recovery::inspect(&s.hub, &a, &provider, Some(&account)).await.map(Json).map_err(err(&a))
 }
 
+pub(super) async fn account_history(
+    State(s): State<AppState>,
+    Caller(a): Caller,
+    path: Result<Path<(String, String, i64)>, axum::extract::rejection::PathRejection>,
+) -> R<Vec<RecoveryAudit>> {
+    let Path((provider, account, before)) =
+        path.map_err(|_| ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_cursor", "invalid event cursor", None))?;
+    recovery::account_history(&s.hub, &a, &provider, &account, before).await.map(Json).map_err(err(&a))
+}
+
 pub(super) async fn clear_suspension(
     State(s): State<AppState>,
     Caller(a): Caller,

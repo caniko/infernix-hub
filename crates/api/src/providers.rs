@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/providers/{id}/presence", post(recovery::presence))
         .route("/providers/{id}/recovery", get(recovery::provider))
         .route("/providers/{id}/accounts/{account_id}/recovery", get(recovery::account))
+        .route("/providers/{id}/accounts/{account_id}/recovery/history/before/{event_id}", get(recovery::account_history))
         .route("/providers/{id}/recovery/clear-suspension", post(recovery::clear_suspension))
         .route("/me/recovery/tasks/{id}/start", post(recovery::start))
         .route("/me/recovery/tasks/{id}/complete", post(recovery::complete))

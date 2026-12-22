@@ -57,12 +57,11 @@ impl Recovery {
             let resume = task
                 .resume_after
                 .filter(|_| task.wait_reason == Some(WaitReason::Snoozed) || task.recovery_state == RecoveryState::ActionRequired);
-            if let Some(at) = task.snooze_until.or(resume).or_else(|| self.deadlines.get(&task.id).copied()) {
-                if at > now {
-                    muted.insert(task.id, at);
-                } else if self.deadlines.contains_key(&task.id) {
-                    waking.insert(task.id);
-                }
+            if let Some(at) = task.snooze_until.or(resume).filter(|at| *at > now) {
+                muted.insert(task.id, at);
+            } else if self.deadlines.get(&task.id).is_some_and(|at| *at <= now) {
+                // Retry can revoke a future deadline. Only an elapsed one is a timer wake.
+                waking.insert(task.id);
             }
         }
         self.badge = Badge::default();
@@ -88,12 +87,14 @@ impl Recovery {
         if let Some(entry) = self.badge.entries.iter().find(|e| e.id == id && e.snoozable) {
             let resume_after = mode.deadline(now, &Local, entry.reset).context("no future reset or local deadline")?;
             let decision = source.action(id, Action::Snooze { resume_after }).await?;
-            if decision.task.wait_reason == Some(WaitReason::Snoozed)
+            let task = decision.task;
+            let confirmed = task.snooze_until.or_else(|| task.resume_after.filter(|_| task.wait_reason == Some(WaitReason::Snoozed)));
+            if let Some(at) = confirmed.filter(|at| *at > now)
                 && let Some(snapshot) = &self.snapshot
             {
                 // Silence immediately on confirmation, even if the following
                 // GET fails. Only a fresh GET may remove a mute or wake a task.
-                self.deadlines.insert(id, decision.task.resume_after.unwrap_or(resume_after));
+                self.deadlines.insert(id, at);
                 self.badge = Badge::default();
                 self.group.reconcile(desktop, snapshot, &mut self.badge, &self.deadlines, &HashSet::new(), now).await?;
             }

@@ -891,11 +891,14 @@
             "auth_state":{"type":"string"},"recovery_state":{"type":"string"},"queue_position":{"type":["integer","null"]},
             "last_verified_at":{"type":["string","null"],"format":"date-time"}
           }}]}},
-          "history":{"type":"array","items":{"type":"object","properties":{
+          "history":{"description":"Newest 20 events per current account for a provider, or 20 related events for a single account.","type":"array","items":{"$ref":"#/components/schemas/RecoveryAudit"}}
+        }
+      },
+      "RecoveryAudit": {
+        "type":"object","properties":{
             "event_id":{"type":"integer"},"occurred_at":{"type":"string","format":"date-time"},"actor":{"type":"string"},"event_type":{"type":"string"},
             "provider_id":{"type":"string"},"account_id":{"type":"string"},"host":{"type":["string","null"]},"unix_user":{"type":["string","null"]},
             "task_id":{"type":["string","null"],"format":"uuid"},"task":{"anyOf":[{"$ref":"#/components/schemas/RecoveryTask"},{"type":"null"}]}
-          }}}
         }
       },
       "RecoveryTask": {
@@ -2278,6 +2281,17 @@
         "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"account_id","in":"path","required":true,"schema":{"type":"string"}}],
         "security":[{"bearer":[]}],
         "responses":{"200":{"description":"Account recovery status","content":{"application/json":{"schema":{"$ref":"#/components/schemas/OperatorRecovery"}}}},
+          "4XX":{"description":"Request rejected","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"}}}}}
+      }
+    },
+    "/v1/providers/{id}/accounts/{account_id}/recovery/history/before/{event_id}": {
+      "get": {
+        "operationId":"provider_account_recovery_history","summary":"Operator: read up to 20 older account events, newest first",
+        "description":"Pass the oldest event_id from the account inspection or previous page. The cursor is exclusive. An empty page ends the history.",
+        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"account_id","in":"path","required":true,"schema":{"type":"string"}},
+          {"name":"event_id","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
+        "security":[{"bearer":[]}],
+        "responses":{"200":{"description":"Earlier recovery events","content":{"application/json":{"schema":{"type":"array","maxItems":20,"items":{"$ref":"#/components/schemas/RecoveryAudit"}}}}},
           "4XX":{"description":"Request rejected","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ApiError"}}}}}
       }
     },
