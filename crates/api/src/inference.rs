@@ -11,7 +11,10 @@ pub fn routes() -> Router<AppState> {
         .route("/inference/wakes/idle", post(idle))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
 }
-async fn permit(State(state): State<AppState>, Caller(actor): Caller, Json(key): Json<Target>) -> R<inference::Permit> {
+async fn permit(State(state): State<AppState>, Caller(actor): Caller, body: Result<Json<Target>, JsonRejection>) -> R<inference::Permit> {
+    let Json(key) = body.map_err(|_| {
+        ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_permit", "expected only providerId, modelId, revision and capability", None)
+    })?;
     call!(actor, inference::permit(&state.hub, &actor, &key))
 }
 async fn wake(
@@ -37,12 +40,19 @@ async fn settle(
     State(state): State<AppState>,
     Caller(actor): Caller,
     Path(id): Path<Uuid>,
-    Json(body): Json<Settlement>,
+    body: Result<Json<Settlement>, JsonRejection>,
 ) -> Result<StatusCode, ApiErr> {
+    let Json(body) = body.map_err(|_| ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_settlement", "expected only ready", None))?;
     inference::settle(&state.hub, &actor, id, body.ready).await.map_err(err(&actor))?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn idle(State(state): State<AppState>, Caller(actor): Caller, Json(key): Json<IdleTarget>) -> Result<StatusCode, ApiErr> {
+async fn idle(
+    State(state): State<AppState>,
+    Caller(actor): Caller,
+    body: Result<Json<IdleTarget>, JsonRejection>,
+) -> Result<StatusCode, ApiErr> {
+    let Json(key) =
+        body.map_err(|_| ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_idle", "expected only providerId, modelId and revision", None))?;
     inference::mark_idle(&state.hub, &actor, &key).await.map_err(err(&actor))?;
     Ok(StatusCode::NO_CONTENT)
 }

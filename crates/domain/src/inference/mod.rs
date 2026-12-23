@@ -76,7 +76,7 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
             .execute(&mut **tx)
             .await?;
     }
-    let mut policy: Policy = sqlx::query_as(
+    let query = if lock {
         "select g.source_grant,t.region,t.manifest,t.capabilities,g.max_vram_mib,g.spend_remaining,t.wake_cost,
            floor(extract(epoch from (g.valid_until-clock_timestamp()))*1000)::bigint valid_for_ms
          from inference_targets t join inference_grants g using(provider_id,model_id,revision,region)
@@ -85,16 +85,27 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
            and jsonb_typeof(s.provider_ids)='array' and s.provider_ids ? t.provider_id
            and g.valid_until>clock_timestamp() and g.allow_prompt and (not $5 or g.allow_image)
          order by (g.max_vram_mib >= (t.manifest->>'vram_mib')::bigint) desc,
-                  g.spend_remaining desc,g.max_vram_mib desc,g.source_grant limit 1 for share of s,g",
-    )
-    .bind(&key.provider_id)
-    .bind(&key.model_id)
-    .bind(&key.revision)
-    .bind(&actor.principal.name)
-    .bind(key.capability == InferenceCapability::Vision)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(denied)?;
+                  g.spend_remaining desc,g.max_vram_mib desc,g.source_grant limit 1 for share of s for update of g"
+    } else {
+        "select g.source_grant,t.region,t.manifest,t.capabilities,g.max_vram_mib,g.spend_remaining,t.wake_cost,
+           floor(extract(epoch from (g.valid_until-clock_timestamp()))*1000)::bigint valid_for_ms
+         from inference_targets t join inference_grants g using(provider_id,model_id,revision,region)
+         join model_source_grants s on s.id=g.source_grant
+         where t.enabled and t.provider_id=$1 and t.model_id=$2 and t.revision=$3 and s.principal_name=$4
+           and jsonb_typeof(s.provider_ids)='array' and s.provider_ids ? t.provider_id
+           and g.valid_until>clock_timestamp() and g.allow_prompt and (not $5 or g.allow_image)
+         order by (g.max_vram_mib >= (t.manifest->>'vram_mib')::bigint) desc,
+                  g.spend_remaining desc,g.max_vram_mib desc,g.source_grant limit 1 for share of s,g"
+    };
+    let mut policy: Policy = sqlx::query_as(query)
+        .bind(&key.provider_id)
+        .bind(&key.model_id)
+        .bind(&key.revision)
+        .bind(&actor.principal.name)
+        .bind(key.capability == InferenceCapability::Vision)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(denied)?;
     let caps = &policy.capabilities.0;
     let manifest = &mut policy.manifest.0;
     if !caps.supports(key.capability)
@@ -155,9 +166,10 @@ pub async fn permit(hub: &Hub, actor: &Actor, key: &Target) -> DResult<Permit> {
 pub async fn wake(hub: &Hub, actor: &Actor, key: &Target) -> DResult<Uuid> {
     let mut tx = hub.db.begin().await?;
     let (permit, policy) = authorize(&mut tx, actor, key, true).await?;
-    let current: Option<(Uuid, bool, bool, String)> = sqlx::query_as(
+    let current: Option<(Uuid, bool, bool, bool, String)> = sqlx::query_as(
         "select id,state='pending' and deadline>clock_timestamp()
             and exists(select 1 from authorized_inference_wakes a where a.id=w.id),
+          state='ready',
           case state when 'pending' then deadline+interval '5 minutes'>clock_timestamp()
                      when 'failed' then cooldown_until>clock_timestamp() else false end,manifest_digest
          from inference_wakes w where provider_id=$1 and model_id=$2 and revision=$3 for update",
@@ -167,14 +179,30 @@ pub async fn wake(hub: &Hub, actor: &Actor, key: &Target) -> DResult<Uuid> {
     .bind(&key.revision)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((id, pending, cooling, digest)) = current {
-        if pending && digest == permit.manifest_digest {
+    if let Some((id, pending, ready, cooling, digest)) = current {
+        if (pending || ready) && digest == permit.manifest_digest {
             tx.commit().await?;
             return Ok(id);
         }
         if cooling {
             return Err(limited());
         }
+    }
+    let controller_ok = sqlx::query_scalar::<_, i32>(
+        "select 1 from inference_targets t
+         where t.provider_id=$1 and t.model_id=$2 and t.revision=$3 and t.enabled
+           and exists (select 1 from model_source_grants c
+                       where c.principal_name=t.controller and c.can_claim_operations
+                         and jsonb_typeof(c.provider_ids)='array' and c.provider_ids ? t.provider_id)",
+    )
+    .bind(&key.provider_id)
+    .bind(&key.model_id)
+    .bind(&key.revision)
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_some();
+    if !controller_ok {
+        return Err(denied());
     }
     let id = Uuid::new_v4();
     let capability = serde_json::to_value(key.capability).map_err(|_| denied())?;

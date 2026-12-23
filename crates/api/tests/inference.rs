@@ -127,6 +127,14 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
         bad[field] = json!("secret");
         assert_eq!(send("alice", &bad).await.unwrap().status(), 400);
     }
+    for field in ["prompt", "messages", "image"] {
+        let mut bad = key.clone();
+        bad[field] = json!("secret-prompt-text");
+        let resp = http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&bad).send().await.unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains("secret-prompt-text") && !body.contains(field));
+    }
     let mut requests = tokio::task::JoinSet::new();
     for _ in 0..20 {
         requests.spawn(send("alice", &key));
@@ -182,6 +190,17 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     // Once scaled to zero and marked idle, a zero-credit caller no longer retains the paid ready exemption.
     sqlx::query("update inference_grants set spend_remaining=0").execute(&db).await.unwrap();
     assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 200);
+    // Re-waking an already-ready deployment is idempotent: preserves ready state, returns same id, never double-debits.
+    let ready_wake = send("alice", &key).await.unwrap();
+    assert_eq!(ready_wake.status(), 202);
+    assert_eq!(ready_wake.json::<Value>().await.unwrap()["id"], active["id"]);
+    assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
+    sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
+    let ready_wake2 = send("alice", &key).await.unwrap();
+    assert_eq!(ready_wake2.status(), 202);
+    assert_eq!(ready_wake2.json::<Value>().await.unwrap()["id"], active["id"]);
+    assert_eq!(sqlx::query_scalar::<_, i64>("select spend_remaining from inference_grants").fetch_one(&db).await.unwrap(), 10);
+    sqlx::query("update inference_grants set spend_remaining=0").execute(&db).await.unwrap();
     let idle_body = json!({"providerId":"p","modelId":"m","revision":rev});
     assert_eq!(http.post(format!("{path}/idle")).bearer_auth("alice").json(&idle_body).send().await.unwrap().status(), 403);
     assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 204);
@@ -189,6 +208,11 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     // Marking idle while a fresh wake is pending must not clobber the pending row.
     sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
+    // Cold/idle wake must fail closed before debiting if the target controller lacks provider authority.
+    sqlx::query(r#"update model_source_grants set provider_ids='[]' where principal_name='controller'"#).execute(&db).await.unwrap();
+    assert_eq!(send("alice", &key).await.unwrap().status(), 403);
+    assert_eq!(sqlx::query_scalar::<_, i64>("select spend_remaining from inference_grants").fetch_one(&db).await.unwrap(), 10);
+    sqlx::query(r#"update model_source_grants set provider_ids='["p"]' where principal_name='controller'"#).execute(&db).await.unwrap();
     let pending_again = send("alice", &key).await.unwrap();
     assert_eq!(pending_again.status(), 202);
     let pending_id = pending_again.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
