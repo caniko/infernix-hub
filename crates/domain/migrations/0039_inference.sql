@@ -35,7 +35,7 @@ create table inference_wakes (
     principal_id uuid not null references principals(id) on delete cascade,
     source_grant uuid not null,
     deadline timestamptz not null default clock_timestamp() + interval '10 minutes',
-    state text not null default 'pending' check(state in ('pending','ready','failed')),
+    state text not null default 'pending' check(state in ('pending','ready','failed','idle')),
     cooldown_until timestamptz,
     unique(provider_id, model_id, revision),
     check ((state = 'failed') = (cooldown_until is not null)),

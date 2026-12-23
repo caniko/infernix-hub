@@ -16,6 +16,14 @@ pub struct Target {
     pub revision: String,
     pub capability: InferenceCapability,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IdleTarget {
+    pub provider_id: String,
+    pub model_id: String,
+    pub revision: String,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Permit {
@@ -233,5 +241,36 @@ pub async fn settle(hub: &Hub, actor: &Actor, id: Uuid, ready: bool) -> DResult<
     if changed.rows_affected() != 1 {
         return Err(conflict("stale_wake", "wake not pending for this controller"));
     }
+    Ok(())
+}
+
+pub async fn mark_idle(hub: &Hub, actor: &Actor, key: &IdleTarget) -> DResult<()> {
+    actor.require(&[Role::Collector])?;
+    let authorized = sqlx::query_scalar::<_, i32>(
+        "select 1 from inference_targets t
+         where t.provider_id=$1 and t.model_id=$2 and t.revision=$3 and t.controller=$4 and t.enabled
+           and exists (select 1 from model_source_grants s
+                       where s.principal_name=$4 and s.can_claim_operations
+                         and jsonb_typeof(s.provider_ids)='array' and s.provider_ids ? t.provider_id)",
+    )
+    .bind(&key.provider_id)
+    .bind(&key.model_id)
+    .bind(&key.revision)
+    .bind(&actor.principal.name)
+    .fetch_optional(&hub.db)
+    .await?
+    .is_some();
+    if !authorized {
+        return Err(DomainError::Forbidden("controller not authorized for target".into()));
+    }
+    sqlx::query(
+        "update inference_wakes set state='idle'
+         where provider_id=$1 and model_id=$2 and revision=$3 and state='ready'",
+    )
+    .bind(&key.provider_id)
+    .bind(&key.model_id)
+    .bind(&key.revision)
+    .execute(&hub.db)
+    .await?;
     Ok(())
 }

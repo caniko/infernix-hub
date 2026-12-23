@@ -1,6 +1,6 @@
 use super::*;
 use axum::extract::rejection::JsonRejection;
-use domain::inference::{self, Target};
+use domain::inference::{self, IdleTarget, Target};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -8,6 +8,7 @@ pub fn routes() -> Router<AppState> {
         .route("/inference/wakes", post(wake))
         .route("/inference/wakes/pending", get(pending))
         .route("/inference/wakes/{id}/settle", post(settle))
+        .route("/inference/wakes/idle", post(idle))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
 }
 async fn permit(State(state): State<AppState>, Caller(actor): Caller, Json(key): Json<Target>) -> R<inference::Permit> {
@@ -39,5 +40,9 @@ async fn settle(
     Json(body): Json<Settlement>,
 ) -> Result<StatusCode, ApiErr> {
     inference::settle(&state.hub, &actor, id, body.ready).await.map_err(err(&actor))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn idle(State(state): State<AppState>, Caller(actor): Caller, Json(key): Json<IdleTarget>) -> Result<StatusCode, ApiErr> {
+    inference::mark_idle(&state.hub, &actor, &key).await.map_err(err(&actor))?;
     Ok(StatusCode::NO_CONTENT)
 }

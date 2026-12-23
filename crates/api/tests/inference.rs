@@ -179,6 +179,31 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(ready().await.unwrap().status(), 204);
     assert_eq!(ready().await.unwrap().status(), 409);
     assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
+    // Once scaled to zero and marked idle, a zero-credit caller no longer retains the paid ready exemption.
+    sqlx::query("update inference_grants set spend_remaining=0").execute(&db).await.unwrap();
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 200);
+    let idle_body = json!({"providerId":"p","modelId":"m","revision":rev});
+    assert_eq!(http.post(format!("{path}/idle")).bearer_auth("alice").json(&idle_body).send().await.unwrap().status(), 403);
+    assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 204);
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
+    assert_eq!(send("alice", &key).await.unwrap().status(), 429);
+    // Marking idle while a fresh wake is pending must not clobber the pending row.
+    sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
+    let pending_again = send("alice", &key).await.unwrap();
+    assert_eq!(pending_again.status(), 202);
+    let pending_id = pending_again.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 204);
+    assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap()[0]["id"], pending_id);
+    assert_eq!(
+        http.post(format!("{path}/{pending_id}/settle"))
+            .bearer_auth("controller")
+            .json(&json!({"ready":true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
     sqlx::query("update inference_grants set max_vram_mib=0").execute(&db).await.unwrap();
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     sqlx::query("update inference_grants set region='us'").execute(&db).await.unwrap();

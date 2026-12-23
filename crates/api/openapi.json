@@ -2205,6 +2205,18 @@
         "security": [{"bearer": []}]
       }
     },
+    "/v1/inference/wakes/idle": {
+      "post": {
+        "operationId": "idle_inference_wake",
+        "tags": ["inference"],
+        "summary": "Mark a ready model wake idle after scale-to-zero drain",
+        "responses": {
+          "204": {"description": "Target marked idle"},
+          "403": {"description": "Not authorized"}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
     "/v1/providers": {
       "get": {
         "operationId": "list_providers",
