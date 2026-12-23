@@ -923,10 +923,6 @@
           "failure_code":{"enum":["account_mismatch","approval_cancelled","approval_expired","account_suspended","transport_failed","verification_failed",null]},
           "closed_reason":{"type":["string","null"]},"guidance":{"type":["string","null"]},
           "lease_id":{"type":["string","null"],"format":"uuid"},"lease_expires_at":{"type":["string","null"],"format":"date-time"},
-          "eligible_overrides":{"type":"array","items":{"type":"string"}},"actual_account_conflict_free":{"type":"boolean"},
-          "recommended_quota":{"$ref":"#/components/schemas/RecoveryQuotaSnapshot"},
-          "verified_quota":{"$ref":"#/components/schemas/RecoveryQuotaSnapshot"},
-          "quota_reset_at":{"type":["string","null"],"format":"date-time"},
           "resume_after":{"type":["string","null"],"format":"date-time"},"actions":{"type":"array","items":{"type":"string"}},
           "coverage_gaps":{"type":"array","items":{"type":"object","required":["host","unix_user","last_known_account","last_seen_at","reason"]}}
         }
@@ -949,9 +945,14 @@
       },
       "RecoveryAction": {
         "type":"object","required":["action"],"additionalProperties":false,
+        "allOf":[
+          {"if":{"properties":{"action":{"const":"accept_actual_account"}}},"then":{"required":["account_id","verified_at"]}},
+          {"if":{"properties":{"action":{"enum":["claim_login","cancel_approval"]}}},"then":{"required":["lease_id"]}}
+        ],
         "properties":{
-          "action":{"enum":["prioritize","skip","cancel","snooze","override_account","accept_actual_account","retry","cancel_approval","ack_notification"]},
+          "action":{"enum":["prioritize","skip","cancel","snooze","override_account","accept_actual_account","retry","claim_login","cancel_approval","ack_notification"],"description":"A member bridge must claim_login once before launching the native client. Reused, revoked or expired leases return 409."},
           "preset":{"enum":["15m","1h","tomorrow","until_reset"],"description":"For snooze, supply either a preset or a future resume_after. Tomorrow means 09:00 UTC."},
+          "verified_at":{"type":"string","format":"date-time","description":"Echo the mismatch verification time together with the displayed actual account ID. Stale consent returns 409."},
           "resume_after":{"type":"string","format":"date-time"},"account_id":{"type":"string"},"lease_id":{"type":"string","format":"uuid"}
         }
       },

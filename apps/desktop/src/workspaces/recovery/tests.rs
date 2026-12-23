@@ -140,6 +140,8 @@ fn mismatch_requires_positive_clearance_and_suspension_excludes_retry() {
     assert!(conflict.contains("Signed into wrong, expected secondary.") && conflict.contains("Retry as secondary"));
     assert!(!conflict.contains("Keep wrong"));
     value["can_accept_actual_account"] = json!(true);
+    value["verified_at"] = json!(Utc::now());
+    value["actual_quota_valid_until"] = json!(Utc::now() + chrono::Duration::minutes(5));
     assert!(render(value.clone()).contains("Keep wrong"));
     value["can_accept_actual_account"] = json!(false);
     value["actual_account_conflict_reason"] = json!("reserved_elsewhere");
@@ -429,6 +431,8 @@ async fn today_keeps_mismatch_controls_beside_the_next_workstation() {
     mismatch["failure_code"] = json!("account_mismatch");
     mismatch["actual_signed_in_account"] = json!("wrong");
     mismatch["can_accept_actual_account"] = json!(true);
+    mismatch["verified_at"] = json!(Utc::now());
+    mismatch["actual_quota_valid_until"] = json!(Utc::now() + chrono::Duration::minutes(5));
     *fixture.queue.lock().unwrap() = vec![row("two", ActionRequired, 1), mismatch];
     let mut dom = fixture.mount(|| member(Workspace::Today));
     let edits = until(&mut dom, "Keep wrong").await;

@@ -143,7 +143,7 @@ pub(super) enum Command {
     Retry,
     Override(String),
     Snooze(DateTime<Utc>),
-    Keep,
+    Keep(String, DateTime<Utc>),
 }
 
 impl Command {
@@ -157,7 +157,7 @@ impl Command {
             Self::Retry => Action::Retry {},
             Self::Override(id) => Action::OverrideAccount { account_id: id.clone() },
             Self::Snooze(at) => Action::Snooze { preset: None, resume_after: Some(*at) },
-            Self::Keep => Action::AcceptActualAccount {},
+            Self::Keep(id, at) => Action::AcceptActualAccount { account_id: id.clone(), verified_at: *at },
         };
         json!(action)
     }

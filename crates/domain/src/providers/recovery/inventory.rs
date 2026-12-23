@@ -28,7 +28,7 @@ pub(super) struct Sample {
 #[derive(sqlx::FromRow)]
 pub(super) struct Account {
     pub id: String,
-    pub source_account_id: String,
+    login: String,
     email: Option<String>,
     pub owner: Option<String>,
     enabled: bool,
@@ -47,7 +47,7 @@ pub(super) struct Account {
 impl Account {
     // The bridge expects the catalogue slug, not a proxy file name or an email.
     pub fn login(&self) -> &str {
-        self.email.as_deref().unwrap_or(&self.source_account_id).split('@').next().unwrap_or_default()
+        &self.login
     }
 
     fn observe(&mut self, slot: usize, sample: Sample) {
@@ -57,6 +57,9 @@ impl Account {
     }
 
     pub fn quota(&self, now: DateTime<Utc>) -> QuotaState {
+        if self.exhausted_at.is_some_and(|at| self.windows.iter().any(|w| w.is_none_or(|sample| sample.at <= at))) {
+            return QuotaState::Exhausted;
+        }
         let mut available = 0;
         let mut stale = false;
         for s in self.windows.iter().flatten() {
@@ -159,6 +162,7 @@ impl Station {
             None => "missing_presence",
             Some(_) if !self.reachable => "offline_host",
             Some(at) if now - at >= Duration::minutes(5) => "stale_presence",
+            _ if self.auth_state == AuthState::Ambiguous => "ambiguous_identity",
             _ => return None,
         };
         Some(CoverageGap {
@@ -198,10 +202,10 @@ impl Pool {
             "with restriction as (
                 select distinct on (account_id) account_id, event_type, occurred_at from provider_recovery_audit_events
                 where provider_id = $1 and task_id is null and event_type in ('account_suspended','suspension_cleared') order by account_id, event_id desc
-             ) select a.id, a.source_account_id, coalesce(i.email,a.email) as email, a.tier_multiplier, a.unix_user as owner,
+             ) select a.id, native.login, coalesce(i.email,a.email) as email, a.tier_multiplier, a.unix_user as owner,
                  a.enabled and coalesce(a.error_kind not in ('permission_denied','verification_required','billing_required'),true) as enabled,
                  a.source_account_id = '' or count(*) over (partition by lower(a.source_account_id)) > 1
-                    or count(*) over (partition by lower(split_part(coalesce(i.email,a.email,a.source_account_id),'@',1))) > 1 as ambiguous,
+                    or count(*) over (partition by lower(native.login)) > 1 as ambiguous,
                  a.is_active and not exists (
                     select 1 from provider_workstation_presence p where p.provider_id=a.provider_id and p.host=a.host
                     and p.unix_user=a.unix_user and p.last_known_account <> a.id
@@ -213,6 +217,9 @@ impl Pool {
              from model_accounts a left join restriction r on r.account_id = a.id
              left join provider_recovery_identities i on i.provider_id = a.provider_id and i.account_id = a.id
                 and i.host = a.host and i.unix_user = a.unix_user and i.credential_fingerprint is not distinct from a.credential_fingerprint
+             cross join lateral (select coalesce(i.email,a.email,a.source_account_id) as address) identity_source
+             cross join lateral (select split_part(address,'@',1) ||
+                 case when lower(split_part(address,'@',2)) = 'protonmail.com' then '-proton' else '' end as login) native
              where a.provider_id = $1",
         ).bind(policy.id).fetch_all(&mut *db).await?;
         let mut accounts: BTreeMap<_, _> = accounts.into_iter().map(|a| (a.id.clone(), a)).collect();
@@ -277,7 +284,14 @@ impl Pool {
         if email.is_some_and(|e| !valid_email(e))
             || account.is_some_and(|id| !valid_native_name(id) && !valid_email(id))
             || account.zip(email).is_some_and(|(id, e)| {
-                !id.eq_ignore_ascii_case(e) && !e.split_once('@').is_some_and(|(local, _)| id.eq_ignore_ascii_case(local))
+                !id.eq_ignore_ascii_case(e)
+                    && !e.split_once('@').is_some_and(|(local, domain)| {
+                        if domain.eq_ignore_ascii_case("protonmail.com") {
+                            id.strip_suffix("-proton").is_some_and(|name| name.eq_ignore_ascii_case(local))
+                        } else {
+                            id.eq_ignore_ascii_case(local)
+                        }
+                    })
             })
         {
             return Err(invalid("invalid_identity", "invalid account identity"));
@@ -312,9 +326,7 @@ impl Pool {
         if !a.usable(&task.unix_user) {
             return Some(Disabled);
         }
-        if a.cooldown_until.is_some_and(|until| until > now)
-            || a.exhausted_at.is_some_and(|at| a.windows.iter().flatten().any(|w| w.at <= at))
-        {
+        if a.cooldown_until.is_some_and(|until| until > now) {
             return Some(QuotaExhausted);
         }
         match a.quota(now) {
