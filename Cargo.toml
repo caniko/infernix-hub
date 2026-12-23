@@ -43,7 +43,7 @@ axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "clock", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
-fleetix = { version = "0.18.0", default-features = false }
+fleetix = { version = "0.19.0", default-features = false }
 futures-util = "0.3"
 hex = "0.4"
 # HMAC-SHA256 for S3 SigV4; already in the lock through sqlx-postgres.
