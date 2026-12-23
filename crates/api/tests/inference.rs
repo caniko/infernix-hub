@@ -28,6 +28,18 @@ fn inventory_and_modalities_are_independent() {
         r["files"][0]["rev"] = json!(bad);
         assert!(serde_json::from_value::<Manifest>(r).unwrap().compile().is_err());
     }
+    for bad in ["a".repeat(63), "A".repeat(64), "z".repeat(64)] {
+        let mut r = recipe();
+        r["files"][0]["sha256"] = json!(bad);
+        assert!(serde_json::from_value::<Manifest>(r).unwrap().compile().is_err());
+    }
+    for files in [["a", "a/b"], ["a", "COMPLETE.json/shard"]] {
+        let mut r = recipe();
+        r["files"][0]["file"] = json!(files[0]);
+        r["files"][1]["file"] = json!(files[1]);
+        r["required_files"] = json!(files);
+        assert!(serde_json::from_value::<Manifest>(r).unwrap().compile().is_err());
+    }
     for flag in ["trust_remote_code", "auto_fetch"] {
         let mut r = recipe();
         r[flag] = json!(true);
@@ -70,6 +82,7 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
     let (state, _) = bootstrap::build(&settings).await.unwrap();
     let db = state.hub.db.clone();
+    domain::MIGRATOR.run(&db).await.unwrap();
     for (who, role) in [("alice", Role::Member), ("mallory", Role::Member), ("controller", Role::Collector), ("operator", Role::Operator)] {
         domain::system::issue_token(&db, who, role, Some(who.to_owned())).await.unwrap();
     }
@@ -131,6 +144,18 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(pending("alice").await.unwrap().status(), 403);
     assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap()[0]["id"], id);
     let settle = || http.post(format!("{path}/{id}/settle")).bearer_auth("controller").json(&json!({"ready":false})).send();
+    sqlx::query("update inference_grants set allow_prompt=false").execute(&db).await.unwrap();
+    assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
+    assert_eq!(settle().await.unwrap().status(), 409);
+    sqlx::query("update inference_grants set allow_prompt=true").execute(&db).await.unwrap();
+    sqlx::query(r#"update model_source_grants set provider_ids='{"p":false}' where principal_name='controller'"#)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
+    assert_eq!(settle().await.unwrap().status(), 409);
+    assert_eq!(send("alice", &key).await.unwrap().status(), 429, "do not replay a wake the controller can no longer claim");
+    sqlx::query(r#"update model_source_grants set provider_ids='["p"]' where principal_name='controller'"#).execute(&db).await.unwrap();
     assert_eq!(settle().await.unwrap().status(), 204);
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
@@ -147,6 +172,13 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
     sqlx::query("update inference_wakes set deadline=now()-interval '6 minutes'").execute(&db).await.unwrap();
+    let active = send("alice", &key).await.unwrap().json::<Value>().await.unwrap();
+    let ready = || {
+        http.post(format!("{path}/{}/settle", active["id"].as_str().unwrap())).bearer_auth("controller").json(&json!({"ready":true})).send()
+    };
+    assert_eq!(ready().await.unwrap().status(), 204);
+    assert_eq!(ready().await.unwrap().status(), 409);
+    assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
     sqlx::query("update inference_grants set max_vram_mib=0").execute(&db).await.unwrap();
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     sqlx::query("update inference_grants set region='us'").execute(&db).await.unwrap();

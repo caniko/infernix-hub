@@ -76,7 +76,8 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
          where t.enabled and t.provider_id=$1 and t.model_id=$2 and t.revision=$3 and s.principal_name=$4
            and jsonb_typeof(s.provider_ids)='array' and s.provider_ids ? t.provider_id
            and g.valid_until>clock_timestamp() and g.allow_prompt and (not $5 or g.allow_image)
-         order by g.spend_remaining desc,g.max_vram_mib desc limit 1 for share of s,g",
+         order by (g.max_vram_mib >= (t.manifest->>'vram_mib')::bigint) desc,
+                  g.spend_remaining desc,g.max_vram_mib desc,g.source_grant limit 1 for share of s,g",
     )
     .bind(&key.provider_id)
     .bind(&key.model_id)
@@ -105,7 +106,7 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
     // A caller can use capacity they already paid for even when the wake
     // spent their last credit. Never carry that exemption across a repin.
     let (paid, cooling): (bool, bool) = sqlx::query_as(
-        "select principal_id=$4 and manifest_digest=$5 and
+        "select principal_id=$4 and manifest_digest=$5 and source_grant=$6 and
                   (state='ready' or (state='pending' and deadline>clock_timestamp())),
                 case state when 'failed' then cooldown_until>clock_timestamp()
                     when 'pending' then deadline<=clock_timestamp() and deadline+interval '5 minutes'>clock_timestamp()
@@ -117,6 +118,7 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
     .bind(&key.revision)
     .bind(actor.principal.id)
     .bind(&digest)
+    .bind(policy.source_grant)
     .fetch_optional(&mut **tx)
     .await?
     .unwrap_or_default();
@@ -146,10 +148,11 @@ pub async fn wake(hub: &Hub, actor: &Actor, key: &Target) -> DResult<Uuid> {
     let mut tx = hub.db.begin().await?;
     let (permit, policy) = authorize(&mut tx, actor, key, true).await?;
     let current: Option<(Uuid, bool, bool, String)> = sqlx::query_as(
-        "select id,state='pending' and deadline>clock_timestamp(),
+        "select id,state='pending' and deadline>clock_timestamp()
+            and exists(select 1 from authorized_inference_wakes a where a.id=w.id),
           case state when 'pending' then deadline+interval '5 minutes'>clock_timestamp()
                      when 'failed' then cooldown_until>clock_timestamp() else false end,manifest_digest
-         from inference_wakes where provider_id=$1 and model_id=$2 and revision=$3 for update",
+         from inference_wakes w where provider_id=$1 and model_id=$2 and revision=$3 for update",
     )
     .bind(&key.provider_id)
     .bind(&key.model_id)
@@ -168,10 +171,10 @@ pub async fn wake(hub: &Hub, actor: &Actor, key: &Target) -> DResult<Uuid> {
     let id = Uuid::new_v4();
     let capability = serde_json::to_value(key.capability).map_err(|_| denied())?;
     sqlx::query(
-        "insert into inference_wakes(id,provider_id,model_id,revision,capability,manifest_digest,principal_id)
-        values($1,$2,$3,$4,$5,$6,$7) on conflict(provider_id,model_id,revision) do update set
+        "insert into inference_wakes(id,provider_id,model_id,revision,capability,manifest_digest,principal_id,source_grant)
+        values($1,$2,$3,$4,$5,$6,$7,$8) on conflict(provider_id,model_id,revision) do update set
         id=excluded.id,capability=excluded.capability,state='pending',deadline=excluded.deadline,cooldown_until=null,
-        manifest_digest=excluded.manifest_digest,principal_id=excluded.principal_id",
+        manifest_digest=excluded.manifest_digest,principal_id=excluded.principal_id,source_grant=excluded.source_grant",
     )
     .bind(id)
     .bind(&key.provider_id)
@@ -180,6 +183,7 @@ pub async fn wake(hub: &Hub, actor: &Actor, key: &Target) -> DResult<Uuid> {
     .bind(capability.as_str().ok_or_else(denied)?)
     .bind(permit.manifest_digest)
     .bind(actor.principal.id)
+    .bind(policy.source_grant)
     .execute(&mut *tx)
     .await?;
     let debit = sqlx::query(
@@ -206,9 +210,7 @@ pub async fn pending(hub: &Hub, actor: &Actor) -> DResult<Vec<Pending>> {
     Ok(sqlx::query_as(
         "select w.id,w.provider_id,w.model_id,w.revision,w.capability,w.manifest_digest,
         floor(extract(epoch from (deadline-clock_timestamp()))*1000)::bigint remaining_ms
-        from inference_wakes w join inference_targets t using(provider_id,model_id,revision)
-        where w.state='pending' and t.enabled and t.controller=$1 and exists
-        (select 1 from model_source_grants s where s.principal_name=$1 and s.can_claim_operations and s.provider_ids ? t.provider_id)",
+        from authorized_inference_wakes w where w.controller=$1 order by deadline,id",
     )
     .bind(&actor.principal.name)
     .fetch_all(&hub.db)
@@ -217,12 +219,17 @@ pub async fn pending(hub: &Hub, actor: &Actor) -> DResult<Vec<Pending>> {
 
 pub async fn settle(hub: &Hub, actor: &Actor, id: Uuid, ready: bool) -> DResult<()> {
     actor.require(&[Role::Collector])?;
-    let changed=sqlx::query("update inference_wakes w set state=case when $2 then 'ready' else 'failed' end,
+    let changed = sqlx::query(
+        "update inference_wakes w set state=case when $2 then 'ready' else 'failed' end,
         cooldown_until=case when not $2 then least(w.deadline,clock_timestamp())+interval '5 minutes' end
-        from inference_targets t where w.id=$1 and w.state='pending' and (not $2 or w.deadline>clock_timestamp())
-        and (w.provider_id,w.model_id,w.revision)=(t.provider_id,t.model_id,t.revision) and t.controller=$3 and t.enabled
-        and exists(select 1 from model_source_grants s where s.principal_name=$3 and s.can_claim_operations and s.provider_ids ? t.provider_id)")
-        .bind(id).bind(ready).bind(&actor.principal.name).execute(&hub.db).await?;
+        from authorized_inference_wakes a where w.id=$1 and w.state='pending' and (not $2 or w.deadline>clock_timestamp())
+        and w.id=a.id and a.controller=$3",
+    )
+    .bind(id)
+    .bind(ready)
+    .bind(&actor.principal.name)
+    .execute(&hub.db)
+    .await?;
     if changed.rows_affected() != 1 {
         return Err(conflict("stale_wake", "wake not pending for this controller"));
     }

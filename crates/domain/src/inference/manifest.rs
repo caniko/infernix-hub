@@ -57,7 +57,8 @@ impl Manifest {
             if !hex(&p.rev, 40)
                 || !hex(&p.sha256, 64)
                 || p.size_bytes == 0
-                || p.file == "COMPLETE.json"
+                || p.file.split('/').next() == Some("COMPLETE.json")
+                || p.file.match_indices('/').any(|(i, _)| self.required_files.contains(&p.file[..i]))
                 || !p.file.split('/').all(component)
                 || !p.repo.split_once('/').is_some_and(|(owner, name)| component(owner) && component(name) && name != "main")
             {
