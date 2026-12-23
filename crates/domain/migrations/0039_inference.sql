@@ -63,3 +63,6 @@ where w.state = 'pending' and t.enabled and p.role in ('member','agent')
   and exists (select 1 from model_source_grants c
               where c.principal_name = t.controller and c.can_claim_operations
                 and jsonb_typeof(c.provider_ids) = 'array' and c.provider_ids ? t.provider_id);
+
+alter table model_provider_instances
+    add column if not exists inference_capabilities jsonb not null default '{}'::jsonb;

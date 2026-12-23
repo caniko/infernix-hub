@@ -201,7 +201,19 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(ready_wake2.json::<Value>().await.unwrap()["id"], active["id"]);
     assert_eq!(sqlx::query_scalar::<_, i64>("select spend_remaining from inference_grants").fetch_one(&db).await.unwrap(), 10);
     sqlx::query("update inference_grants set spend_remaining=0").execute(&db).await.unwrap();
-    let idle_body = json!({"providerId":"p","modelId":"m","revision":rev});
+    let active_id = active["id"].as_str().unwrap().to_owned();
+    // Missing wakeId is rejected with 400.
+    assert_eq!(
+        http.post(format!("{path}/idle"))
+            .bearer_auth("controller")
+            .json(&json!({"providerId":"p","modelId":"m","revision":rev}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let idle_body = json!({"wakeId":active_id,"providerId":"p","modelId":"m","revision":rev});
     assert_eq!(http.post(format!("{path}/idle")).bearer_auth("alice").json(&idle_body).send().await.unwrap().status(), 403);
     assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 204);
     assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
@@ -228,11 +240,170 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
             .status(),
         204
     );
+    // A retried stale idle report for the previous wake must NOT mark the newer ready wake idle.
+    sqlx::query("update inference_grants set spend_remaining=0").execute(&db).await.unwrap();
+    assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 204);
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 200);
+    let still_ready = send("alice", &key).await.unwrap();
+    assert_eq!(still_ready.status(), 202);
+    assert_eq!(still_ready.json::<Value>().await.unwrap()["id"], pending_id);
+    // Marking idle with the current ready wake's id succeeds and clears the paid exemption.
+    let current_idle = json!({"wakeId":pending_id,"providerId":"p","modelId":"m","revision":rev});
+    assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&current_idle).send().await.unwrap().status(), 204);
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
+
+    // Multi-grant paid exemption: Alice has a 5-credit grant and a 1-credit grant with wake_cost = 5.
+    // Charging the 5-credit grant to 0 must still prefer it while its wake is pending or ready.
+    sqlx::query("update inference_grants set spend_remaining=5").execute(&db).await.unwrap();
+    let second_grant_id = Uuid::new_v4();
+    sqlx::query(
+        r#"insert into model_source_grants(id,principal_name,host,unix_user,provider_ids,can_claim_operations)
+           values($1,'alice','h2','u','["p"]',false)"#,
+    )
+    .bind(second_grant_id)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("insert into inference_grants values($1,'p','m',$2,'eu',true,false,1,128,now()+interval '1 hour')")
+        .bind(second_grant_id)
+        .bind(&rev)
+        .execute(&db)
+        .await
+        .unwrap();
+    let multi_wake = send("alice", &key).await.unwrap();
+    assert_eq!(multi_wake.status(), 202);
+    let multi_id = multi_wake.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 200);
+    let multi_again = send("alice", &key).await.unwrap();
+    assert_eq!(multi_again.status(), 202);
+    assert_eq!(multi_again.json::<Value>().await.unwrap()["id"], multi_id);
+    assert_eq!(
+        http.post(format!("{path}/{multi_id}/settle"))
+            .bearer_auth("controller")
+            .json(&json!({"ready":true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 200);
+    let multi_ready = send("alice", &key).await.unwrap();
+    assert_eq!(multi_ready.status(), 202);
+    assert_eq!(multi_ready.json::<Value>().await.unwrap()["id"], multi_id);
+    // After the wake is marked idle, neither grant can afford wake_cost = 5.
+    assert_eq!(
+        http.post(format!("{path}/idle"))
+            .bearer_auth("controller")
+            .json(&json!({"wakeId":multi_id,"providerId":"p","modelId":"m","revision":rev}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
+    sqlx::query("delete from model_source_grants where id=$1").bind(second_grant_id).execute(&db).await.unwrap();
+    sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
+
     sqlx::query("update inference_grants set max_vram_mib=0").execute(&db).await.unwrap();
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     sqlx::query("update inference_grants set region='us'").execute(&db).await.unwrap();
     assert_eq!(send("alice", &key).await.unwrap().status(), 403);
     server.abort();
+    db.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_descriptors_preserve_inference_capabilities_through_persistence_and_api() {
+    use contracts::{
+        AdapterMode, Verification,
+        providers::{ProviderDescriptor, ProviderHealth, ProviderSummary},
+    };
+    use std::collections::BTreeSet;
+
+    let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+    let mut url = reqwest::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{name}"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut settings = Settings::fixture(url.as_str(), &addr.to_string());
+    settings.asset_dir = std::env::temp_dir().join(&name);
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let (mut state, _) = bootstrap::build(&settings).await.unwrap();
+    let db = state.hub.db.clone();
+    domain::MIGRATOR.run(&db).await.unwrap();
+    domain::system::issue_token(&db, "operator", Role::Operator, Some("operator".to_owned())).await.unwrap();
+
+    let expected_inference = InferenceCapabilities {
+        revision: "a".repeat(40),
+        backend_kind: Some("llama-server".into()),
+        gpu_feature: Some("gpu-amd".into()),
+        supports_vision_input: true,
+        pinned_projector_sha256: Some("b".repeat(64)),
+        embedding_dimensions: None,
+        rerank_supported: false,
+        quantization: "Q4_K_M".into(),
+        modalities: BTreeSet::from([InferenceCapability::Chat, InferenceCapability::Vision]),
+    };
+    struct TestInferenceProvider(ProviderDescriptor);
+    impl domain::ports::ModelProvider for TestInferenceProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            self.0.clone()
+        }
+        fn facets(&self) -> domain::ports::ProviderFacets<'_> {
+            domain::ports::ProviderFacets::observation_only(self.0.evidence_kinds.clone())
+        }
+    }
+    let desc = ProviderDescriptor {
+        inference: expected_inference.clone(),
+        id: "k8s-vlm".into(),
+        label: "K8s VLM".into(),
+        family: "custom".into(),
+        mode: AdapterMode::Live,
+        verification: Verification::LiveVerified,
+        evidence_kinds: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        router_id: None,
+        health: ProviderHealth::Healthy,
+        status_message: None,
+        last_observed_at: None,
+    };
+    let mut providers = state.hub.providers.as_ref().clone();
+    providers.insert(desc.id.clone(), std::sync::Arc::new(TestInferenceProvider(desc.clone())));
+    state.hub.providers = std::sync::Arc::new(providers);
+    domain::providers::sync_registered_providers(&state.hub).await.unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+    let listed: Vec<ProviderSummary> = http
+        .get(format!("http://{addr}/v1/providers"))
+        .bearer_auth("operator")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found = listed.iter().find(|p| p.descriptor.id == "k8s-vlm").expect("registered provider present");
+    assert_eq!(found.descriptor.inference, expected_inference);
+    server.abort();
+
+    // Also verify DB-only loading without the live provider in `hub.providers`.
+    let (state2, _) = bootstrap::build(&settings).await.unwrap();
+    let reloaded = domain::providers::list_providers(&state2.hub, &domain::providers::internal_operator("operator")).await.unwrap();
+    let found2 = reloaded.iter().find(|p| p.descriptor.id == "k8s-vlm").expect("persisted provider present");
+    assert_eq!(found2.descriptor.inference, expected_inference);
+
     db.close().await;
     sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
 }

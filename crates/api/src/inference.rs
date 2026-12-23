@@ -51,8 +51,9 @@ async fn idle(
     Caller(actor): Caller,
     body: Result<Json<IdleTarget>, JsonRejection>,
 ) -> Result<StatusCode, ApiErr> {
-    let Json(key) =
-        body.map_err(|_| ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_idle", "expected only providerId, modelId and revision", None))?;
+    let Json(key) = body.map_err(|_| {
+        ApiErr::coded(StatusCode::BAD_REQUEST, "invalid_idle", "expected only wakeId, providerId, modelId and revision", None)
+    })?;
     inference::mark_idle(&state.hub, &actor, &key).await.map_err(err(&actor))?;
     Ok(StatusCode::NO_CONTENT)
 }

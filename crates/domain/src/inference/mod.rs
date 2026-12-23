@@ -20,6 +20,7 @@ pub struct Target {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IdleTarget {
+    pub wake_id: Uuid,
     pub provider_id: String,
     pub model_id: String,
     pub revision: String,
@@ -68,14 +69,20 @@ fn limited() -> DomainError {
 async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Target, lock: bool) -> DResult<(Permit, Policy)> {
     actor.require(&[Role::Member, Role::Agent])?;
     // Serialize competing principals on the target, not on a possibly absent wake row.
-    if lock {
-        sqlx::query("select 1 from inference_targets where provider_id=$1 and model_id=$2 and revision=$3 for update")
-            .bind(&key.provider_id)
-            .bind(&key.model_id)
-            .bind(&key.revision)
-            .execute(&mut **tx)
-            .await?;
-    }
+    let target_manifest: Option<Json<manifest::Manifest>> = sqlx::query_scalar(if lock {
+        "select manifest from inference_targets where enabled and provider_id=$1 and model_id=$2 and revision=$3 for update"
+    } else {
+        "select manifest from inference_targets where enabled and provider_id=$1 and model_id=$2 and revision=$3"
+    })
+    .bind(&key.provider_id)
+    .bind(&key.model_id)
+    .bind(&key.revision)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(mut target_manifest) = target_manifest else {
+        return Err(denied());
+    };
+    let target_digest = target_manifest.0.compile().ok();
     let query = if lock {
         "select g.source_grant,t.region,t.manifest,t.capabilities,g.max_vram_mib,g.spend_remaining,t.wake_cost,
            floor(extract(epoch from (g.valid_until-clock_timestamp()))*1000)::bigint valid_for_ms
@@ -85,6 +92,12 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
            and jsonb_typeof(s.provider_ids)='array' and s.provider_ids ? t.provider_id
            and g.valid_until>clock_timestamp() and g.allow_prompt and (not $5 or g.allow_image)
          order by (g.max_vram_mib >= (t.manifest->>'vram_mib')::bigint) desc,
+                  ($7::text is not null and exists (
+                      select 1 from inference_wakes w
+                      where w.provider_id=t.provider_id and w.model_id=t.model_id and w.revision=t.revision
+                        and w.principal_id=$6 and w.source_grant=g.source_grant and w.manifest_digest=$7
+                        and (w.state='ready' or (w.state='pending' and w.deadline>clock_timestamp()))
+                  )) desc,
                   g.spend_remaining desc,g.max_vram_mib desc,g.source_grant limit 1 for share of s for update of g"
     } else {
         "select g.source_grant,t.region,t.manifest,t.capabilities,g.max_vram_mib,g.spend_remaining,t.wake_cost,
@@ -95,6 +108,12 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
            and jsonb_typeof(s.provider_ids)='array' and s.provider_ids ? t.provider_id
            and g.valid_until>clock_timestamp() and g.allow_prompt and (not $5 or g.allow_image)
          order by (g.max_vram_mib >= (t.manifest->>'vram_mib')::bigint) desc,
+                  ($7::text is not null and exists (
+                      select 1 from inference_wakes w
+                      where w.provider_id=t.provider_id and w.model_id=t.model_id and w.revision=t.revision
+                        and w.principal_id=$6 and w.source_grant=g.source_grant and w.manifest_digest=$7
+                        and (w.state='ready' or (w.state='pending' and w.deadline>clock_timestamp()))
+                  )) desc,
                   g.spend_remaining desc,g.max_vram_mib desc,g.source_grant limit 1 for share of s,g"
     };
     let mut policy: Policy = sqlx::query_as(query)
@@ -103,6 +122,8 @@ async fn authorize(tx: &mut Transaction<'_, Postgres>, actor: &Actor, key: &Targ
         .bind(&key.revision)
         .bind(&actor.principal.name)
         .bind(key.capability == InferenceCapability::Vision)
+        .bind(actor.principal.id)
+        .bind(target_digest.as_deref())
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(denied)?;
@@ -293,8 +314,9 @@ pub async fn mark_idle(hub: &Hub, actor: &Actor, key: &IdleTarget) -> DResult<()
     }
     sqlx::query(
         "update inference_wakes set state='idle'
-         where provider_id=$1 and model_id=$2 and revision=$3 and state='ready'",
+         where id=$1 and provider_id=$2 and model_id=$3 and revision=$4 and state='ready'",
     )
+    .bind(key.wake_id)
     .bind(&key.provider_id)
     .bind(&key.model_id)
     .bind(&key.revision)
