@@ -923,10 +923,6 @@
           "failure_code":{"enum":["account_mismatch","approval_cancelled","approval_expired","account_suspended","transport_failed","verification_failed",null]},
           "closed_reason":{"type":["string","null"]},"guidance":{"type":["string","null"]},
           "lease_id":{"type":["string","null"],"format":"uuid"},"lease_expires_at":{"type":["string","null"],"format":"date-time"},
-          "eligible_overrides":{"type":"array","items":{"type":"string"}},"actual_account_conflict_free":{"type":"boolean"},
-          "recommended_quota":{"$ref":"#/components/schemas/RecoveryQuotaSnapshot"},
-          "verified_quota":{"$ref":"#/components/schemas/RecoveryQuotaSnapshot"},
-          "quota_reset_at":{"type":["string","null"],"format":"date-time"},
           "resume_after":{"type":["string","null"],"format":"date-time"},"actions":{"type":"array","items":{"type":"string"}},
           "coverage_gaps":{"type":"array","items":{"type":"object","required":["host","unix_user","last_known_account","last_seen_at","reason"]}}
         }

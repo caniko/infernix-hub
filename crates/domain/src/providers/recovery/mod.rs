@@ -39,7 +39,7 @@ struct Fleet {
 }
 
 impl Fleet {
-    async fn load(db: &mut PgConnection, now: DateTime<Utc>) -> DResult<Self> {
+    async fn load_raw(db: &mut PgConnection, now: DateTime<Utc>) -> DResult<Self> {
         let mut pools = BTreeMap::new();
         for p in POLICIES {
             let mut pool = Pool::load(db, p).await?;
@@ -50,7 +50,11 @@ impl Fleet {
             pools.insert(p.id, pool);
         }
         let before = store::tasks(db).await?;
-        let mut fleet = Self { now, pools, tasks: before.clone(), before };
+        Ok(Self { now, pools, tasks: before.clone(), before })
+    }
+
+    async fn load(db: &mut PgConnection, now: DateTime<Utc>) -> DResult<Self> {
+        let mut fleet = Self::load_raw(db, now).await?;
         fleet.reconcile();
         Ok(fleet)
     }
@@ -67,10 +71,21 @@ impl Fleet {
     }
 
     fn next(&self, user: &str) -> Option<RecoveryTask> {
-        self.tasks
-            .iter()
-            .find(|t| t.unix_user == user && t.recovery_state == RecoveryState::ActionRequired)
-            .map(|t| personal(self.project(t)))
+        self.tasks.iter().find(|t| t.unix_user == user && t.recovery_state == RecoveryState::ActionRequired).map(|t| self.personal_view(t))
+    }
+
+    fn personal_view(&self, task: &RecoveryTask) -> RecoveryTask {
+        let mut view = personal(self.project(task));
+        if view.recommended_account_id.as_deref().is_some_and(|acc| self.reserved(task, acc)) {
+            view.actions.retain(|a| a != "start");
+            if view.guidance.is_none() {
+                view.guidance = Some(
+                    "Reserved account is currently signed in on another workstation. Resolve that mismatch or choose another account."
+                        .into(),
+                );
+            }
+        }
+        view
     }
 }
 
@@ -137,27 +152,63 @@ pub async fn identities(hub: &Hub, actor: &Actor, provider: &str, input: Identit
     let mut tx = hub.db.begin().await?;
     store::grant(&mut tx, actor, provider, &input.host, &input.unix_user, store::Evidence::Inventory).await?;
     let now = store::lock(&mut tx).await?;
+    let before: BTreeMap<String, String> =
+        sqlx::query_as("select account_id, email from provider_recovery_identities where provider_id=$1 and host=$2 and unix_user=$3")
+            .bind(provider)
+            .bind(&input.host)
+            .bind(&input.unix_user)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
     sqlx::query("delete from provider_recovery_identities where provider_id=$1 and host=$2 and unix_user=$3")
         .bind(provider)
         .bind(&input.host)
         .bind(&input.unix_user)
         .execute(&mut *tx)
         .await?;
-    let result = sqlx::query(
+    let after: Vec<(String, String)> = sqlx::query_as(
         "insert into provider_recovery_identities(provider_id,account_id,host,unix_user,credential_fingerprint,email)
          select a.provider_id,a.id,a.host,a.unix_user,a.credential_fingerprint,i.email from model_accounts a
          join jsonb_to_recordset($4::jsonb) i(id text,email text) on i.id=a.id
-         where a.provider_id=$1 and a.host=$2 and a.unix_user=$3",
+         where a.provider_id=$1 and a.host=$2 and a.unix_user=$3
+         returning account_id, email",
     )
     .bind(provider)
     .bind(&input.host)
     .bind(&input.unix_user)
     .bind(sqlx::types::Json(&input.accounts))
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
-    Fleet::load(&mut tx, now).await?.save(&mut tx, &actor.name(), None).await?;
+    let count = after.len();
+    let after: BTreeMap<String, String> = after.into_iter().collect();
+    let changed: std::collections::BTreeSet<&str> =
+        before.keys().chain(after.keys()).filter(|id| before.get(*id) != after.get(*id)).map(String::as_str).collect();
+    let mut fleet = Fleet::load_raw(&mut tx, now).await?;
+    if !changed.is_empty() {
+        for t in fleet.tasks.iter_mut().filter(|t| t.provider_id == provider && t.unix_user == input.unix_user && t.closed_reason.is_none())
+        {
+            if t.actual_signed_in_account.as_deref().is_some_and(|id| changed.contains(id)) {
+                t.actual_signed_in_account = None;
+                t.actual_quota_valid_until = None;
+                t.verified_account = None;
+                t.verified_at = None;
+                if t.failure_code == Some(FailureCode::AccountMismatch) {
+                    t.failure_code = Some(FailureCode::VerificationFailed);
+                }
+            }
+            if t.recovery_state == RecoveryState::AwaitingApproval {
+                let target = t.recommended_account_id.as_deref().unwrap_or(&t.current_account_id);
+                if changed.contains(target) {
+                    engine::cancel(t);
+                }
+            }
+        }
+    }
+    fleet.reconcile();
+    fleet.save(&mut tx, &actor.name(), None).await?;
     tx.commit().await?;
-    Ok(result.rows_affected() as usize)
+    Ok(count)
 }
 
 pub async fn ingest_presence(hub: &Hub, actor: &Actor, provider: &str, mut p: Presence) -> DResult<()> {
@@ -238,7 +289,7 @@ pub async fn queue(hub: &Hub, actor: &Actor) -> DResult<RecoveryQueue> {
     fleet.save(&mut tx, "revalidation", None).await?;
     tx.commit().await?;
     let mut tasks: Vec<_> =
-        fleet.tasks.iter().filter(|t| t.unix_user == user && t.closed_reason.is_none()).map(|t| personal(fleet.project(t))).collect();
+        fleet.tasks.iter().filter(|t| t.unix_user == user && t.closed_reason.is_none()).map(|t| fleet.personal_view(t)).collect();
     let next_actionable_task = tasks.iter().find(|t| t.recovery_state == RecoveryState::ActionRequired).cloned();
     tasks.sort_by_key(|t| t.queue_position.unwrap_or(i32::MAX));
     Ok(RecoveryQueue { tasks, next_actionable_task_id: next_actionable_task.as_ref().map(|t| t.id), next_actionable_task })
@@ -288,6 +339,9 @@ pub async fn decide(hub: &Hub, actor: &Actor, id: Uuid, command: Command) -> DRe
     let pool = &fleet.pools[config.id];
     let event = match command {
         Command::Start => {
+            if task.recommended_account_id.as_deref().is_some_and(|acc| fleet.reserved(task, acc)) {
+                return Err(conflict("account_reserved", "target account is held by another workstation"));
+            }
             engine::start(&mut fleet.tasks[index], now)?;
             "awaiting_approval"
         }
@@ -298,6 +352,9 @@ pub async fn decide(hub: &Hub, actor: &Actor, id: Uuid, command: Command) -> DRe
         }
         Command::Action(Action::ClaimLogin { lease_id }) => {
             engine::check_lease(task, lease_id)?;
+            if task.recommended_account_id.as_deref().is_some_and(|acc| fleet.reserved(task, acc)) {
+                return Err(conflict("account_reserved", "target account is held by another workstation"));
+            }
             let claim = sqlx::query(
                 "update provider_recovery_attempts set claimed_at=$3
                  where attempt_id=$1 and task_id=$2 and claimed_at is null and finished_at is null and lease_expires_at > $3",
@@ -347,7 +404,7 @@ pub async fn decide(hub: &Hub, actor: &Actor, id: Uuid, command: Command) -> DRe
     let next_actionable_task = fleet.next(&user);
     let task = fleet.tasks.iter().find(|t| t.id == id).ok_or(DomainError::NotFound("recovery task"))?;
     Ok(Decision {
-        task: personal(fleet.project(task)),
+        task: fleet.personal_view(task),
         next_actionable_task_id: next_actionable_task.as_ref().map(|t| t.id),
         next_actionable_task,
     })
@@ -398,6 +455,18 @@ async fn complete(
     actor: &str,
 ) -> DResult<&'static str> {
     engine::check_lease(t, report.attempt_id)?;
+    let claimed: bool = sqlx::query_scalar(
+        "select exists(select 1 from provider_recovery_attempts
+         where attempt_id=$1 and task_id=$2 and claimed_at is not null and finished_at is null and lease_expires_at > $3)",
+    )
+    .bind(report.attempt_id)
+    .bind(t.id)
+    .bind(now)
+    .fetch_one(&mut *db)
+    .await?;
+    if !claimed {
+        return Err(conflict("approval_unclaimed", "approval attempt has not been claimed"));
+    }
     let r = report.verification;
     if t.host != r.host || t.unix_user != r.unix_user {
         return Err(conflict("wrong_attempt", "report does not match approval target"));
@@ -493,12 +562,7 @@ async fn complete(
                 fail(t, FailureCode::AccountMismatch);
                 return Ok("account_mismatch");
             };
-            let reauth = t.trigger_kind == Trigger::AuthExpired && t.recommended_account_id.is_none();
-            if report.outcome != LoginOutcome::Verified
-                || t.expected_account.as_deref() != Some(a.login())
-                || (!reauth && proof.is_none())
-                || (reauth && t.verified_account.as_ref().is_some_and(|a| a.quota_state == QuotaState::Exhausted))
-            {
+            if report.outcome != LoginOutcome::Verified || t.expected_account.as_deref() != Some(a.login()) || proof.is_none() {
                 fail(t, FailureCode::VerificationFailed);
                 return Ok("verification_failed");
             }

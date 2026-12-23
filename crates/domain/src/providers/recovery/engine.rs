@@ -138,11 +138,19 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
         fail(t, FailureCode::AccountSuspended);
         return;
     }
-    let restored = t.quota_state == QuotaState::Available
-        || (t.trigger_kind == Trigger::AuthExpired && !changed && t.quota_state != QuotaState::Exhausted);
+    let mismatch = t.failure_code == Some(FailureCode::AccountMismatch);
+    let disproved = mismatch
+        && !wrong
+        && s.auth_state == AuthState::Authenticated
+        && s.last_seen_at.is_some_and(|seen| t.verified_at.is_none_or(|v| seen > v));
+    if disproved {
+        t.actual_signed_in_account = None;
+        t.actual_quota_valid_until = None;
+    }
+    let restored = t.quota_state == QuotaState::Available;
     let keep_lease = leased && (changed || t.recommended_account_id.is_none());
-    if !keep_lease && !wrong && restored && t.auth_state == AuthState::Authenticated && t.failure_code != Some(FailureCode::AccountMismatch)
-    {
+    if !keep_lease && !wrong && restored && t.auth_state == AuthState::Authenticated && (!mismatch || disproved) {
+        t.recommended_account_id = None;
         t.verified_account = Some(current.snapshot(now));
         t.verified_at = s.last_verified_at;
         close(t, RecoveredAutomatically, now);
@@ -156,7 +164,7 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
         wait(t, WaitReason::KeyringLocked, None);
         return;
     }
-    if t.recovery_state == Failed && (!waking || t.failure_code == Some(FailureCode::AccountMismatch)) {
+    if t.recovery_state == Failed && (!waking || (mismatch && !disproved)) {
         if t.recommended_account_id.as_ref().is_some_and(|id| pool.conflict(id, t, now, false).is_some()) {
             t.recommended_account_id = None;
         }
@@ -170,7 +178,10 @@ fn revalidate(t: &mut RecoveryTask, pool: &Pool, s: &Station, now: DateTime<Utc>
         fail(t, FailureCode::VerificationFailed);
         return;
     }
+    let target_id = t.recommended_account_id.as_deref().unwrap_or(&t.current_account_id);
+    let expected_unchanged = pool.accounts.get(target_id).is_some_and(|a| t.expected_account.as_deref() == Some(a.login()));
     if leased
+        && expected_unchanged
         && t.recommended_account_id
             .as_ref()
             .map_or_else(|| t.quota_state != QuotaState::Exhausted, |id| pool.conflict(id, t, now, true).is_none())
@@ -248,9 +259,7 @@ pub(super) fn reconcile(tasks: &mut Vec<RecoveryTask>, provider: &str, pool: &Po
         .flat_map(held_accounts)
         .map(str::to_owned)
         .collect();
-    for t in tasks
-        .iter_mut()
-        .filter(|t| t.provider_id == provider && replacement(t) && matches!(t.recovery_state, Queued | ActionRequired | AwaitingApproval))
+    for t in tasks.iter_mut().filter(|t| t.provider_id == provider && replacement(t) && matches!(t.recovery_state, Queued | ActionRequired))
     {
         if t.recommended_account_id.is_none() {
             let best = pool.candidates(t, now, |id| !held.contains(id)).min_by(super::inventory::Candidate::compare);

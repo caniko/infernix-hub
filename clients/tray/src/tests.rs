@@ -450,6 +450,23 @@ async fn personal_requests_only_no_operator_paths_or_redirects() {
     tokio::join!(server, requests);
 }
 
+#[tokio::test]
+async fn activating_grouped_toast_keeps_queued_handoffs_quiet_until_failure() {
+    let (mock, mut state) = (Mock::default(), Recovery::default());
+    mock.show(&mut state, vec![task(0, "action_required"), task(1, "queued"), task(2, "queued")]).await;
+    assert_eq!(mock.popups(), 1);
+    state.dismiss(&mock, 1).await;
+    mock.show(&mut state, vec![task(0, "awaiting_approval"), task(1, "queued"), task(2, "queued")]).await;
+    assert_eq!(mock.popups(), 1);
+    mock.show(&mut state, vec![task(1, "action_required"), task(2, "queued")]).await;
+    assert_eq!(mock.popups(), 1);
+    let mut failed = task(1, "failed");
+    failed["failure_code"] = json!("account_mismatch");
+    failed["actions"] = json!(["retry", "accept_actual_account", "snooze"]);
+    mock.show(&mut state, vec![failed, task(2, "queued")]).await;
+    assert_eq!(mock.popups(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn sse_burst_coalesces_from_first_event_without_delaying_a_wake() {
     let (mock, mut state) = (Mock::default(), Recovery::default());

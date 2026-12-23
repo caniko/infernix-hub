@@ -132,8 +132,12 @@ impl Test {
     async fn call(&self, t: &RecoveryTask, op: &str, body: Value) -> Decision {
         self.post("alice", &path(t, op), body).await.error_for_status().unwrap().json().await.unwrap()
     }
-    async fn start(&self, t: &RecoveryTask) -> RecoveryTask {
+    async fn start_unclaimed(&self, t: &RecoveryTask) -> RecoveryTask {
         self.call(t, "start", json!({})).await.task
+    }
+    async fn start(&self, t: &RecoveryTask) -> RecoveryTask {
+        let lease = self.start_unclaimed(t).await;
+        self.action(&lease, json!({"action":"claim_login","lease_id":lease.lease_id})).await.task
     }
     async fn action(&self, t: &RecoveryTask, body: Value) -> Decision {
         self.call(t, "action", body).await
@@ -237,7 +241,8 @@ async fn same_local_part_on_different_domains_cannot_verify_the_requested_google
 async fn only_one_member_bridge_can_launch_an_attempt_even_across_restart() {
     let Some(mut h) = Test::new().await else { return };
     h.observe(presence("one", "a")).await;
-    let lease = h.start(&h.next().await).await;
+    let lease = h.start_unclaimed(&h.next().await).await;
+    assert_eq!(h.post("alice", &path(&lease, "complete"), report(&lease, "verified", "d")).await.status(), 409);
     let url = path(&lease, "action");
     let claim = json!({"action":"claim_login","lease_id":lease.lease_id});
     assert_eq!(h.post("tray", &url, claim.clone()).await.status(), 403);
@@ -249,7 +254,7 @@ async fn only_one_member_bridge_can_launch_an_attempt_even_across_restart() {
     h.restart().await;
     assert_eq!(h.post("alice", &url, claim.clone()).await.status(), 409);
     h.action(&lease, json!({"action":"cancel_approval","lease_id":lease.lease_id})).await;
-    let fresh = h.start(&h.next().await).await;
+    let fresh = h.start_unclaimed(&h.next().await).await;
     assert_eq!(h.post("alice", &url, claim).await.status(), 409);
     h.action(&fresh, json!({"action":"claim_login","lease_id":fresh.lease_id})).await;
     assert_eq!(h.complete(&fresh, "verified", "d").await.task.recovery_state, RecoveryState::Authenticated);
@@ -286,6 +291,11 @@ async fn concurrent_exhaustions_serialize_approval_across_restart_and_handoff() 
     assert!(reopened.next_actionable_task.is_none());
     assert!(reopened.tasks[1..].iter().all(|t| t.recovery_state == RecoveryState::Queued));
     assert_eq!(h.reservations().await, ["e", "f", "g"]);
+    assert_eq!(
+        h.post("alice", &path(&lease, "complete"), report(&lease, "verified", lease.expected_account.as_ref().unwrap())).await.status(),
+        409
+    );
+    lease = h.action(&lease, json!({"action":"claim_login","lease_id":lease.lease_id})).await.task;
     for i in 0..3 {
         let result = h.complete(&lease, "verified", lease.expected_account.as_ref().unwrap()).await;
         assert_eq!(result.task.recovery_state, RecoveryState::Authenticated);
@@ -1309,24 +1319,129 @@ async fn expiry_reselects_invalid_claim_and_committed_auto_resolution_replays_to
 }
 
 #[tokio::test]
-async fn reauth_can_restore_access_without_a_quota_sample_but_switch_requires_fresh_proof() {
+async fn reauth_and_switch_both_require_fresh_positive_quota_proof() {
     let Some(h) = Test::new().await else { return };
     h.sql("delete from model_quota_latest where account_id='f'").await;
     let mut p = presence("one", "f");
     p["auth_state"] = json!("expired");
     h.observe(p).await;
-    let t = h.start(&h.next().await).await;
+    let unclaimed = h.start_unclaimed(&h.next().await).await;
+    assert_eq!(h.post("alice", &path(&unclaimed, "complete"), report(&unclaimed, "verified", "f")).await.status(), 409);
+    let t = h.action(&unclaimed, json!({"action":"claim_login","lease_id":unclaimed.lease_id})).await.task;
     h.observe(presence("one", "f")).await;
     let mut proof = report(&t, "verified", "f");
     proof["verification"]["neon_quota"] = Value::Null;
-    let success = h.call(&t, "complete", proof).await.task;
+    let failed = h.call(&t, "complete", proof).await.task;
+    assert_eq!(failed.failure_code, Some(FailureCode::VerificationFailed));
+    let verifying = h.action(&failed, json!({"action":"retry"})).await.task;
+    assert_eq!(verifying.recovery_state, RecoveryState::Verifying);
+    let mut fresh_f = presence("one", "f");
+    fresh_f["neon_quota"] = quota(0.7, 0.5);
+    h.observe(fresh_f).await;
+    assert!(h.queue().await.tasks.is_empty());
+    h.sql("delete from model_quota_latest where account_id='g'").await;
+    let mut g = presence("three", "g");
+    g["auth_state"] = json!("expired");
+    h.observe(g).await;
+    let tg = h.start(&h.next().await).await;
+    let mut proof_g = report(&tg, "verified", "g");
+    proof_g["verification"]["neon_quota"] = Value::Null;
+    let failed_g = h.call(&tg, "complete", proof_g).await.task;
+    assert_eq!(failed_g.failure_code, Some(FailureCode::VerificationFailed));
+    let retry_g = h.action(&failed_g, json!({"action":"retry"})).await.task;
+    let tg2 = h.start(&retry_g).await;
+    let success = h.complete(&tg2, "verified", "g").await.task;
     assert_eq!(success.recovery_state, RecoveryState::Authenticated);
-    assert_eq!(success.quota_state, QuotaState::Unknown);
+    assert_eq!(success.quota_state, QuotaState::Available);
     h.observe(presence("two", "a")).await;
     let t = h.start(&h.next().await).await;
     let mut missing = report(&t, "verified", "d");
     missing["verification"]["neon_quota"] = Value::Null;
     assert_eq!(h.call(&t, "complete", missing).await.task.failure_code, Some(FailureCode::VerificationFailed));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn observed_mismatch_blocks_launch_on_another_workstation_without_stealing_reservation() {
+    let Some(h) = Test::new().await else { return };
+    h.observe(presence("one", "a")).await;
+    h.observe(presence("two", "b")).await;
+    let pc1 = h.start(&h.next().await).await;
+    let wrong = h.complete(&pc1, "verified", "e").await.task;
+    assert_eq!(wrong.failure_code, Some(FailureCode::AccountMismatch));
+    assert_eq!(wrong.actual_signed_in_account.as_deref(), Some("e"));
+    assert!(!wrong.can_accept_actual_account);
+    assert_eq!(h.reservations().await, ["d", "e"]);
+    let pc2 = h.queue().await.tasks.into_iter().find(|t| t.host == "two").unwrap();
+    assert_eq!(pc2.recommended_account_id.as_deref(), Some("e"));
+    assert!(!pc2.actions.iter().any(|a| a == "start"));
+    assert_eq!(h.post("alice", &path(&pc2, "start"), json!({})).await.status(), 409);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn late_presence_cannot_erase_newer_failed_verification_exhaustion() {
+    let Some(h) = Test::new().await else { return };
+    let mut t0 = presence("one", "a");
+    t0["observed_at"] = json!(Utc::now() - Duration::seconds(30));
+    h.observe(t0).await;
+    let lease = h.start(&h.next().await).await;
+    let mut receipt = report(&lease, "verification_failed", "d");
+    receipt["verification"]["neon_quota"] = quota(0.5, 0.);
+    let failed = h.call(&lease, "complete", receipt).await.task;
+    assert_eq!(failed.failure_code, Some(FailureCode::VerificationFailed));
+    assert_eq!(h.inspector("d").await["quota_state"], "exhausted");
+    let mut delayed = presence("one", "d");
+    delayed["observed_at"] = json!(Utc::now() - Duration::seconds(10));
+    delayed["neon_quota"] = quota(0.8, 0.8);
+    h.observe(delayed).await;
+    assert_eq!(h.inspector("d").await["quota_state"], "exhausted");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn identity_replacement_invalidates_stale_keep_and_active_lease() {
+    let Some(h) = Test::new().await else { return };
+    const IDENTITIES: &str = "providers/antigravity/recovery/identities";
+    h.sql(
+        "update model_accounts set host='one',unix_user='alice' where id in ('d','g');
+         update model_source_grants set can_claim_operations=true,
+           evidence_kinds='[\"account_presence\",\"quota_windows\",\"account_inventory\"]' where host='one'",
+    )
+    .await;
+    h.observe(presence("one", "a")).await;
+    let lease = h.start(&h.next().await).await;
+    let mismatch = h.complete(&lease, "account_mismatch", "g").await.task;
+    assert!(mismatch.can_accept_actual_account);
+    let remap = json!({"host":"one","unix_user":"alice","accounts":[{"id":"g","email":"g-replaced@gmail.com"}]});
+    h.post("collector", IDENTITIES, remap).await.error_for_status().unwrap();
+    assert_eq!(h.post("alice", &path(&mismatch, "action"), keep(&mismatch)).await.status(), 409);
+    let retry = h.action(&mismatch, json!({"action":"retry"})).await.task;
+    let active = h.start(&retry).await;
+    assert_eq!(active.expected_account.as_deref(), Some("d"));
+    let remap_d = json!({"host":"one","unix_user":"alice","accounts":[{"id":"d","email":"d-replaced@gmail.com"}]});
+    h.post("collector", IDENTITIES, remap_d).await.error_for_status().unwrap();
+    let after = h.queue().await.tasks.into_iter().find(|t| t.id == active.id).unwrap();
+    assert_eq!(after.recovery_state, RecoveryState::ActionRequired);
+    assert!(after.lease_id.is_none());
+    assert_eq!(after.expected_account.as_deref(), Some("d-replaced"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn healed_mismatch_releases_reservations_and_closes_automatically() {
+    let Some(h) = Test::new().await else { return };
+    h.observe(presence("one", "a")).await;
+    let lease = h.start(&h.next().await).await;
+    let mismatch = h.complete(&lease, "account_mismatch", "e").await.task;
+    assert_eq!(mismatch.failure_code, Some(FailureCode::AccountMismatch));
+    assert_eq!(h.reservations().await, ["d"]);
+    let mut healed = presence("one", "a");
+    healed["observed_at"] = json!(Utc::now() + Duration::seconds(2));
+    healed["neon_quota"] = quota(0.8, 0.6);
+    h.observe(healed).await;
+    assert!(h.queue().await.tasks.is_empty());
+    assert!(h.reservations().await.is_empty());
     h.finish().await;
 }
 
