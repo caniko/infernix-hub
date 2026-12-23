@@ -2145,6 +2145,7 @@
   },
   "openapi": "3.1.0",
   "tags": [
+    {"name": "inference"},
     {"name": "providers"},
     {"name": "activity"},
     {"name": "mail"},
@@ -2152,6 +2153,58 @@
     {"name": "postiz"}
   ],
   "paths": {
+    "/v1/inference/permit": {
+      "post": {
+        "operationId": "inference_permit",
+        "tags": ["inference"],
+        "summary": "Check the delegated caller's grant and budget without starting a model",
+        "responses": {
+          "200": {"description": "Time-limited routing permit"},
+          "403": {"description": "Not authorized"},
+          "429": {"description": "Budget exhausted"}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/inference/wakes": {
+      "post": {
+        "operationId": "wake_inference",
+        "tags": ["inference"],
+        "summary": "Request a model by providerId, modelId, revision and capability only",
+        "responses": {
+          "202": {"description": "New or pending wake ID"},
+          "400": {"description": "Invalid target or unexpected payload"},
+          "403": {"description": "Not authorized"},
+          "429": {"description": "Budget exhausted or wake cooling down"}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/inference/wakes/pending": {
+      "get": {
+        "operationId": "pending_inference_wakes",
+        "tags": ["inference"],
+        "summary": "List this controller's pending model starts",
+        "responses": {
+          "200": {"description": "Pending targets and remaining time"},
+          "403": {"description": "Not a controller"}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
+    "/v1/inference/wakes/{id}/settle": {
+      "post": {
+        "operationId": "settle_inference_wake",
+        "tags": ["inference"],
+        "summary": "Report model readiness or start the failure cooldown",
+        "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "204": {"description": "Settlement recorded"},
+          "403": {"description": "Not authorized"}
+        },
+        "security": [{"bearer": []}]
+      }
+    },
     "/v1/providers": {
       "get": {
         "operationId": "list_providers",

@@ -20,6 +20,7 @@ pub mod engagement;
 pub mod feeds;
 pub mod hash;
 mod humanizer;
+pub mod inference;
 pub mod intel;
 pub mod look;
 pub mod mail;

@@ -2028,6 +2028,7 @@ fn openapi_lists_every_route() {
     assert!(packs.contains(".nest(&format!(\"/p/{id}\"), routes)"), "review changes to the pack mount");
     assert!(!packs.contains(".route("), "scan routes added in the pack registration block");
     let modules = [
+        ("inference::routes()", include_str!("../src/inference.rs")),
         ("providers::routes()", include_str!("../src/providers.rs")),
         ("mail_calendar::routes()", include_str!("../src/mail_calendar.rs")),
         ("postiz::routes()", include_str!("../src/postiz.rs")),

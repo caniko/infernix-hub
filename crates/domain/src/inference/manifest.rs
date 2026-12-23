@@ -1,0 +1,86 @@
+//! Compile the complete Atlas-style file inventory, not just the first model shard.
+use crate::{DResult, hash, invalid};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilePin {
+    pub repo: String,
+    pub rev: String,
+    pub file: String,
+    #[serde(alias = "sizeBytes")]
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub files: Vec<FilePin>,
+    /// Supplied by the model/adapter recipe, independently of the resolved pins.
+    pub required_files: BTreeSet<String>,
+    pub license_accepted: bool,
+    pub allowed_regions: BTreeSet<String>,
+    pub backend_image_digest: String,
+    #[serde(alias = "ctxSize")]
+    pub ctx_size: u32,
+    pub vram_mib: u32,
+    pub quantization: String,
+}
+
+fn hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+fn component(s: &str) -> bool {
+    !matches!(s, "" | "." | "..") && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+impl Manifest {
+    pub fn compile(&mut self) -> DResult<String> {
+        let bad = || invalid("invalid_manifest", "incomplete inventory, mutable reference or invalid serving policy");
+        if !self.license_accepted
+            || self.allowed_regions.is_empty()
+            || self.allowed_regions.iter().any(|r| !component(r))
+            || self.ctx_size == 0
+            || self.quantization.trim().is_empty()
+            || self.files.is_empty()
+            || !self.backend_image_digest.strip_prefix("sha256:").is_some_and(|s| hex(s, 64))
+        {
+            return Err(bad());
+        }
+        self.files.sort_by(|a, b| a.file.cmp(&b.file));
+        if !self.files.iter().map(|pin| &pin.file).eq(&self.required_files) {
+            return Err(bad());
+        }
+        let mut shards = BTreeMap::new();
+        for p in &self.files {
+            if !hex(&p.rev, 40)
+                || !hex(&p.sha256, 64)
+                || p.size_bytes == 0
+                || p.file == "COMPLETE.json"
+                || !p.file.split('/').all(component)
+                || !p.repo.split_once('/').is_some_and(|(owner, name)| component(owner) && component(name) && name != "main")
+            {
+                return Err(bad());
+            }
+            // GGUF and safetensors convention: name-00001-of-00012.ext.
+            if let Some((head, tail)) = p.file.rsplit_once("-of-")
+                && tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                let (prefix, n) = head.rsplit_once('-').ok_or_else(bad)?;
+                let (count, ext) = tail.split_once('.').ok_or_else(bad)?;
+                let n = n.parse::<usize>().map_err(|_| bad())?;
+                let count = count.parse::<usize>().map_err(|_| bad())?;
+                let (total, seen) = shards.entry((prefix, ext, &p.repo, &p.rev)).or_insert_with(|| (count, BTreeSet::new()));
+                if *total != count || n == 0 || n > count || !seen.insert(n) {
+                    return Err(bad());
+                }
+            }
+        }
+        if shards.values().any(|(total, seen)| seen.len() != *total) {
+            return Err(bad());
+        }
+        let json = serde_json::to_value(self).map_err(|_| bad())?;
+        Ok(hash::sha256_hex(hash::canonical_json(&json).as_bytes()))
+    }
+}

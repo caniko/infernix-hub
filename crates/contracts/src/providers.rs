@@ -90,6 +90,55 @@ pub enum ProviderCapability {
 
 pub type ProviderCapabilities = BTreeSet<ProviderCapability>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceCapability {
+    Chat,
+    Vision,
+    Embeddings,
+    Rerank,
+}
+
+/// Operation permissions above are not evidence of model I/O support.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InferenceCapabilities {
+    pub revision: String,
+    pub backend_kind: Option<String>,
+    pub gpu_feature: Option<String>,
+    pub supports_vision_input: bool,
+    pub pinned_projector_sha256: Option<String>,
+    pub embedding_dimensions: Option<u32>,
+    pub rerank_supported: bool,
+    pub quantization: String,
+    pub modalities: BTreeSet<InferenceCapability>,
+}
+
+impl InferenceCapabilities {
+    pub fn supports(&self, capability: InferenceCapability) -> bool {
+        !self.revision.trim().is_empty()
+            && !self.quantization.trim().is_empty()
+            && matches!(self.backend_kind.as_deref(), Some("llama-server" | "vllm"))
+            && matches!(self.gpu_feature.as_deref(), Some("cpu" | "gpu-nvidia" | "gpu-amd"))
+            && self.modalities.contains(&capability)
+            && match capability {
+                InferenceCapability::Chat => true,
+                InferenceCapability::Vision => {
+                    self.supports_vision_input
+                        && self.pinned_projector_sha256.as_ref().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                }
+                InferenceCapability::Embeddings => self.embedding_dimensions.is_some_and(|d| d > 0),
+                InferenceCapability::Rerank => self.rerank_supported,
+            }
+    }
+}
+
+impl InferenceCapabilities {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderHealth {
@@ -104,6 +153,8 @@ pub enum ProviderHealth {
 /// Generic descriptor for any registered or observed model provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderDescriptor {
+    #[serde(default, flatten, skip_serializing_if = "InferenceCapabilities::is_empty")]
+    pub inference: InferenceCapabilities,
     pub id: String,
     pub label: String,
     /// Open family tag for grouping/styling (e.g. "claude", "antigravity", "openai", "opencode-go", "custom").

@@ -1032,6 +1032,7 @@ mod tests {
             });
             let provider = ProviderSummary {
                 descriptor: ProviderDescriptor {
+                    inference: Default::default(),
                     id: "future-provider".into(),
                     label: "Future provider".into(),
                     family: "unrecognized".into(),
@@ -1107,6 +1108,7 @@ mod tests {
             });
             let mut routed = ProviderSummary {
                 descriptor: ProviderDescriptor {
+                    inference: Default::default(),
                     id: "routed-provider".into(),
                     label: "Future provider".into(),
                     family: "unrecognized".into(),

@@ -1,0 +1,157 @@
+use contracts::{
+    Role,
+    providers::{InferenceCapabilities, InferenceCapability},
+};
+use domain::{inference::manifest::Manifest, sqlx};
+use fleetix_hubd::bootstrap::{self, Settings};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn recipe() -> Value {
+    let files:Vec<_>=(1..=2).map(|n|json!({"repo":"test/model","rev":"a".repeat(40),"file":format!("model-{n:05}-of-00002.gguf"),"sizeBytes":3,"sha256":"b".repeat(64)})).collect();
+    json!({"required_files":[files[0]["file"],files[1]["file"]],"files":files,"license_accepted":true,"allowed_regions":["eu"],"backend_image_digest":format!("sha256:{}","c".repeat(64)),"ctxSize":2048,"vram_mib":128,"quantization":"Q4"})
+}
+fn caps() -> Value {
+    json!({"revision":"a".repeat(40),"gpu_feature":"gpu-amd","backend_kind":"llama-server","quantization":"Q4","modalities":["chat","vision","embeddings","rerank"]})
+}
+#[test]
+fn inventory_and_modalities_are_independent() {
+    let mut m: Manifest = serde_json::from_value(recipe()).unwrap();
+    let digest = m.compile().unwrap();
+    m.files.reverse();
+    assert_eq!(m.compile().unwrap(), digest);
+    m.files.pop();
+    m.required_files.pop_last();
+    assert!(m.compile().is_err());
+    for bad in ["main", "/main", "v1.0"] {
+        let mut r = recipe();
+        r["files"][0]["rev"] = json!(bad);
+        assert!(serde_json::from_value::<Manifest>(r).unwrap().compile().is_err());
+    }
+    for flag in ["trust_remote_code", "auto_fetch"] {
+        let mut r = recipe();
+        r[flag] = json!(true);
+        assert!(serde_json::from_value::<Manifest>(r).is_err());
+    }
+    let mut r = recipe();
+    r["files"][1].as_object_mut().unwrap().remove("sha256");
+    assert!(serde_json::from_value::<Manifest>(r).is_err());
+    let mut c: InferenceCapabilities = serde_json::from_value(caps()).unwrap();
+    use InferenceCapability::*;
+    assert!(c.supports(Chat));
+    assert!(!c.supports(Vision));
+    c.supports_vision_input = true;
+    assert!(!c.supports(Vision));
+    c.pinned_projector_sha256 = Some("b".repeat(64));
+    assert!(c.supports(Vision));
+    assert!(!c.supports(Embeddings));
+    c.embedding_dimensions = Some(1024);
+    assert!(c.supports(Embeddings));
+    assert!(!c.supports(Rerank));
+    c.rerank_supported = true;
+    assert!(c.supports(Rerank));
+}
+#[tokio::test]
+async fn delegated_wakes_are_fenced_and_budgeted() {
+    let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("create database {name}")).execute(&admin).await.unwrap();
+    let mut url = reqwest::Url::parse(&base).unwrap();
+    url.set_path(&format!("/{name}"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut settings = Settings::fixture(url.as_str(), &addr.to_string());
+    settings.asset_dir = std::env::temp_dir().join(&name);
+    settings.registry_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../registry").into();
+    settings.seed_file = Some(settings.registry_dir.join("hub.fixture.json"));
+    let (state, _) = bootstrap::build(&settings).await.unwrap();
+    let db = state.hub.db.clone();
+    for (who, role) in [("alice", Role::Member), ("mallory", Role::Member), ("controller", Role::Collector), ("operator", Role::Operator)] {
+        domain::system::issue_token(&db, who, role, Some(who.to_owned())).await.unwrap();
+    }
+    let rev = "a".repeat(40);
+    sqlx::query("insert into inference_targets values ('p','m',$1,'eu','controller',$2,$3,5,true)")
+        .bind(&rev)
+        .bind(caps())
+        .bind(recipe())
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(r#"insert into model_source_grants(id,principal_name,host,unix_user,provider_ids,can_claim_operations) values(gen_random_uuid(),'alice','h','u','["p"]',false),(gen_random_uuid(),'controller','h','u','["p"]',true)"#).execute(&db).await.unwrap();
+    sqlx::query("insert into inference_grants select id,'p','m',$1,'eu',true,false,10,128,now()+interval '1 hour' from model_source_grants where principal_name='alice'").bind(&rev).execute(&db).await.unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    let http = reqwest::Client::new();
+    let path = format!("http://{addr}/v1/inference/wakes");
+    let key = json!({"providerId":"p","modelId":"m","revision":rev,"capability":"chat"});
+    let send = |user: &str, k: &Value| http.post(&path).header("x-principal", "alice").bearer_auth(user).json(k).send();
+    let permit: Value = http
+        .post(format!("http://{addr}/v1/inference/permit"))
+        .bearer_auth("alice")
+        .json(&key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(permit["backend_kind"], "llama-server");
+    assert_eq!(permit["backendImageDigest"], recipe()["backend_image_digest"]);
+    assert_eq!(permit["manifestDigest"], serde_json::from_value::<Manifest>(recipe()).unwrap().compile().unwrap());
+    let mut image = key.clone();
+    image["capability"] = json!("vision");
+    assert_eq!(send("alice", &image).await.unwrap().status(), 403);
+    for user in ["operator", "mallory"] {
+        assert_eq!(send(user, &key).await.unwrap().status(), 403);
+    }
+    for field in ["prompt", "messages", "image"] {
+        let mut bad = key.clone();
+        bad[field] = json!("secret");
+        assert_eq!(send("alice", &bad).await.unwrap().status(), 400);
+    }
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        requests.spawn(send("alice", &key));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    while let Some(result) = requests.join_next().await {
+        let r = result.unwrap().unwrap();
+        assert_eq!(r.status(), 202);
+        ids.insert(r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(ids.len(), 1);
+    let id = ids.pop_first().unwrap();
+    assert_eq!(sqlx::query_scalar::<_, i64>("select spend_remaining from inference_grants").fetch_one(&db).await.unwrap(), 5);
+    let pending = |user: &str| http.get(format!("{path}/pending")).bearer_auth(user).send();
+    assert_eq!(pending("alice").await.unwrap().status(), 403);
+    assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap()[0]["id"], id);
+    let settle = || http.post(format!("{path}/{id}/settle")).bearer_auth("controller").json(&json!({"ready":false})).send();
+    assert_eq!(settle().await.unwrap().status(), 204);
+    assert_eq!(send("alice", &key).await.unwrap().status(), 429);
+    assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
+    sqlx::query("update inference_wakes set cooldown_until=now()-interval '1 second'").execute(&db).await.unwrap();
+    assert_eq!(send("alice", &key).await.unwrap().status(), 202);
+    assert_eq!(settle().await.unwrap().status(), 409);
+    assert_eq!(send("alice", &key).await.unwrap().status(), 202, "last credit paid for the pending wake");
+    let next = pending("controller").await.unwrap().json::<Value>().await.unwrap()[0]["id"].as_str().unwrap().to_string();
+    sqlx::query("update inference_wakes set deadline=now()-interval '1 second'").execute(&db).await.unwrap();
+    assert_eq!(
+        http.post(format!("{path}/{next}/settle")).bearer_auth("controller").json(&json!({"ready":true})).send().await.unwrap().status(),
+        409
+    );
+    assert_eq!(send("alice", &key).await.unwrap().status(), 429);
+    sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
+    sqlx::query("update inference_wakes set deadline=now()-interval '6 minutes'").execute(&db).await.unwrap();
+    sqlx::query("update inference_grants set max_vram_mib=0").execute(&db).await.unwrap();
+    assert_eq!(send("alice", &key).await.unwrap().status(), 429);
+    sqlx::query("update inference_grants set region='us'").execute(&db).await.unwrap();
+    assert_eq!(send("alice", &key).await.unwrap().status(), 403);
+    server.abort();
+    db.close().await;
+    sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+}
