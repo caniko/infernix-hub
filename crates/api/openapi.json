@@ -963,6 +963,38 @@
             "properties":{"auth_state":{"type":"string"},"quota_state":{"type":"string"},"recovery_state":{"type":"string"}}}
         }
       },
+      "InferenceTarget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["providerId", "modelId", "revision", "capability"],
+        "properties": {
+          "providerId": {"type": "string"},
+          "modelId": {"type": "string"},
+          "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "capability": {
+            "type": "string",
+            "enum": ["chat", "vision", "embeddings", "rerank"],
+            "description": "Vision requires an unsharded file with a case-sensitive mmproj*.gguf basename whose SHA-256 matches pinned_projector_sha256 and is unique in the inventory, plus separate non-projector .gguf or .safetensors model weights at the target revision."
+          }
+        }
+      },
+      "InferenceSettlement": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ready"],
+        "properties": {"ready": {"type": "boolean"}}
+      },
+      "InferenceIdleTarget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["wakeId", "providerId", "modelId", "revision"],
+        "properties": {
+          "wakeId": {"type": "string", "format": "uuid"},
+          "providerId": {"type": "string"},
+          "modelId": {"type": "string"},
+          "revision": {"type": "string", "pattern": "^[0-9a-f]{40}$"}
+        }
+      },
       "InspectedAccount": {
         "allOf":[{"$ref":"#/components/schemas/ModelAccount"},{"type":"object","properties":{
           "sign_in_recovery":{"type":"object","description":"Operator only, on recovery-enabled providers.","required":["auth_state","quota_state","recovery_state","active_workstations","offline_held_workstations","last_verified_at","suggested_replacement","queue_position","open_tasks","history"],
@@ -2158,8 +2190,10 @@
         "operationId": "inference_permit",
         "tags": ["inference"],
         "summary": "Check the delegated caller's grant and budget without starting a model",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InferenceTarget"}}}},
         "responses": {
           "200": {"description": "Time-limited routing permit"},
+          "400": {"description": "Invalid target or unexpected payload"},
           "403": {"description": "Not authorized"},
           "429": {"description": "Budget exhausted"}
         },
@@ -2171,6 +2205,7 @@
         "operationId": "wake_inference",
         "tags": ["inference"],
         "summary": "Request a model by providerId, modelId, revision and capability only",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InferenceTarget"}}}},
         "responses": {
           "202": {"description": "New or pending wake ID"},
           "400": {"description": "Invalid target or unexpected payload"},
@@ -2198,9 +2233,12 @@
         "tags": ["inference"],
         "summary": "Report model readiness or start the failure cooldown",
         "parameters": [{"in": "path", "name": "id", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InferenceSettlement"}}}},
         "responses": {
           "204": {"description": "Settlement recorded"},
-          "403": {"description": "Not authorized"}
+          "400": {"description": "Expected only a boolean ready field"},
+          "403": {"description": "Not authorized"},
+          "409": {"description": "Wake is stale or no longer authorized for this controller"}
         },
         "security": [{"bearer": []}]
       }
@@ -2210,8 +2248,10 @@
         "operationId": "idle_inference_wake",
         "tags": ["inference"],
         "summary": "Mark a ready model wake idle after scale-to-zero drain",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/InferenceIdleTarget"}}}},
         "responses": {
           "204": {"description": "Target marked idle"},
+          "400": {"description": "Invalid idle target or unexpected payload"},
           "403": {"description": "Not authorized"}
         },
         "security": [{"bearer": []}]

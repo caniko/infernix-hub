@@ -14,6 +14,22 @@ pub struct FilePin {
     pub sha256: String,
 }
 
+impl FilePin {
+    fn basename(&self) -> &str {
+        self.file.rsplit_once('/').map_or(&self.file, |(_, name)| name)
+    }
+
+    fn is_projector(&self) -> bool {
+        let name = self.basename();
+        name.starts_with("mmproj") && name.ends_with(".gguf")
+    }
+
+    // GGUF and safetensors convention: name-00001-of-00012.ext.
+    fn shard_parts(&self) -> Option<(&str, &str)> {
+        self.file.rsplit_once("-of-").filter(|(_, tail)| tail.as_bytes().first().is_some_and(u8::is_ascii_digit))
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -36,6 +52,23 @@ fn component(s: &str) -> bool {
     !matches!(s, "" | "." | "..") && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 impl Manifest {
+    pub(super) fn has_model(&self, revision: &str, projector: Option<&str>, vision: bool) -> bool {
+        let model = self.files.iter().any(|pin| {
+            let name = pin.basename();
+            pin.rev == revision
+                && Some(pin.sha256.as_str()) != projector
+                && !pin.is_projector()
+                && (!vision || name.ends_with(".gguf") || name.ends_with(".safetensors"))
+        });
+        if !vision || !model {
+            return model;
+        }
+        // The pin must identify one complete projector, not a shard or a copy
+        // of another file under a projector name.
+        let mut matches = self.files.iter().filter(|pin| Some(pin.sha256.as_str()) == projector);
+        matches.next().is_some_and(|pin| pin.is_projector() && pin.shard_parts().is_none()) && matches.next().is_none()
+    }
+
     pub fn compile(&mut self) -> DResult<String> {
         let bad = || invalid("invalid_manifest", "incomplete inventory, mutable reference or invalid serving policy");
         if !self.license_accepted
@@ -64,10 +97,7 @@ impl Manifest {
             {
                 return Err(bad());
             }
-            // GGUF and safetensors convention: name-00001-of-00012.ext.
-            if let Some((head, tail)) = p.file.rsplit_once("-of-")
-                && tail.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            {
+            if let Some((head, tail)) = p.shard_parts() {
                 let (prefix, n) = head.rsplit_once('-').ok_or_else(bad)?;
                 let (count, ext) = tail.split_once('.').ok_or_else(bad)?;
                 let n = n.parse::<usize>().map_err(|_| bad())?;

@@ -8,7 +8,16 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 fn recipe() -> Value {
-    let files:Vec<_>=(1..=2).map(|n|json!({"repo":"test/model","rev":"a".repeat(40),"file":format!("model-{n:05}-of-00002.gguf"),"sizeBytes":3,"sha256":"b".repeat(64)})).collect();
+    let files: Vec<_> = ["b", "d"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, hash)| {
+            json!({
+                "repo":"test/model","rev":"a".repeat(40),"file":format!("model-{:05}-of-00002.gguf", i+1),
+                "sizeBytes":3,"sha256":hash.repeat(64)
+            })
+        })
+        .collect();
     json!({"required_files":[files[0]["file"],files[1]["file"]],"files":files,"license_accepted":true,"allowed_regions":["eu"],"backend_image_digest":format!("sha256:{}","c".repeat(64)),"ctxSize":2048,"vram_mib":128,"quantization":"Q4"})
 }
 fn caps() -> Value {
@@ -63,11 +72,56 @@ fn inventory_and_modalities_are_independent() {
     c.rerank_supported = true;
     assert!(c.supports(Rerank));
 }
-#[tokio::test]
-async fn delegated_wakes_are_fenced_and_budgeted() {
+
+#[test]
+fn inference_posts_document_the_required_json_fields() {
+    let doc: Value = serde_json::from_str(fleetix_hubd::OPENAPI).unwrap();
+    let target = json!({"providerId":"p","modelId":"m","revision":"a".repeat(40),"capability":"chat"});
+    let idle = json!({"wakeId":Uuid::nil(),"providerId":"p","modelId":"m","revision":"a".repeat(40)});
+    for (path, body) in [("permit", &target), ("wakes", &target), ("wakes/{id}/settle", &json!({"ready":true})), ("wakes/idle", &idle)] {
+        let request = &doc["paths"][format!("/v1/inference/{path}")]["post"]["requestBody"];
+        assert_eq!(request["required"], true, "{path}");
+        let reference = request["content"]["application/json"]["schema"]["$ref"].as_str().unwrap();
+        let schema = doc.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        let required = schema["required"].as_array().unwrap();
+        let fields = body.as_object().unwrap();
+        assert_eq!(required.len(), fields.len());
+        assert_eq!(schema["properties"].as_object().unwrap().len(), fields.len());
+        for (name, value) in fields {
+            assert!(required.contains(&json!(name)), "{path}: missing {name}");
+            let property = &schema["properties"][name];
+            assert_eq!(property["type"], if value.is_boolean() { "boolean" } else { "string" });
+            if name == "capability" {
+                assert_eq!(property["enum"], json!(["chat", "vision", "embeddings", "rerank"]));
+            } else if name == "wakeId" {
+                assert_eq!(property["format"], "uuid");
+            }
+        }
+    }
+}
+
+struct TestHub {
+    admin: sqlx::PgPool,
+    name: String,
+    addr: std::net::SocketAddr,
+    db: sqlx::PgPool,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl TestHub {
+    async fn stop(self) {
+        self.server.abort();
+        self.db.close().await;
+        sqlx::query(&format!("drop database {} with (force)", self.name)).execute(&self.admin).await.unwrap();
+    }
+}
+
+async fn start() -> Option<TestHub> {
     let Ok(base) = std::env::var("HUB_TEST_DATABASE_URL") else {
         eprintln!("HUB_TEST_DATABASE_URL unset; skipping DB-backed test");
-        return;
+        return None;
     };
     let admin = sqlx::PgPool::connect(&base).await.unwrap();
     let name = format!("t_{}", Uuid::new_v4().simple());
@@ -97,6 +151,115 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     sqlx::query(r#"insert into model_source_grants(id,principal_name,host,unix_user,provider_ids,can_claim_operations) values(gen_random_uuid(),'alice','h','u','["p"]',false),(gen_random_uuid(),'controller','h','u','["p"]',true)"#).execute(&db).await.unwrap();
     sqlx::query("insert into inference_grants select id,'p','m',$1,'eu',true,false,10,128,now()+interval '1 hour' from model_source_grants where principal_name='alice'").bind(&rev).execute(&db).await.unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, fleetix_hubd::router(state)).await.unwrap() });
+    Some(TestHub { admin, name, addr, db, server })
+}
+
+#[tokio::test]
+async fn vision_requires_a_separate_pinned_projector() {
+    let Some(hub) = start().await else { return };
+    let http = reqwest::Client::new();
+    let vision = json!({"providerId":"p","modelId":"m","revision":"a".repeat(40),"capability":"vision"});
+    let post = |path: &str| http.post(format!("http://{}/v1/inference/{path}", hub.addr)).bearer_auth("alice").json(&vision).send();
+    sqlx::query("update inference_grants set allow_image=true").execute(&hub.db).await.unwrap();
+    let mut capabilities = caps();
+    capabilities["supports_vision_input"] = json!(true);
+    capabilities["pinned_projector_sha256"] = recipe()["files"][0]["sha256"].clone();
+    sqlx::query("update inference_targets set capabilities=$1").bind(&capabilities).execute(&hub.db).await.unwrap();
+    assert_eq!(post("permit").await.unwrap().status(), 403, "ordinary shard selected as projector");
+    assert_eq!(post("wakes").await.unwrap().status(), 403);
+
+    let mut weights = recipe();
+    let mut projector = weights["files"][0].clone();
+    projector["file"] = json!("vision/mmproj-f16.gguf");
+    weights["files"].as_array_mut().unwrap().push(projector);
+    weights["required_files"].as_array_mut().unwrap().push(json!("vision/mmproj-f16.gguf"));
+    sqlx::query("update inference_targets set manifest=$1").bind(&weights).execute(&hub.db).await.unwrap();
+    assert_eq!(post("permit").await.unwrap().status(), 403, "projector shares a model digest");
+    weights["files"][2]["sha256"] = json!("e".repeat(64));
+    capabilities["pinned_projector_sha256"] = weights["files"][2]["sha256"].clone();
+    sqlx::query("update inference_targets set capabilities=$1").bind(&capabilities).execute(&hub.db).await.unwrap();
+    for (name, status) in [
+        ("mmproj/adapter.gguf", 403),
+        ("vision/mmproj-00001-of-00001.gguf", 403),
+        ("vision/MMProj.gguf", 403),
+        ("vision/mmproj-f16.gguf", 200),
+    ] {
+        weights["files"][2]["file"] = json!(name);
+        weights["required_files"][2] = json!(name);
+        sqlx::query("update inference_targets set manifest=$1").bind(&weights).execute(&hub.db).await.unwrap();
+        assert_eq!(post("permit").await.unwrap().status(), status, "{name}");
+    }
+    assert_eq!(post("wakes").await.unwrap().status(), 202);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn pending_rechecks_the_runtime_and_cooldown_outlives_the_payer() {
+    let Some(hub) = start().await else { return };
+    let db = &hub.db;
+    let http = reqwest::Client::new();
+    let path = format!("http://{}/v1/inference/wakes", hub.addr);
+    let key = json!({"providerId":"p","modelId":"m","revision":"a".repeat(40),"capability":"rerank"});
+    let wake = |user: &str| http.post(&path).bearer_auth(user).json(&key).send();
+    let pending = || http.get(format!("{path}/pending")).bearer_auth("controller").send();
+    let mut rerank = caps();
+    rerank["rerank_supported"] = json!(true);
+    sqlx::query("update inference_targets set capabilities=$1").bind(&rerank).execute(db).await.unwrap();
+    let response: Value = wake("alice").await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let id = response["id"].as_str().unwrap();
+    let settle = |ready: bool| http.post(format!("{path}/{id}/settle")).bearer_auth("controller").json(&json!({"ready":ready})).send();
+    assert_eq!(pending().await.unwrap().json::<Value>().await.unwrap()[0]["id"], id);
+
+    let mut withdrawn = recipe();
+    withdrawn["license_accepted"] = json!(false);
+    let mut repinned = recipe();
+    repinned["files"][0]["sha256"] = json!("e".repeat(64));
+    let mut no_modality = rerank.clone();
+    no_modality["modalities"] = json!(["chat"]);
+    let chat = json!({"providerId":"p","modelId":"m","revision":"a".repeat(40),"capability":"chat"});
+    for (weights, capabilities, replay_status) in
+        [(withdrawn, &rerank, 422), (repinned, &rerank, 429), (recipe(), &caps(), 429), (recipe(), &no_modality, 429)]
+    {
+        sqlx::query("update inference_targets set manifest=$1,capabilities=$2").bind(weights).bind(capabilities).execute(db).await.unwrap();
+        assert_eq!(pending().await.unwrap().json::<Value>().await.unwrap(), json!([]));
+        assert_eq!(settle(true).await.unwrap().status(), 409);
+        assert_eq!(settle(false).await.unwrap().status(), 409);
+        assert_eq!(http.post(&path).bearer_auth("alice").json(&chat).send().await.unwrap().status(), replay_status);
+    }
+    sqlx::query("update inference_targets set manifest=$1,capabilities=$2").bind(recipe()).bind(rerank).execute(db).await.unwrap();
+    assert_eq!(pending().await.unwrap().json::<Value>().await.unwrap()[0]["id"], id);
+    assert_eq!(settle(false).await.unwrap().status(), 204);
+    sqlx::query("delete from model_source_grants where principal_name='alice'").execute(db).await.unwrap();
+    sqlx::query(
+        r#"insert into model_source_grants(id,principal_name,host,unix_user,provider_ids)
+        values(gen_random_uuid(),'mallory','h','u','["p"]')"#,
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into inference_grants select id,'p','m',$1,'eu',true,false,10,128,now()+interval '1 hour'
+        from model_source_grants where principal_name='mallory'",
+    )
+    .bind(key["revision"].as_str().unwrap())
+    .execute(db)
+    .await
+    .unwrap();
+    assert_eq!(wake("mallory").await.unwrap().status(), 429);
+    assert_eq!(sqlx::query_scalar::<_, i64>("select spend_remaining from inference_grants").fetch_one(db).await.unwrap(), 10);
+    sqlx::query("update inference_wakes set cooldown_until=now()-interval '1 second'").execute(db).await.unwrap();
+    let next = wake("mallory").await.unwrap();
+    assert_eq!(next.status(), 202);
+    assert_ne!(next.json::<Value>().await.unwrap()["id"], id);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn delegated_wakes_are_fenced_and_budgeted() {
+    let Some(hub) = start().await else { return };
+    let addr = hub.addr;
+    let db = hub.db.clone();
+    let rev = "a".repeat(40);
     let http = reqwest::Client::new();
     let path = format!("http://{addr}/v1/inference/wakes");
     let key = json!({"providerId":"p","modelId":"m","revision":rev,"capability":"chat"});
@@ -135,6 +298,35 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
         let body = resp.text().await.unwrap();
         assert!(!body.contains("secret-prompt-text") && !body.contains(field));
     }
+    for (path, user) in
+        [("permit", "alice"), ("wakes", "alice"), ("wakes/idle", "controller"), (&format!("wakes/{}/settle", Uuid::nil()), "controller")]
+    {
+        assert_eq!(http.post(format!("http://{addr}/v1/inference/{path}")).bearer_auth(user).send().await.unwrap().status(), 400);
+    }
+    domain::system::issue_token(&db, "controller", Role::Member, Some("controller".into())).await.unwrap();
+    assert_eq!(send("alice", &key).await.unwrap().status(), 403);
+    domain::system::issue_token(&db, "controller", Role::Collector, Some("controller".into())).await.unwrap();
+    for principal in ["alice", "controller"] {
+        sqlx::query(r#"update model_source_grants set provider_ids='["p",false]' where principal_name=$1"#)
+            .bind(principal)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(send("alice", &key).await.unwrap().status(), 403);
+        if principal == "alice" {
+            assert_eq!(
+                http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(),
+                403
+            );
+        }
+        sqlx::query(r#"update model_source_grants set provider_ids='["p"]' where principal_name=$1"#)
+            .bind(principal)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    assert_eq!(sqlx::query_scalar::<_, i64>("select spend_remaining from inference_grants").fetch_one(&db).await.unwrap(), 10);
+    assert_eq!(sqlx::query_scalar::<_, i64>("select count(*) from inference_wakes").fetch_one(&db).await.unwrap(), 0);
     let mut requests = tokio::task::JoinSet::new();
     for _ in 0..20 {
         requests.spawn(send("alice", &key));
@@ -156,6 +348,20 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
     assert_eq!(settle().await.unwrap().status(), 409);
     sqlx::query("update inference_grants set allow_prompt=true").execute(&db).await.unwrap();
+    for principal in ["alice", "controller"] {
+        sqlx::query(r#"update model_source_grants set provider_ids='["p",false]' where principal_name=$1"#)
+            .bind(principal)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(pending("controller").await.unwrap().json::<Value>().await.unwrap(), json!([]));
+        assert_eq!(settle().await.unwrap().status(), 409);
+        sqlx::query(r#"update model_source_grants set provider_ids='["p"]' where principal_name=$1"#)
+            .bind(principal)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
     sqlx::query(r#"update model_source_grants set provider_ids='{"p":false}' where principal_name='controller'"#)
         .execute(&db)
         .await
@@ -215,6 +421,12 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     );
     let idle_body = json!({"wakeId":active_id,"providerId":"p","modelId":"m","revision":rev});
     assert_eq!(http.post(format!("{path}/idle")).bearer_auth("alice").json(&idle_body).send().await.unwrap().status(), 403);
+    sqlx::query(r#"update model_source_grants set provider_ids='["p",false]' where principal_name='controller'"#)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 403);
+    sqlx::query(r#"update model_source_grants set provider_ids='["p"]' where principal_name='controller'"#).execute(&db).await.unwrap();
     assert_eq!(http.post(format!("{path}/idle")).bearer_auth("controller").json(&idle_body).send().await.unwrap().status(), 204);
     assert_eq!(http.post(format!("http://{addr}/v1/inference/permit")).bearer_auth("alice").json(&key).send().await.unwrap().status(), 429);
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
@@ -310,9 +522,7 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     sqlx::query("update inference_grants set region='us'").execute(&db).await.unwrap();
     assert_eq!(send("alice", &key).await.unwrap().status(), 403);
-    server.abort();
-    db.close().await;
-    sqlx::query(&format!("drop database {name} with (force)")).execute(&admin).await.unwrap();
+    hub.stop().await;
 }
 
 #[tokio::test]
