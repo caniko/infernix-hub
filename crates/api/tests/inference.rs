@@ -228,6 +228,9 @@ async fn pending_rechecks_the_runtime_and_cooldown_outlives_the_payer() {
     }
     sqlx::query("update inference_targets set manifest=$1,capabilities=$2").bind(recipe()).bind(rerank).execute(db).await.unwrap();
     assert_eq!(pending().await.unwrap().json::<Value>().await.unwrap()[0]["id"], id);
+    sqlx::query("update inference_wakes set deadline=now()-interval '1 second'").execute(db).await.unwrap();
+    assert_eq!(pending().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap(), json!([]));
+    assert_eq!(settle(true).await.unwrap().status(), 409);
     assert_eq!(settle(false).await.unwrap().status(), 204);
     sqlx::query("delete from model_source_grants where principal_name='alice'").execute(db).await.unwrap();
     sqlx::query(
@@ -386,6 +389,7 @@ async fn delegated_wakes_are_fenced_and_budgeted() {
     assert_eq!(send("alice", &key).await.unwrap().status(), 429);
     sqlx::query("update inference_grants set spend_remaining=10").execute(&db).await.unwrap();
     sqlx::query("update inference_wakes set deadline=now()-interval '6 minutes'").execute(&db).await.unwrap();
+    assert_eq!(pending("controller").await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap(), json!([]));
     let active = send("alice", &key).await.unwrap().json::<Value>().await.unwrap();
     let ready = || {
         http.post(format!("{path}/{}/settle", active["id"].as_str().unwrap())).bearer_auth("controller").json(&json!({"ready":true})).send()

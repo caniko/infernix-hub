@@ -258,7 +258,8 @@ fn validate_candidate(row: PgRow) -> Result<Option<Pending>, sqlx::Error> {
 
 pub async fn pending(hub: &Hub, actor: &Actor) -> DResult<Vec<Pending>> {
     actor.require(&[Role::Collector])?;
-    Ok(sqlx::query("select * from inference_wake_candidates where controller=$1 order by deadline,id")
+    // Only dispatch starts with time left. Settlement still needs expired candidates for late failures.
+    Ok(sqlx::query("select * from inference_wake_candidates where controller=$1 and remaining_ms>0 order by deadline,id")
         .bind(&actor.principal.name)
         .try_map(validate_candidate)
         .fetch_all(&hub.db)
