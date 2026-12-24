@@ -1193,6 +1193,7 @@ mod tests {
     fn provider(id: &str, can_refresh: bool) -> ProviderSummary {
         ProviderSummary {
             descriptor: contracts::providers::ProviderDescriptor {
+                inference: Default::default(),
                 id: id.into(),
                 label: id.into(),
                 family: id.into(),

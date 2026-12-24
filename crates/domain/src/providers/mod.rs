@@ -223,8 +223,12 @@ async fn reconcile_provider_family_change(
 async fn upsert_provider_descriptor(db: &sqlx::PgPool, d: &ProviderDescriptor) -> DResult<()> {
     let caps = serde_json::to_value(&d.capabilities).unwrap_or_else(|_| json!([]));
     let evs = serde_json::to_value(&d.evidence_kinds).unwrap_or_else(|_| json!([]));
+    let inference_caps = if d.inference == InferenceCapabilities::default() {
+        json!({})
+    } else {
+        serde_json::to_value(&d.inference).unwrap_or_else(|_| json!({}))
+    };
     let health = serde_json::to_value(d.health).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "unobserved".into());
-    // A182: perform any registration-induced `NULL -> named` ownership transition under the same
     // exclusive topology transaction and sorted router locks as `ingest_batch`, resetting
     // standalone routing provenance, initializing the owner watermark strictly from named evidence
     // (`d.last_observed_at`), and reconciling pre-existing unbound router-executed operations.
@@ -260,8 +264,8 @@ async fn upsert_provider_descriptor(db: &sqlx::PgPool, d: &ProviderDescriptor) -
         sqlx::query_scalar("select family from model_provider_instances where id = $1").bind(&d.id).fetch_optional(&mut *tx).await?;
     sqlx::query(
         "insert into model_provider_instances
-            (id, label, family, mode, verification, router_id, health, status_message, capabilities, evidence_kinds, last_observed_at, updated_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
+            (id, label, family, mode, verification, router_id, health, status_message, capabilities, evidence_kinds, last_observed_at, inference_capabilities, updated_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
          on conflict (id) do update set
             label = excluded.label,
             family = excluded.family,
@@ -278,6 +282,7 @@ async fn upsert_provider_descriptor(db: &sqlx::PgPool, d: &ProviderDescriptor) -
                 then excluded.status_message else model_provider_instances.status_message end,
             capabilities = excluded.capabilities,
             evidence_kinds = excluded.evidence_kinds,
+            inference_capabilities = excluded.inference_capabilities,
             last_observed_at = case
                 when excluded.last_observed_at is null then model_provider_instances.last_observed_at
                 when model_provider_instances.last_observed_at is null then excluded.last_observed_at
@@ -295,6 +300,7 @@ async fn upsert_provider_descriptor(db: &sqlx::PgPool, d: &ProviderDescriptor) -
     .bind(&caps)
     .bind(&evs)
     .bind(d.last_observed_at)
+    .bind(&inference_caps)
     .execute(&mut *tx)
     .await?;
     if first_named_owner && let Some(ref incoming_rid) = d.router_id {
@@ -4590,9 +4596,9 @@ async fn quota_forecast_inputs(
 
 async fn load_descriptors(hub: &Hub) -> DResult<Vec<ProviderDescriptor>> {
     let rows: Vec<Value> = sqlx::query_scalar(
-        "select to_jsonb(p) from (
+        "select coalesce(p.inference_capabilities, '{}'::jsonb) || (to_jsonb(p) - 'inference_capabilities') from (
             select id, label, family, mode, verification, evidence_kinds, capabilities,
-                   router_id, health, status_message, last_observed_at
+                   router_id, health, status_message, last_observed_at, inference_capabilities
             from model_provider_instances
             order by id
          ) p",
@@ -4608,6 +4614,9 @@ async fn load_descriptors(hub: &Hub) -> DResult<Vec<ProviderDescriptor>> {
             d.evidence_kinds.extend(live_desc.evidence_kinds);
             d.mode = live_desc.mode;
             d.verification = live_desc.verification;
+            if live_desc.inference != InferenceCapabilities::default() {
+                d.inference = live_desc.inference;
+            }
         }
         by_id.insert(d.id.clone(), d);
     }
@@ -11755,6 +11764,7 @@ mod tests {
 
     fn health_provider() -> ProviderDescriptor {
         ProviderDescriptor {
+            inference: Default::default(),
             id: "test".into(),
             label: "Test Provider".into(),
             family: "test".into(),
@@ -16730,6 +16740,7 @@ mod tests {
         };
         let mut hub = test_hub(db, Default::default());
         let mut push_desc = ProviderDescriptor {
+            inference: Default::default(),
             id: "push-prov".into(),
             label: "Push Prov".into(),
             family: "claude".into(),
@@ -17657,6 +17668,7 @@ mod tests {
             }
         }
         let pausing_desc = ProviderDescriptor {
+            inference: Default::default(),
             id: "direct_mv".into(),
             label: "direct_mv".into(),
             family: "claude".into(),
@@ -18239,6 +18251,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "reg182".into(),
                 label: "reg182".into(),
                 family: "claude".into(),
@@ -18301,6 +18314,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "push183".into(),
                 label: "push183".into(),
                 family: "claude".into(),
@@ -18623,6 +18637,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p190".into(),
                 label: "p190".into(),
                 family: "claude".into(),
@@ -18666,6 +18681,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p190".into(),
                 label: "p190".into(),
                 family: "claude".into(),
@@ -19051,6 +19067,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p196".into(),
                 label: "p196".into(),
                 family: "claude".into(),
@@ -19069,6 +19086,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p196".into(),
                 label: "p196".into(),
                 family: "claude".into(),
@@ -19907,6 +19925,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "h207_a".into(),
                 label: "h207_a".into(),
                 family: "claude".into(),
@@ -19963,6 +19982,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p209".into(),
                 label: "p209".into(),
                 family: "claude".into(),
@@ -19981,6 +20001,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p209".into(),
                 label: "p209".into(),
                 family: "claude".into(),
@@ -20398,6 +20419,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "h216".into(),
                 label: "h216".into(),
                 family: "claude".into(),
@@ -21946,6 +21968,7 @@ mod tests {
         };
         let mut hub_val = test_hub(db, Default::default());
         let bad_desc = ProviderDescriptor {
+            inference: Default::default(),
             id: "p242".into(),
             label: "p242".into(),
             family: "claude".into(),
@@ -22351,6 +22374,7 @@ mod tests {
         let p245_started = Arc::new(Notify::new());
         let p245_resume = Arc::new(Notify::new());
         let p245_desc = ProviderDescriptor {
+            inference: Default::default(),
             id: "p245".into(),
             label: "p245".into(),
             family: "claude".into(),
@@ -22364,6 +22388,7 @@ mod tests {
             last_observed_at: None,
         };
         let p246_desc = ProviderDescriptor {
+            inference: Default::default(),
             id: "p246".into(),
             label: "p246".into(),
             family: "claude".into(),
@@ -22708,6 +22733,7 @@ mod tests {
         let mut hub_val = test_hub(db, Default::default());
 
         let mk_desc = |id: &str, family: &str, router_id: &str| ProviderDescriptor {
+            inference: Default::default(),
             id: id.into(),
             label: id.into(),
             family: family.into(),
@@ -23243,6 +23269,7 @@ mod tests {
         let mut hub_val = test_hub(db, Default::default());
 
         let mk_desc = |id: &str, family: &str, router_id: &str| ProviderDescriptor {
+            inference: Default::default(),
             id: id.into(),
             label: id.into(),
             family: family.into(),
@@ -23859,6 +23886,7 @@ mod tests {
         let mut hub_val = test_hub(db, Default::default());
 
         let mk_desc = |id: &str, family: &str, router_id: &str| ProviderDescriptor {
+            inference: Default::default(),
             id: id.into(),
             label: id.into(),
             family: family.into(),
@@ -24233,6 +24261,7 @@ mod tests {
         let mut hub_val = test_hub(db, Default::default());
 
         let mk_desc = |id: &str, family: &str, router_id: &str| ProviderDescriptor {
+            inference: Default::default(),
             id: id.into(),
             label: id.into(),
             family: family.into(),
@@ -25815,6 +25844,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "p283".into(),
                 label: "p283".into(),
                 family: "opencode-go".into(),
@@ -30372,6 +30402,7 @@ mod tests {
         upsert_provider_descriptor(
             &hub.db,
             &ProviderDescriptor {
+                inference: Default::default(),
                 id: "r46_6".into(),
                 label: "r46_6".into(),
                 family: "openai".into(),

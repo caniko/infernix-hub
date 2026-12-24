@@ -43,6 +43,7 @@ impl AccountTokenFile {
 
 pub(super) fn descriptor(id: &str, label: &str, family: &str, mode: AdapterMode) -> ProviderDescriptor {
     ProviderDescriptor {
+        inference: Default::default(),
         id: id.into(),
         label: label.into(),
         family: family.into(),

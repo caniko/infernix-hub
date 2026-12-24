@@ -143,6 +143,7 @@ macro_rules! call {
     };
 }
 
+mod inference;
 mod intel;
 pub mod mail_calendar;
 mod postiz;
@@ -163,6 +164,7 @@ fn router_with_activity(
     activity: Arc<paperclip_activity::Monitor>,
 ) -> Router {
     let mut v1 = Router::new()
+        .merge(inference::routes())
         .route("/status", get(status))
         .route("/humanize", post(humanize))
         .route("/fleet/status", get(fleet_status))
