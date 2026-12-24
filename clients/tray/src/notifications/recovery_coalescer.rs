@@ -53,6 +53,7 @@ pub struct Toast {
     pub title: String,
     pub body: String,
     tasks: Vec<(Uuid, Option<FailureCode>)>,
+    queued: Vec<Uuid>,
 }
 
 fn intervention(t: &RecoveryTask) -> bool {
@@ -119,6 +120,9 @@ impl Group {
             }
             if t.recovery_state == Queued {
                 badge.queued += 1;
+                if let Some(prev) = self.quiet.get(&t.id) {
+                    quiet.insert(t.id, *prev);
+                }
             } else if intervention(t) {
                 badge.actionable_count += 1;
                 let failure = t.failure_code;
@@ -132,6 +136,11 @@ impl Group {
                     visible.push(t);
                 }
             } else {
+                if matches!(t.recovery_state, AwaitingApproval | Verifying)
+                    && let Some(prev) = self.quiet.get(&t.id)
+                {
+                    quiet.insert(t.id, *prev);
+                }
                 continue;
             }
             let prefix = if t.recovery_state == Queued { "queued · " } else { "" };
@@ -143,7 +152,15 @@ impl Group {
             });
         }
         self.quiet = quiet;
-        let Some(first) = visible.first() else { return self.retract(desktop).await };
+        let Some(first) = visible.first() else {
+            // Reuse the group during approval instead of ringing at each handoff.
+            if badge.queued > 0
+                && queue.tasks.iter().any(|t| t.closed_reason.is_none() && matches!(t.recovery_state, AwaitingApproval | Verifying))
+            {
+                return Ok(());
+            }
+            return self.retract(desktop).await;
+        };
         badge.urgent = true;
         let count = visible.len() + badge.queued;
         let (title, body) = if count == 1 {
@@ -165,11 +182,18 @@ impl Group {
                 .join(", ");
             (format!("{count} PCs need Antigravity sign-in"), hosts)
         };
+        let queued: Vec<Uuid> = queue
+            .tasks
+            .iter()
+            .filter(|t| t.recovery_state == Queued && t.closed_reason.is_none() && !muted.contains_key(&t.id))
+            .map(|t| t.id)
+            .collect();
         let next = Toast {
             tag: format!("{}:provider-signin-recovery", first.unix_user),
             title,
             body,
             tasks: visible.into_iter().map(|t| (t.id, t.failure_code)).collect(),
+            queued,
         };
         if self.current.as_ref().is_some_and(|(_, old)| *old == next) && !ring {
             return Ok(());
@@ -201,6 +225,7 @@ impl Group {
             && let Some((_, toast)) = self.current.take()
         {
             self.quiet.extend(toast.tasks.iter().copied());
+            self.quiet.extend(toast.queued.into_iter().map(|id| (id, None)));
             return toast.tasks.into_iter().map(|(id, _)| id).collect();
         }
         Vec::new()

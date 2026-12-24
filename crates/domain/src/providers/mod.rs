@@ -1435,6 +1435,7 @@ async fn ingest_batch(hub: &Hub, actor: &Actor, provider_id: &str, batch: Observ
             // account's windows, and record a prune tombstone for the superseded live source so a
             // stale duplicate batch can never rewind `created_batch_at` past the replacement.
             if source_changed || replaced_pruned_source {
+                recovery::forget_source(&mut tx, provider_id, &acct.id).await?;
                 if let Some((prev_src, prev_host, prev_user, prev_pub)) = prev_source_owner {
                     sqlx::query(
                         "insert into provider_account_prunes
@@ -10183,11 +10184,35 @@ async fn apply_hub_side_effects(
         ProviderCommand::Credential(CredentialCommand::RemoveLogin { account_id }) => {
             // A168: delete `model_accounts` BEFORE `model_reset_grants` and `model_quota_latest`
             // to match `ingest_batch`'s Level-5 lock order (`model_accounts` -> grants -> quota_latest).
-            sqlx::query("delete from model_accounts where provider_id = $1 and id = $2")
+            type RemovedSource = (Option<String>, Option<String>, Option<String>, Option<String>);
+            let removed: Option<RemovedSource> = sqlx::query_as(
+                "delete from model_accounts where provider_id = $1 and id = $2
+                 returning source_account_id, host, unix_user, source_publisher",
+            )
+            .bind(provider_id)
+            .bind(account_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            recovery::forget_source(tx, provider_id, account_id).await?;
+            if let Some((Some(prev_src), prev_host, prev_user, prev_pub)) = removed {
+                sqlx::query(
+                    "insert into provider_account_prunes
+                         (provider_id, account_id, source_account_id, publisher_host, publisher_user, source_publisher, pruned_at_us, updated_at)
+                     values ($1, $2, $3, $4, $5, $6, $7, now())
+                     on conflict (provider_id, account_id, source_account_id) do update set
+                         pruned_at_us = greatest(provider_account_prunes.pruned_at_us, excluded.pruned_at_us),
+                         updated_at = now()",
+                )
                 .bind(provider_id)
                 .bind(account_id)
+                .bind(&prev_src)
+                .bind(prev_host.as_deref().unwrap_or(""))
+                .bind(prev_user.as_deref().unwrap_or(""))
+                .bind(prev_pub.as_deref().unwrap_or(""))
+                .bind(Utc::now().timestamp_micros())
                 .execute(&mut **tx)
                 .await?;
+            }
             sqlx::query("delete from model_reset_grants where provider_id = $1 and account_id = $2")
                 .bind(provider_id)
                 .bind(account_id)
@@ -11557,6 +11582,63 @@ mod tests {
         assert!(get_routing(hub, &actor, provider).await.unwrap().policy.preferred_account_id.is_none());
         assert!(go.accounts.iter().find(|a| a.id == "go").unwrap().is_preferred);
         assert_eq!(cleared.last_used_by_lane["codex"], "primary");
+        hub.db.close().await;
+        sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_login_purges_native_quota_and_records_prune_tombstone() {
+        use crate::mail_calendar_tests::{test_database, test_hub};
+        let Some((db, admin, database)) = test_database().await else {
+            return;
+        };
+        let hub = test_hub(db, Default::default());
+        let provider = "antigravity";
+        sqlx::query(
+            "insert into model_provider_instances(id,label,family,mode,verification,health)
+             values ($1,'Antigravity','antigravity','live','live_verified','healthy')",
+        )
+        .bind(provider)
+        .execute(&hub.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into model_accounts(provider_id,id,display_name,source_account_id,host,unix_user,source_publisher,is_active,enabled,updated_at)
+             values ($1,'d','D','old-src','one','alice','spillway-proxy',true,true,now())",
+        )
+        .bind(provider)
+        .execute(&hub.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into provider_workstation_presence(provider_id,host,unix_user,last_seen_at,reachable,keyring_state,auth_state,quota)
+             values ($1,'one','alice',now(),true,'unlocked','authenticated',
+             jsonb_build_object('d',jsonb_build_object('gemini-5h',jsonb_build_object('at',now(),'stale',false,'measured',jsonb_build_object('remaining_fraction',0.9)))))",
+        )
+        .bind(provider)
+        .execute(&hub.db)
+        .await
+        .unwrap();
+        let mut tx = hub.db.begin().await.unwrap();
+        let cmd = ProviderCommand::Credential(CredentialCommand::RemoveLogin { account_id: "d".into() });
+        apply_hub_side_effects(&mut tx, Uuid::new_v4(), provider, None, None, &cmd, None).await.unwrap();
+        tx.commit().await.unwrap();
+        let has_native_quota: bool = sqlx::query_scalar(
+            "select quota ? 'd' from provider_workstation_presence where provider_id=$1 and host='one' and unix_user='alice'",
+        )
+        .bind(provider)
+        .fetch_one(&hub.db)
+        .await
+        .unwrap();
+        assert!(!has_native_quota);
+        let pruned: i64 = sqlx::query_scalar(
+            "select count(*) from provider_account_prunes where provider_id=$1 and account_id='d' and source_account_id='old-src'",
+        )
+        .bind(provider)
+        .fetch_one(&hub.db)
+        .await
+        .unwrap();
+        assert_eq!(pruned, 1);
         hub.db.close().await;
         sqlx::query(&format!("drop database if exists {database} with (force)")).execute(&admin).await.unwrap();
     }

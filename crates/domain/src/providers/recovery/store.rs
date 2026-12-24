@@ -62,7 +62,15 @@ pub(super) async fn presence(db: &mut PgConnection, p: &Presence, id: Option<&st
              last_known_account = case when excluded.reachable then coalesce($8,old.last_known_account) else coalesce(old.last_known_account,$8) end,
              last_verified_at = case when excluded.reachable and $8 is not null and $8 is distinct from old.last_known_account then $9 else coalesce($9,old.last_verified_at) end,
              quota = case when excluded.quota = '{}' then old.quota
-                       else jsonb_set(old.quota,array[$8],coalesce(old.quota -> $8,'{}') || $10) end
+                       else jsonb_set(old.quota,array[$8],coalesce((
+                         select jsonb_object_agg(k, case
+                           when o.v is null then n.v
+                           when n.v is null then o.v
+                           when (n.v->>'at')::timestamptz >= (o.v->>'at')::timestamptz then n.v
+                           else o.v end)
+                         from jsonb_each(coalesce(old.quota -> $8,'{}'::jsonb)) as o(k,v)
+                         full join jsonb_each($10::jsonb) as n(k,v) using (k)
+                       ),'{}'::jsonb)) end
          where old.last_seen_at < excluded.last_seen_at",
     ).bind(&p.provider_id).bind(&p.host).bind(&p.unix_user).bind(p.observed_at).bind(reachable)
         .bind(p.keyring_state.as_str()).bind(p.auth_state.as_str()).bind(id).bind(verified)
@@ -70,12 +78,22 @@ pub(super) async fn presence(db: &mut PgConnection, p: &Presence, id: Option<&st
     Ok(result.rows_affected() == 1)
 }
 
-// A verified alternative has fresh windows but is not the workstation's
-// accepted binding. Leave last_seen_at, identity and reservations untouched.
-pub(super) async fn mismatch_quota(db: &mut PgConnection, t: &RecoveryTask, id: &str, now: DateTime<Utc>, quota: NeonQuota) -> DResult<()> {
+// Store measured windows without accepting an unapproved workstation binding.
+pub(super) async fn receipt_quota(db: &mut PgConnection, t: &RecoveryTask, id: &str, now: DateTime<Utc>, quota: NeonQuota) -> DResult<()> {
     let samples = super::inventory::samples(&t.provider_id, now, Some(quota))?;
+    if samples.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
-        "update provider_workstation_presence set quota=jsonb_set(quota,array[$4],$5)
+        "update provider_workstation_presence set quota=jsonb_set(quota,array[$4],coalesce((
+             select jsonb_object_agg(k, case
+               when o.v is null then n.v
+               when n.v is null then o.v
+               when (n.v->>'at')::timestamptz >= (o.v->>'at')::timestamptz then n.v
+               else o.v end)
+             from jsonb_each(coalesce(quota -> $4::text,'{}'::jsonb)) as o(k,v)
+             full join jsonb_each($5::jsonb) as n(k,v) using (k)
+         ),'{}'::jsonb))
          where provider_id=$1 and host=$2 and unix_user=$3",
     )
     .bind(&t.provider_id)

@@ -35,7 +35,7 @@ impl Fleet {
             other.provider_id == task.provider_id
                 && other.id != task.id
                 && other.closed_reason.is_none()
-                && other.recommended_account_id.as_deref() == Some(id)
+                && super::engine::held_accounts(other).any(|held| held == id)
         })
     }
 
