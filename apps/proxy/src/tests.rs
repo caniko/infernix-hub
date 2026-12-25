@@ -2953,6 +2953,94 @@ async fn scoped_worker_paperclip_only_forwards_admitted_astra_efforts_on_a_separ
 }
 
 #[tokio::test]
+async fn scoped_worker_astra_reviewer_requires_a_distinct_socket() {
+    use crate::worker::WorkerConfig;
+
+    let dir = Scratch::new();
+    let upstream = serve(Router::new()).await;
+    let config = fixture_config(&dir, &upstream);
+    let codex = WorkerOptions {
+        worker_unix_socket: Some(dir.join("worker.sock")),
+        worker_allowed_models: vec!["gpt-6.2-sol".into()],
+        ..Default::default()
+    }
+    .validate(&config)
+    .unwrap();
+    let google = GoogleWorkerOptions {
+        google_worker_unix_socket: Some(dir.join("google.sock")),
+        google_worker_allowed_models: vec!["gemini-test".into()],
+        ..Default::default()
+    }
+    .validate(&config, codex.as_ref())
+    .unwrap();
+    let paperclip = WorkerConfig::paperclip(dir.join("paperclip.sock"), codex.as_ref(), google.as_ref()).unwrap();
+    let reviewer = |name| WorkerConfig::astra(dir.join(name), "high".parse().unwrap(), codex.as_ref(), google.as_ref(), Some(&paperclip));
+    for name in ["worker.sock", "google.sock", "./paperclip.sock"] {
+        assert!(reviewer(name).is_err(), "{name}");
+    }
+    reviewer("reviewer.sock").unwrap();
+}
+
+#[tokio::test]
+async fn scoped_worker_astra_reviewer_only_forwards_configured_efforts_over_unix() {
+    let dir = Scratch::new();
+    let upstream = serve(Router::new().route(
+        CODEX_RESPONSES,
+        post(|headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer upstream-oauth");
+            assert!(!headers.contains_key("x-codex-turn-state"));
+            assert!(!headers.contains_key("x-codex-routing-hint"));
+            assert!(body.get("client_metadata").is_none());
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            axum::Json(json!({"id":"resp-ok","status":"completed","output":[{"type":"message"}],"reasoning":body["reasoning"]}))
+        }),
+    ))
+    .await;
+    let proxy = Arc::new(Proxy::new(fixture_config(&dir, &upstream)).unwrap());
+    proxy.state.write().await.pool.insert(
+        pool::parse_credentials("oauth.json", &json!({"type":"codex","auth_type":"oauth","access_token":"upstream-oauth"}), false).unwrap(),
+    );
+    let path = dir.join("reviewer.sock");
+    let bound = crate::worker::WorkerConfig::astra(path.clone(), "low,high,xhigh".parse().unwrap(), None, None, None)
+        .unwrap()
+        .with_test_upstream(upstream.0.join(CODEX_RESPONSES).unwrap())
+        .bind()
+        .await
+        .unwrap();
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(bound.serve(proxy, async { stopped.await.unwrap() }));
+    let client = reqwest::Client::builder().unix_socket(path.clone()).build().unwrap();
+    let request = || client.post(format!("http://localhost{CODEX_RESPONSES}"));
+    for body in [
+        r#"{"model":"gpt-6.2-sol","reasoning":{"effort":"high"}}"#,
+        r#"{"model":"gpt-6.3-astra"}"#,
+        r#"{"model":"gpt-6.3-astra","reasoning":{"effort":1}}"#,
+        r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}}"#,
+        r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"max"}}"#,
+        r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"max","effort":"high"}}"#,
+        r#"{"model":"gpt-6.3-astra","reasoning":{"effort":"high"},"base_url":"https://example.test"}"#,
+    ] {
+        assert_eq!(request().body(body).send().await.unwrap().status(), StatusCode::FORBIDDEN, "{body}");
+    }
+    for effort in ["low", "high", "xhigh"] {
+        let body = json!({"model":"gpt-6.3-astra","reasoning":{"effort":effort,"summary":"auto"},"client_metadata":{"local":"only"}});
+        let response = request()
+            .bearer_auth("local-only")
+            .header("x-codex-turn-state", "local")
+            .header("x-codex-routing-hint", "local")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["reasoning"], body["reasoning"]);
+    }
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
 async fn scoped_worker_denies_all_other_routes_models_and_overrides_before_forwarding() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
