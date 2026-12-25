@@ -7,7 +7,7 @@ use fleetix_agent_proxy::{
     clients::{Client, register_t3code},
     config::{self, Config, DEFAULT_BIND, DEFAULT_URL},
     hub_sync, verify,
-    worker::{GoogleWorkerOptions, WorkerConfig, WorkerOptions},
+    worker::{AstraEfforts, GoogleWorkerOptions, WorkerConfig, WorkerOptions},
 };
 use futures_util::FutureExt;
 use tokio::net::TcpListener;
@@ -29,6 +29,12 @@ struct WorkerListeners {
     /// Separate OAuth-only socket for Paperclip (GPT-6.3 Astra, medium/high/xhigh).
     #[arg(long)]
     paperclip_unix_socket: Option<PathBuf>,
+    /// Separate OAuth-only Unix socket for gpt-6.3-astra reviewers.
+    #[arg(long, env = "PROXY_ASTRA_REVIEWER_UNIX_SOCKET", requires = "astra_reviewer_efforts")]
+    astra_reviewer_unix_socket: Option<PathBuf>,
+    /// Comma-separated subset of low,medium,high,xhigh. Must include high.
+    #[arg(long, env = "PROXY_ASTRA_REVIEWER_EFFORTS", requires = "astra_reviewer_unix_socket")]
+    astra_reviewer_efforts: Option<AstraEfforts>,
     #[command(flatten)]
     google_worker: GoogleWorkerOptions,
 }
@@ -134,11 +140,16 @@ async fn main() -> Result<()> {
                 Config::new(bind, &state_dir(state)?, auth_dir, discover_local, client_key_file, management_key_file, usage_key_file)?;
             config.account_defaults_file = account_defaults_file;
             config.routing_config_file = routing_config_file;
-            let WorkerListeners { worker, paperclip_unix_socket, google_worker } = *listeners;
+            let WorkerListeners { worker, paperclip_unix_socket, astra_reviewer_unix_socket, astra_reviewer_efforts, google_worker } =
+                *listeners;
             let worker = worker.validate(&config)?;
             let google_worker = google_worker.validate(&config, worker.as_ref())?;
             let paperclip =
                 paperclip_unix_socket.map(|path| WorkerConfig::paperclip(path, worker.as_ref(), google_worker.as_ref())).transpose()?;
+            let astra_reviewer = astra_reviewer_unix_socket
+                .zip(astra_reviewer_efforts)
+                .map(|(path, efforts)| WorkerConfig::astra(path, efforts, worker.as_ref(), google_worker.as_ref(), paperclip.as_ref()))
+                .transpose()?;
             config.exclude_local_lanes = exclude_local_providers.into_iter().collect();
             if let Some(home) = t3code_home {
                 config.t3code_home = home;
@@ -191,6 +202,10 @@ async fn main() -> Result<()> {
                 Some(worker) => Some(worker.bind().await?),
                 None => None,
             };
+            let astra_reviewer = match astra_reviewer {
+                Some(worker) => Some(worker.bind().await?),
+                None => None,
+            };
             let quota = tokio::spawn(hub_sync::poll_quota(proxy.clone()));
             let sync = match hub {
                 Some((url, token)) => Some(hub_sync::start(proxy.clone(), url, token).await),
@@ -219,7 +234,7 @@ async fn main() -> Result<()> {
             let shared = axum::serve(listener, proxy.clone().app().into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(shutdown.clone());
             let codex = futures_util::future::try_join_all(
-                [worker, paperclip].into_iter().flatten().map(|worker| worker.serve(proxy.clone(), shutdown.clone())),
+                [worker, paperclip, astra_reviewer].into_iter().flatten().map(|worker| worker.serve(proxy.clone(), shutdown.clone())),
             );
             let google = async {
                 if let Some(worker) = google_worker {
@@ -267,6 +282,27 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_requires_an_explicit_astra_reviewer_socket_and_efforts() {
+        let socket = "--astra-reviewer-unix-socket";
+        let efforts = "--astra-reviewer-efforts";
+        let path = "/tmp/reviewer.sock";
+        for list in ["high", "xhigh,high", "low,medium,high,xhigh"] {
+            let cli = Cli::try_parse_from(["proxy", "serve", socket, path, efforts, list]).unwrap();
+            let Command::Serve { listeners, .. } = cli.command else { panic!("expected serve command") };
+            assert_eq!(listeners.astra_reviewer_unix_socket, Some(PathBuf::from(path)));
+            assert!(listeners.astra_reviewer_efforts.is_some());
+        }
+        assert!(Cli::try_parse_from(["proxy", "serve", socket, path]).is_err());
+        assert!(Cli::try_parse_from(["proxy", "serve", efforts, "high"]).is_err());
+        assert!(Cli::try_parse_from(["proxy", "serve", "--astra-reviewer-listen", "127.0.0.1:9000", efforts, "high"]).is_err());
+        for list in
+            ["", "low,medium,xhigh", "high,max", "high,high", "low,high,low", ",high", "high,", "high,,low", "high, low", "high,LOW"]
+        {
+            assert!(Cli::try_parse_from(["proxy", "serve", socket, path, efforts, list]).is_err(), "{list:?}");
+        }
+    }
 
     #[test]
     fn serve_accepts_account_defaults_file() {

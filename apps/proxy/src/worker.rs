@@ -91,9 +91,29 @@ enum Bind {
 struct Scope {
     key: Option<String>,
     models: BTreeSet<String>,
-    paperclip: bool,
+    astra_efforts: Option<AstraEfforts>,
     upstream: Url,
     decode_permits: Arc<Semaphore>,
+}
+
+#[derive(Clone)]
+pub struct AstraEfforts(BTreeSet<&'static str>);
+
+impl std::str::FromStr for AstraEfforts {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let mut efforts = BTreeSet::new();
+        for name in value.split(',') {
+            let effort = ["low", "medium", "high", "xhigh"]
+                .into_iter()
+                .find(|&effort| effort == name)
+                .context("expected comma-separated low,medium,high,xhigh efforts")?;
+            ensure!(efforts.insert(effort), "duplicate Astra reviewer effort: {effort}");
+        }
+        ensure!(efforts.contains("high"), "Astra reviewer efforts must include high");
+        Ok(Self(efforts))
+    }
 }
 
 impl WorkerOptions {
@@ -136,7 +156,7 @@ impl WorkerOptions {
             scope: Scope {
                 key,
                 models: self.worker_allowed_models.into_iter().collect(),
-                paperclip: false,
+                astra_efforts: None,
                 upstream: Url::parse("https://chatgpt.com")?.join(CODEX_RESPONSES)?,
                 decode_permits: Arc::new(Semaphore::new(WORKER_DECODE_CONCURRENCY)),
             },
@@ -147,9 +167,20 @@ impl WorkerOptions {
 impl WorkerConfig {
     /// Dedicated Unix-only worker. Never extend the general Codex listener's allowlist.
     pub fn paperclip(path: PathBuf, codex: Option<&Self>, google: Option<&GoogleWorkerConfig>) -> Result<Self> {
-        for bind in [codex.map(|worker| &worker.bind), google.map(|worker| &worker.bind)] {
+        Self::astra(path, AstraEfforts(BTreeSet::from(["medium", "high", "xhigh"])), codex, google, None)
+    }
+
+    pub fn astra(
+        path: PathBuf,
+        efforts: AstraEfforts,
+        codex: Option<&Self>,
+        google: Option<&GoogleWorkerConfig>,
+        paperclip: Option<&Self>,
+    ) -> Result<Self> {
+        let path = std::path::absolute(path)?;
+        for bind in [codex.map(|worker| &worker.bind), google.map(|worker| &worker.bind), paperclip.map(|worker| &worker.bind)] {
             if let Some(Bind::Unix(other)) = bind {
-                ensure!(std::path::absolute(other)? != std::path::absolute(&path)?, "Paperclip requires a separate socket");
+                ensure!(std::path::absolute(other)? != path, "each Astra listener requires a separate socket");
             }
         }
         Ok(Self {
@@ -157,7 +188,7 @@ impl WorkerConfig {
             scope: Scope {
                 key: None,
                 models: BTreeSet::from(["gpt-6.3-astra".into()]),
-                paperclip: true,
+                astra_efforts: Some(efforts),
                 upstream: Url::parse("https://chatgpt.com")?.join(CODEX_RESPONSES)?,
                 decode_permits: Arc::new(Semaphore::new(WORKER_DECODE_CONCURRENCY)),
             },
@@ -538,7 +569,7 @@ async fn forward(State((proxy, scope)): State<(Arc<Proxy>, Arc<Scope>)>, request
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if scope.paperclip {
+    if scope.astra_efforts.is_some() {
         // OMP emits local routing and telemetry metadata. Never pass it upstream.
         for name in [
             "session-id",
@@ -571,10 +602,10 @@ async fn forward(State((proxy, scope)): State<(Arc<Proxy>, Arc<Scope>)>, request
         Ok(object) => object,
         Err(status) => return status.into_response(),
     };
-    if scope.paperclip {
+    if let Some(efforts) = &scope.astra_efforts {
         object.remove("client_metadata");
         let effort = object.get("reasoning").and_then(|value| value.get("effort")).and_then(Value::as_str);
-        if !matches!(effort, Some("medium" | "high" | "xhigh")) {
+        if !effort.is_some_and(|effort| efforts.0.contains(effort)) {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
