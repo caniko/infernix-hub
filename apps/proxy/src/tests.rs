@@ -3041,6 +3041,89 @@ async fn scoped_worker_astra_reviewer_only_forwards_configured_efforts_over_unix
 }
 
 #[tokio::test]
+async fn astra_reviewer_supplied_only_and_checkout_share_only_the_reviewer_grant() {
+    use crate::worker::WorkerConfig;
+
+    let dir = Scratch::new();
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = serve(Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+        sent.send((uri, headers, body)).unwrap();
+        async { axum::Json(json!({"id":"resp-ok","status":"completed","output":[{"type":"message"}]})) }
+    }))
+    .await;
+    let proxy = Arc::new(Proxy::new(fixture_config(&dir, &upstream)).unwrap());
+    proxy.state.write().await.pool.insert(
+        pool::parse_credentials("oauth.json", &json!({"type":"codex","auth_type":"oauth","access_token":"upstream-oauth"}), false).unwrap(),
+    );
+    let path = dir.join("astra-reviewer.sock");
+    let paperclip = WorkerConfig::paperclip(dir.join("paperclip-omp.sock"), None, None)
+        .unwrap()
+        .with_test_upstream(upstream.0.join("/paperclip").unwrap());
+    let reviewer = WorkerConfig::astra(path.clone(), "low,high".parse().unwrap(), None, None, Some(&paperclip))
+        .unwrap()
+        .with_test_upstream(upstream.0.join(CODEX_RESPONSES).unwrap());
+    let reviewer = reviewer.bind().await.unwrap();
+    let paperclip = paperclip.bind().await.unwrap();
+    let (shutdown, mut stopped) = tokio::sync::watch::channel(false);
+    let mut other = stopped.clone();
+    let review = tokio::spawn(reviewer.serve(proxy.clone(), async move { stopped.changed().await.unwrap() }));
+    let jobs = tokio::spawn(paperclip.serve(proxy, async move { other.changed().await.unwrap() }));
+    let client = reqwest::Client::builder().unix_socket(path).build().unwrap();
+    let post = |body: &Value| {
+        client
+            .post(format!("http://localhost{CODEX_RESPONSES}"))
+            .header("thread-id", "local")
+            .header("x-codex-turn-state", "local")
+            .json(body)
+            .send()
+    };
+    // Both profiles use Codex Responses. Lite embeds declarations in the input,
+    // so checking only the top-level tools array would miss checkout tools.
+    let mut supplied = json!({
+        "model":"gpt-6.3-astra", "reasoning":{"effort":"low","summary":"auto"}, "client_metadata":{"local":"only"},
+        "input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"Use only the supplied text."}]},
+                 {"role":"user","content":[{"type":"input_text","text":"Review supplied patch"}]}]
+    });
+    for (model, effort) in [("gpt-6.2-sol", "low"), ("gpt-6.3-astra", "medium"), ("gpt-6.3-astra", "xhigh")] {
+        // Medium and xhigh would succeed if the proxy retried on Paperclip.
+        let mut denied = supplied.clone();
+        denied["model"] = json!(model);
+        denied["reasoning"]["effort"] = json!(effort);
+        assert_eq!(post(&denied).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    assert!(received.try_recv().is_err());
+    for effort in ["low", "high"] {
+        supplied["reasoning"]["effort"] = json!(effort);
+        if effort == "high" {
+            supplied["input"][0] = json!({"type":"additional_tools","role":"developer","tools":[]});
+        }
+        assert_eq!(post(&supplied).await.unwrap().status(), StatusCode::OK);
+        let (uri, headers, body) = received.try_recv().unwrap();
+        assert_eq!(uri.path(), CODEX_RESPONSES);
+        assert_eq!(headers["authorization"], "Bearer upstream-oauth");
+        assert!(!headers.contains_key("thread-id") && !headers.contains_key("x-codex-turn-state"));
+        assert!(body.get("client_metadata").is_none());
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"]["effort"], effort);
+        assert!(body.get("tools").is_none());
+        assert!(
+            body["input"].as_array().unwrap().iter().all(|item| item.get("tools").is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)))
+        );
+        assert_eq!(body["input"], supplied["input"]);
+    }
+    let mut checkout = supplied;
+    checkout["input"][0]["tools"] = json!([{"type":"function","name":"read","parameters":{"type":"object"}}]);
+    assert_eq!(post(&checkout).await.unwrap().status(), StatusCode::OK);
+    let (uri, _, body) = received.try_recv().unwrap();
+    assert_eq!(uri.path(), CODEX_RESPONSES);
+    assert_eq!(body["input"][0]["tools"], checkout["input"][0]["tools"]);
+    shutdown.send(true).unwrap();
+    review.await.unwrap().unwrap();
+    jobs.await.unwrap().unwrap();
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn scoped_worker_denies_all_other_routes_models_and_overrides_before_forwarding() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
